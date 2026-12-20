@@ -11,6 +11,74 @@ class AlgorithmDefinitionOverrideUtilsTest {
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
 
     @Test
+    void overridesSnapshotFactoryAndRejectsTheOldField() throws Exception {
+        JsonNode base = OBJECT_MAPPER.readTree("""
+                {"algorithm_name":"state", "algorithm_version":"1",
+                 "snapshot_generator_factory_classname":"example.SnapshotFactory"}
+                """);
+        JsonNode override = OBJECT_MAPPER.readTree("""
+                {"snapshot_generator_factory_classname":"example.OtherSnapshotFactory"}
+                """);
+        assertEquals("example.OtherSnapshotFactory", AlgorithmDefinitionOverrideUtils.applyOverride(base, override)
+                .path("snapshot_generator_factory_classname").asText());
+
+        JsonNode oldOverride = OBJECT_MAPPER.readTree("""
+                {"generator_factory_classname":"example.OldFactory"}
+                """);
+        IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                () -> AlgorithmDefinitionOverrideUtils.applyOverride(base, oldOverride));
+        assertEquals("generator_factory_classname was renamed to "
+                + "snapshot_generator_factory_classname in Hotvect v12; update the algorithm definition override",
+                failure.getMessage());
+    }
+
+    @Test
+    void trainingSpellingsNormalizeBeforeMerging() throws Exception {
+        JsonNode legacy = OBJECT_MAPPER.readTree("{\"training_command\":\"old\"}");
+        JsonNode canonical = OBJECT_MAPPER.readTree("""
+                {"training":{"command":"new", "project":"git+https://github.com/example/trainer.git@v1.2.3"}}
+                """);
+        JsonNode forward = AlgorithmDefinitionOverrideUtils.applyOverride(legacy, canonical);
+        assertEquals(canonical, forward);
+        JsonNode reverse = AlgorithmDefinitionOverrideUtils.applyOverride(canonical, legacy);
+        assertEquals("old", reverse.path("training").path("command").asText());
+        assertEquals(canonical.path("training").path("project"), reverse.path("training").path("project"));
+        assertEquals(false, reverse.has("training_command"));
+        JsonNode both = OBJECT_MAPPER.readTree("{\"training_command\":\"old\",\"training\":{\"command\":\"new\"}}");
+        assertThrows(IllegalArgumentException.class, () -> AlgorithmDefinitionOverrideUtils.applyOverride(both, canonical));
+        assertThrows(IllegalArgumentException.class, () -> AlgorithmDefinitionOverrideUtils.applyOverride(canonical, both));
+    }
+
+    @Test
+    void trainingSpellingsNormalizeInDependencyFragments() throws Exception {
+        JsonNode base = OBJECT_MAPPER.readTree("{\"dependencies\":{\"child\":{\"training_command\":\"old\"}}}");
+        JsonNode patch = OBJECT_MAPPER.readTree("{\"dependencies\":{\"child\":{\"training\":{\"command\":\"new\"}}}}");
+        assertEquals(patch, AlgorithmDefinitionOverrideUtils.mergeOverrideFragments(base, patch));
+    }
+
+    @Test
+    void removingMissingTrainingCommandIsNoop() throws Exception {
+        JsonNode base = OBJECT_MAPPER.readTree("{\"snapshot_generator_factory_classname\":\"example.State\"}");
+        JsonNode empty = OBJECT_MAPPER.readTree("{}");
+        JsonNode deletion = OBJECT_MAPPER.readTree("{\"training_command\":null}");
+        JsonNode patch = AlgorithmDefinitionOverrideUtils.mergeOverrideFragments(empty, deletion);
+        assertEquals(base, AlgorithmDefinitionOverrideUtils.applyOverride(base, patch));
+    }
+
+    @Test
+    void applyOverrideAcceptsEvaluation() throws Exception {
+        JsonNode base = OBJECT_MAPPER.readTree("""
+                {"algorithm_name":"algo", "algorithm_version":"1.0.0",
+                 "algorithm_factory_classname":"example.Factory"}
+                """);
+        JsonNode override = OBJECT_MAPPER.readTree("""
+                {"evaluation":{"include_defaults":false,"functions":["evaluation.py:sum_reward"]}}
+                """);
+        JsonNode effective = AlgorithmDefinitionOverrideUtils.applyOverride(base, override);
+        assertEquals(override.get("evaluation"), effective.get("evaluation"));
+    }
+
+    @Test
     void applyOverridePreservesSiblingDependenciesFromArrayBase() throws Exception {
         JsonNode base = OBJECT_MAPPER.readTree("""
                 {
@@ -387,7 +455,7 @@ class AlgorithmDefinitionOverrideUtilsTest {
     }
 
     @Test
-    void offlineOverrideConvertsSharedDependenciesToPrivateAndIgnoresVersionedKeys() throws Exception {
+    void offlineCannotOverrideSharedIdentityOrDefinition() throws Exception {
         JsonNode base = OBJECT_MAPPER.readTree("""
                 {
                   "algorithm_name": "root",
@@ -396,32 +464,14 @@ class AlgorithmDefinitionOverrideUtilsTest {
                   "dependencies": {"shared-child@2": {"scope": "shared"}}
                 }
                 """);
-
-        JsonNode effective = AlgorithmDefinitionOverrideUtils.applyOverride(
-                base,
-                OBJECT_MAPPER.readTree("""
-                        {"dependencies":{"shared-child@999":{"algorithm_parameters":{"threshold":0.7}}}}
-                        """),
-                AlgorithmDefinitionReader.DependencyResolution.OFFLINE);
-
-        assertEquals(
-                OBJECT_MAPPER.readTree("""
-                        {"shared-child":{"algorithm_parameters":{"threshold":0.7}}}
-                        """),
-                effective.path("dependencies"));
-
-        JsonNode merged = AlgorithmDefinitionOverrideUtils.mergeOverrideFragments(
-                OBJECT_MAPPER.readTree("""
-                        {"dependencies":{"shared-child@999":{"algorithm_parameters":{"threshold":0.7}}}}
-                        """),
-                OBJECT_MAPPER.readTree("""
-                        {"dependencies":{"shared-child":{"algorithm_parameters":{"limit":3}}}}
-                        """),
-                AlgorithmDefinitionReader.DependencyResolution.OFFLINE);
-        assertEquals(
-                OBJECT_MAPPER.readTree("""
-                        {"dependencies":{"shared-child":{"algorithm_parameters":{"threshold":0.7,"limit":3}}}}
-                        """),
-                merged);
+        for (String patch : java.util.List.of(
+                "{\"dependencies\":{\"shared-child@999\":{}}}",
+                "{\"dependencies\":{\"shared-child\":{\"algorithm_parameters\":{\"threshold\":0.7}}}}")) {
+            assertThrows(IllegalArgumentException.class, () -> AlgorithmDefinitionOverrideUtils.applyOverride(
+                    base, OBJECT_MAPPER.readTree(patch), AlgorithmDefinitionReader.DependencyResolution.OFFLINE));
+        }
+        assertEquals(base, AlgorithmDefinitionOverrideUtils.applyOverride(base,
+                OBJECT_MAPPER.readTree("{\"dependencies\":{\"shared-child\":{}}}"),
+                AlgorithmDefinitionReader.DependencyResolution.OFFLINE));
     }
 }

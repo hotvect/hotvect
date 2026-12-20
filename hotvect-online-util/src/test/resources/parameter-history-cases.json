@@ -1,0 +1,57 @@
+[
+  {
+    "name": "complete_chain",
+    "artifacts": [["s", 0, null, 1], ["p1", 5, 0, 2], ["p2", 10, 5, 3]],
+    "replay": [5, 19, true]
+  },
+  {
+    "name": "coverage_reaches_exact_exclusive_end",
+    "artifacts": [["s", 0, null, 1], ["p1", 5, 0, 2]],
+    "replay": [5, 15, true]
+  },
+  {
+    "name": "end_partition_is_not_required",
+    "artifacts": [["s", 0, null, 1]],
+    "replay": [5, 10, true]
+  },
+  {
+    "name": "missing_middle",
+    "artifacts": [["s", 0, null, 1], ["p2", 10, 5, 3]],
+    "replay": [5, 15, false]
+  },
+  {
+    "name": "missing_baseline",
+    "artifacts": [["p1", 5, 0, 2], ["p2", 10, 5, 3]],
+    "replay": [5, 15, false]
+  },
+  {
+    "name": "snapshot_replaces_missing_history",
+    "artifacts": [["s", 0, null, 1], ["orphan", 10, 5, 2], ["rollover", 10, null, 3], ["p", 15, 10, 4]],
+    "replay": [15, 24, true]
+  },
+  {
+    "name": "duplicates_have_one_winner",
+    "artifacts": [["s-a", 0, null, 1], ["s-b", 0, null, 2], ["p-a", 5, 0, 3], ["p-b", 5, 0, 4], ["p-c", 5, 0, 4]],
+    "replay": [5, 14, true]
+  },
+  {
+    "name": "prefer_latest_reachable_base",
+    "artifacts": [["s", 0, null, 1], ["p1", 5, 0, 2], ["short", 10, 5, 3], ["long", 10, 0, 4]],
+    "replay": [5, 19, true]
+  },
+  {
+    "name": "unreachable_alternative_does_not_hide_complete_chain",
+    "artifacts": [["s", 0, null, 1], ["orphan", 10, 5, 3], ["long", 10, 0, 2]],
+    "replay": [5, 19, false]
+  },
+  {
+    "name": "disconnected_snapshot_does_not_replace_required_base",
+    "artifacts": [["old", 0, null, 1], ["new", 5, null, 2], ["p", 10, 0, 3]],
+    "replay": [5, 19, true]
+  },
+  {
+    "name": "do_not_substitute_newer_snapshot",
+    "artifacts": [["s", 0, null, 1], ["new", 15, null, 2]],
+    "replay": [5, 14, false]
+  }
+]

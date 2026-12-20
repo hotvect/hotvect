@@ -81,7 +81,7 @@ Create a reusable template at `~/.hotvect/sagemaker-template.json`. It should in
 ```
 
 !!! note "About TrainingImage / TrainingJobName"
-    This file is a **template**. Hotvect sets `TrainingJobName` automatically. Prefer leaving `AlgorithmSpecification.TrainingImage` out of shared templates; the image should normally come from the algorithm definition's `sagemaker_training_job_definition.AlgorithmSpecification.TrainingImage`, an algorithm override JSON, or explicit CLI `--training-image`.
+    This file is a **template**. Hotvect sets `TrainingJobName` automatically. Prefer leaving `AlgorithmSpecification.TrainingImage` out of shared templates; the image should normally come from the algorithm definition's top-level `training_container`. Native job settings and explicit CLI `--training-image` can override it.
 
 !!! warning "Template means fallback, not force-override"
     Editing `--sagemaker-config` changes the base job definition only. It does **not** override `InstanceType`, `VolumeSizeInGB`, or `MaxRuntimeInSeconds` that are already declared by the algorithm definition or by `--algorithm-override`.
@@ -129,7 +129,12 @@ Hotvect reads resource requirements directly from algorithm metadata (and option
 
 ### How It Works
 
-Precedence is simple for most fields: **CLI flags > algorithm override JSON > committed algorithm definition > template default**. `AlgorithmSpecification.TrainingImage` follows the same rule, but reusable templates should normally omit it. Use `sagemaker_training_job_definition.AlgorithmSpecification.TrainingImage` for the committed image, an algorithm override JSON for reproducible per-run changes, and `--training-image` as the highest-precedence explicit override.
+For most fields: **CLI flags > algorithm override JSON > committed algorithm definition > template default**.
+Declare the normal image in top-level `training_container`. Hotvect maps it into the native job definition before
+applying `sagemaker_training_job_definition`, so an explicit `AlgorithmSpecification.TrainingImage` there wins over
+`training_container`. `--training-image` has the highest precedence. Reusable templates should normally omit the image.
+These template rules apply to `hv algorithm train` and `backtest`; scheduled and initial training instead use the
+[shared-config precedence rules](../training-preparation/index.md#configuration).
 
 1. **Template** – Provides fallbacks for shared settings such as `RoleArn`, VPC config, and baseline `ResourceConfig`.
 2. **Algorithm definition** – Supplies algorithm-owned SageMaker settings in `sagemaker_training_job_definition`.
@@ -145,10 +150,8 @@ Declare resource needs inside `algorithm-definition.json`:
 {
   "algorithm_name": "my-algorithm",
   "algorithm_version": "1.0.0",
+  "training_container": "registry.opensource.example/hotvect:<HOTVECT_VERSION>",
   "sagemaker_training_job_definition": {
-    "AlgorithmSpecification": {
-      "TrainingImage": "registry.opensource.example/hotvect:<HOTVECT_VERSION>"
-    },
     "HotvectSubmissionOptions": {
       "PreferredInstanceTypes": [
         "ml.m5.12xlarge",
@@ -220,27 +223,25 @@ Whenever you run `hv algorithm backtest` in SageMaker mode (for example, with `-
 1. Builds each algorithm JAR.
 2. Calls `AlgorithmPipeline.data_dependencies()` to list datasets.
 3. Resolves the S3 URI for every dependency.
-4. Deduplicates channels by `data_prefix`.
+4. Shares a channel across inputs that mount the same S3 prefix.
 5. Appends missing channels to a per-job copy of the template.
 
 The behavior is documented in [SageMaker InputDataConfig Solution](../../design/sagemaker-inputdataconfig/index.md).
 
-### S3 URI Resolution Priority
+### Selecting the S3 input
 
-1. **Explicit `s3_uri` string** in the algorithm definition.
-2. **Environment map** – when `s3_uri` is a dictionary, hotvect prefers the requested environment (default `production`, override via `--auto-attach-data-environment`). Keys are matched case-insensitively with fallbacks (`production`, `prod`, `test`, `staging`, then first map entry).
-3. **Default base** – `--auto-attach-data-default-s3-base` + `data_prefix` if the definition omitted explicit URIs.
-4. **Fail loudly** – If none of the above succeed, `hv algorithm backtest` raises a `ValueError`.
+Declare each input's S3 prefix in `uri`. A string supplies the prefix directly. A map must contain the exact,
+case-sensitive `--auto-attach-data-environment` key, which defaults to `production`. A missing key fails even
+when a default S3 base is supplied.
 
-That fallback order applies to dependency data specifications. `prediction_spec.s3_uri` and
-`prediction_spec.output_uri` deliberately use a stricter contract: when either is an environment map, the
-`data_environment` key must match exactly. Hotvect does not lowercase, alias, or select another map entry for explicit
-prediction input or output. See [Algorithm definitions](../../reference/algorithm-definition/index.md#prediction_spec).
+If an input omits `uri`, supply `--auto-attach-data-default-s3-base`. Hotvect appends `<data_prefix>/` to that
+base. An input with neither a URI nor a base fails before submission.
 
 ### Channel deduplication
 
-Within one submitted job, channels are keyed by `data_prefix`. Repeated dependencies with the same channel name do not
-create duplicate entries. Each git reference still receives its own job-specific copy of the configuration.
+For inputs that declare `uri`, Hotvect names the channels `hv-input-0`, `hv-input-1`, and so on. Inputs
+that mount the same S3 prefix share a channel. Two algorithms can use the same logical input name and read
+different S3 prefixes. Inputs resolved from a default S3 base use their `data_prefix` as the channel name.
 
 ## Running SageMaker Backtests
 
@@ -253,7 +254,7 @@ hv algorithm backtest \
   --algo-repo-url https://github.com/example-org/example-algorithm.git \
   --output-base-dir /local/output \
   --scratch-dir /local/scratch \
-  --last-test-time 2000-01-08 \
+  --training-cutoff-time 2000-01-08T00:00:00Z \
   --sagemaker \
   --sagemaker-job-prefix example-backtest \
   --sagemaker-config ~/.hotvect/sagemaker-template.json \
@@ -344,7 +345,10 @@ hv results download s3://example-bucket/sagemaker-output/ \
 
 Inspect `result.json` (metrics/timing), `hv.log` (Python orchestration), and per-stage logs (`<stage>/hotvect-offline-utils.log` and `<stage>/stdout-stderr.log`) alongside any model/prediction artifacts.
 
-`hv results download` materializes runs in `runs-with-links` layout:
+`hv results download` materializes runs in `runs-with-links` layout. `<run-directory>` preserves the source name:
+`training_cutoff_time_<UTC timestamp>` for v12, or `last_test_date_YYYY-MM-DD` (optionally prefixed with
+`last_train_date_...-`) for historical results. The `meta/` view groups retries by exact UTC cutoff, preserving distinct
+intraday runs; date filters use UTC days.
 
 This is the only supported local layout. The command rejects `--layout` and fails fast when the destination contains the former one-result-per-day layout.
 
@@ -352,16 +356,16 @@ This is the only supported local layout. The command rejects `--layout` and fail
 ./backtest-results/
 ├── meta/
 │   └── <algorithm>@<version>(-<hyperparameter_version>)/
-│       └── last_test_date_YYYY-MM-DD/
-│           ├── latest -> ../../../runs/<job>/meta/<algorithm>@<version>(-<hyperparameter_version>)/last_test_date_YYYY-MM-DD
-│           ├── result.json -> ../../../runs/<job>/meta/<algorithm>@<version>(-<hyperparameter_version>)/last_test_date_YYYY-MM-DD/result.json
+│       └── <run-directory>/
+│           ├── latest -> ../../../runs/<job>/meta/<algorithm>@<version>(-<hyperparameter_version>)/<run-directory>
+│           ├── result.json -> ../../../runs/<job>/meta/<algorithm>@<version>(-<hyperparameter_version>)/<run-directory>/result.json
 │           └── runs/
-│               └── <job> -> ../../../../runs/<job>/meta/<algorithm>@<version>(-<hyperparameter_version>)/last_test_date_YYYY-MM-DD
+│               └── <job> -> ../../../../runs/<job>/meta/<algorithm>@<version>(-<hyperparameter_version>)/<run-directory>
 └── runs/
     └── <job>/
         └── meta/
             └── <algorithm>@<version>(-<hyperparameter_version>)/
-                └── last_test_date_YYYY-MM-DD/
+                └── <run-directory>/
                     └── result.json
 ```
 
@@ -436,7 +440,7 @@ PY
 
 ### 1. Empty InputDataConfig
 - **Symptom:** Training job fails with `FileNotFoundError`.
-- **Fix:** Provide `--auto-attach-data-default-s3-base` or add explicit `s3_uri` entries to the algorithm definition.
+- **Fix:** Declare the S3 input prefixes in `uri` or supply `--auto-attach-data-default-s3-base` for inputs that omit the field.
 
 ### 2. Wrong S3 URI / Access Denied
 - **Symptom:** `AccessDenied` or `NoSuchKey` errors.
@@ -473,7 +477,7 @@ hv algorithm backtest \
   --algo-repo-url https://github.com/example-org/example-algorithm.git \
   --output-base-dir /path/to/backtest-output \
   --scratch-dir /path/to/backtest-scratch \
-  --last-test-time 2000-01-08 \
+  --training-cutoff-time 2000-01-08T00:00:00Z \
   --sagemaker \
   --sagemaker-job-prefix example-cache-backtest \
   --sagemaker-config /tmp/hv/sagemaker-config.json \
@@ -541,7 +545,7 @@ hv algorithm backtest \
   --algo-repo-url https://github.com/example-org/example-algorithm.git \
   --output-base-dir /path/to/backtest-output \
   --scratch-dir /path/to/backtest-scratch \
-  --last-test-time 2000-01-08 \
+  --training-cutoff-time 2000-01-08T00:00:00Z \
   --sagemaker \
   --sagemaker-job-prefix example-backtest \
   --sagemaker-config ~/.hotvect/sagemaker-template.json \

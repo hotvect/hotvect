@@ -1,4 +1,4 @@
-"""EMS operator inputs, separate from the pinned generated library contract."""
+"""EMS 15 operator inputs, separate from the pinned generated library contract."""
 
 from __future__ import annotations
 
@@ -14,6 +14,8 @@ class AlgorithmCreateInput(AlgorithmCreate):
     algorithm_version: str = Field(min_length=1, max_length=255)
     algorithm_training_image_name: str = Field(default="", max_length=255)
     parameter_mode: Literal["REQUIRED", "NONE"] = "REQUIRED"
+    # hv reads definitions from the registered JAR; a spec cannot supply them.
+    definitions: None = None
 
 
 class ExperimentVariantCreateInput(ExperimentVariantInput):
@@ -39,5 +41,4 @@ class AlgorithmParameterCreateInput(BaseModel):
     algorithm_parameter_id: str
     algorithm: AlgorithmReference
     absolute_s3_path: str = Field(min_length=1)
-    evaluation_results: str = "{}"
-    created_at: AwareDatetime | None = None
+    training_cutoff_time: AwareDatetime

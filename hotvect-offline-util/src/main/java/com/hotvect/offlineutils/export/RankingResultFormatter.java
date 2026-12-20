@@ -1,6 +1,5 @@
 package com.hotvect.offlineutils.export;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -47,6 +46,12 @@ public class RankingResultFormatter<SHARED, ACTION, OUTCOME> implements BiFuncti
     /** A reward function is required only for examples carrying non-null outcomes. */
     @Override
     public Function<RankingExample<SHARED, ACTION, OUTCOME>, ByteBuffer> apply(RewardFunction<OUTCOME> rewardFunction, Ranker<SHARED, ACTION> ranker) {
+        return format(rewardFunction, ranker).andThen(PredictionResult::toJsonLine);
+    }
+
+    public Function<RankingExample<SHARED, ACTION, OUTCOME>, PredictionResult> format(
+            RewardFunction<OUTCOME> rewardFunction, Ranker<SHARED, ACTION> ranker) {
+        var writer = objectMapper.writer();
         return ex -> {
             var rankResult = ranker.rank(ex.request());
             var decisions = new ArrayList<>(rankResult.decisions());
@@ -145,15 +150,7 @@ public class RankingResultFormatter<SHARED, ACTION, OUTCOME> implements BiFuncti
                 rankToReward.add(result);
             }
             root.set("result", rankToReward);
-            try {
-                byte[] jsonBytes = objectMapper.writeValueAsBytes(root);
-                byte[] withNewline = new byte[jsonBytes.length + 1];
-                System.arraycopy(jsonBytes, 0, withNewline, 0, jsonBytes.length);
-                withNewline[jsonBytes.length] = '\n';
-                return ByteBuffer.wrap(withNewline);
-            } catch (JsonProcessingException e) {
-                throw new RuntimeException(e);
-            }
+            return new PredictionResult(root, writer);
         };
     }
 

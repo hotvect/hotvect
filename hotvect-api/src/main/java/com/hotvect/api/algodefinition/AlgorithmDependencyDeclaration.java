@@ -46,10 +46,20 @@ public sealed interface AlgorithmDependencyDeclaration
         }
     }
 
-    /** A dependency selected by the EMS slot whose name is this dependency's name. */
-    record Slot(String name) implements AlgorithmDependencyDeclaration {
+    /**
+     * A dependency selected by the EMS slot whose name is this dependency's name.
+     *
+     * <p>An {@code optional} slot may be left unbound: the dependency is then simply absent and the
+     * algorithm reads it through {@link AlgorithmDependencies#optional}. A bound slot is always loaded.
+     */
+    record Slot(String name, boolean optional) implements AlgorithmDependencyDeclaration {
         public Slot {
             name = requireNonBlank(name, "dependency name");
+        }
+
+        /** A required slot. */
+        public Slot(String name) {
+            this(name, false);
         }
     }
 

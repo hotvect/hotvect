@@ -38,7 +38,9 @@ def _parse_online_results_slot_mappings(raw_values) -> dict[str, dict[str, str]]
 class ConfigCommand(BaseCommand):
     @classmethod
     def register_parser(cls, subparsers):
-        parser = subparsers.add_parser("config", help="Show or initialize ~/.hotvect/config.json (JSON output only)")
+        parser = subparsers.add_parser(
+            "config", help="Show or initialize the selected Hotvect configuration (JSON output only)"
+        )
         cls.add_arguments(parser)
         return parser
 

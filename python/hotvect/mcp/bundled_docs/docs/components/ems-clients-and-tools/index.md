@@ -20,12 +20,10 @@ matches the operation and authorization level you need.
 | --- | --- | --- | --- | --- |
 | Java EMS runtime client in `hotvect-online-util` | Refresh online serving state | Configured slot snapshots | No | Through the containing application after local selection |
 | Python `ExperimentManagementClient` | Typed release and experiment automation | Yes | Yes, when authorized | No |
-| `hv exp` | Human and agent inspection and operations | Yes | Typed mutations with EMS approval | No |
+| `hv exp` | Human and agent inspection and operations | Yes | Typed mutations with EMS approval; initial training | Targeted SageMaker training |
 | Deployed OpenAPI document | Contract discovery and generated clients | Describes API | Describes API | No |
 
-The standalone EMS server is not a client SDK. Use a Hotvect client to call an existing deployment; build and deploy
-the server from the
-EMS server repository.
+The standalone EMS server is maintained separately. Use a Hotvect client to call an existing deployment.
 
 ## Java runtime client
 
@@ -50,7 +48,10 @@ Read the [Python EMS client reference](../../reference/python-ems-client/index.m
 `hv exp` inspects active algorithms, slot state, experiment details, ramp-up history, registered parameter records,
 and online results. Ten typed write commands create a server-stored approval request when EMS requires dual
 approval. Use `approval get` and `approval list` to inspect requests. Another authenticated operator reviews and
-applies the record in EMS UI.
+applies the record in EMS UI. `hv exp algorithm train` runs one registered algorithm on SageMaker and
+publishes/registers successful parameters. See the
+[initial setup workflow](../../guides/training-preparation/index.md#initial-setup-and-ad-hoc-training) and the
+[`train` reference](../../reference/cli/index.md#initial-package-training).
 
 ```bash
 hv exp slot get --slot-name example-slot

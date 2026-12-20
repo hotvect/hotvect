@@ -126,12 +126,9 @@ class AlgorithmInstanceFactoryDependencyDeclarationTest {
                                 new AlgorithmId("shared-child", "2"))))));
         TestCatalog catalog = new TestCatalog(sharedRoot, Map.of("shared-child", sharedProvider));
 
-        IllegalArgumentException inspectionMismatch = assertThrows(
-                IllegalArgumentException.class,
-                () -> AlgorithmGraphResolver.inspect(
-                        catalog,
-                        sharedRoot.readDefinition("root"),
-                        AlgorithmDependencies.empty()));
+        assertEquals(java.util.Set.of(new AlgorithmId("shared-child", "2")),
+                AlgorithmGraphResolver.inspect(catalog, sharedRoot.readDefinition("root"),
+                        AlgorithmDependencies.empty()).sharedDependencies());
         IllegalArgumentException sharedMismatch = assertThrows(
                 IllegalArgumentException.class,
                 () -> AlgorithmGraphResolver.resolve(
@@ -143,7 +140,6 @@ class AlgorithmInstanceFactoryDependencyDeclarationTest {
         assertEquals(
                 "Dependency shared-child requires shared-child@2 but resolved shared-child@1",
                 sharedMismatch.getMessage());
-        assertEquals(sharedMismatch.getMessage(), inspectionMismatch.getMessage());
     }
 
     @Test
@@ -325,14 +321,14 @@ class AlgorithmInstanceFactoryDependencyDeclarationTest {
                                         "child",
                                         Optional.of(JsonNodeFactory.instance.objectNode().put(
                                                 "algorithm_factory_classname",
-                                                "fixtures.OverrideFactory"))))),
+                                                StringGenericAlgorithmFactory.class.getName()))))),
                         "child", new AlgorithmDefinitionReader().parse("""
                                 {
                                   "algorithm_name": "child",
                                   "algorithm_version": "1",
-                                  "algorithm_factory_classname": "fixtures.BaseFactory"
+                                  "algorithm_factory_classname": "%s"
                                 }
-                                """)));
+                                """.formatted(GenericAlgorithmFactory.class.getName()))));
         TestCatalog catalog = new TestCatalog(provider, Map.of());
 
         AlgorithmGraphInspection inspection = AlgorithmGraphResolver.inspect(
@@ -352,56 +348,18 @@ class AlgorithmInstanceFactoryDependencyDeclarationTest {
                 ExecutionContext.realtime(InputSemantic.ONLINE))) {
             assertEquals(List.of("child", "root"), constructions.stream().map(Construction::algorithmName).toList());
             assertEquals(
-                    "fixtures.OverrideFactory",
+                    StringGenericAlgorithmFactory.class.getName(),
                     constructions.getFirst().instance().algorithmDefinition().algorithmFactoryName());
         }
     }
 
     @Test
-    void offlineTreatsSharedDeclarationsAsPrivateAndAppliesTheirOverrides() throws Exception {
-        List<Construction> constructions = new ArrayList<>();
-        AlgorithmDefinitionReader reader = new AlgorithmDefinitionReader(EXECUTION_CONTEXT.inputSemantic());
-        TestProvider provider = provider(
-                "root-provider",
-                constructions,
-                Map.of(
-                        "root", reader.parse("""
-                                {
-                                  "algorithm_name": "root",
-                                  "algorithm_version": "1",
-                                  "algorithm_factory_classname": "fixtures.RootFactory",
-                                  "dependencies": {
-                                    "shared-child@different": {
-                                      "scope": "shared",
-                                      "algorithm_parameters": {"threshold": 0.7}
-                                    }
-                                  }
-                                }
-                                """),
-                        "shared-child", reader.parse("""
-                                {
-                                  "algorithm_name": "shared-child",
-                                  "algorithm_version": "1",
-                                  "algorithm_factory_classname": "fixtures.ChildFactory"
-                                }
-                                """)));
-
-        try (AlgorithmGraph<?> ignored = AlgorithmGraphResolver.resolve(
-                new TestCatalog(provider, Map.of()),
-                provider.readDefinition("root"),
-                AlgorithmDependencies.empty(),
-                AlgorithmGraphDependencies.empty(),
-                ExecutionContext.realtime(InputSemantic.ONLINE))) {
-            assertEquals(List.of("shared-child", "root"), constructions.stream()
-                    .map(Construction::algorithmName)
-                    .toList());
-            assertEquals(
-                    0.7,
-                    constructions.getFirst().instance().algorithmDefinition().algorithmParameter()
-                            .orElseThrow()
-                            .path("threshold")
-                            .asDouble());
-        }
+    void offlineRejectsSharedDefinitionOverrides() {
+        AlgorithmDefinitionReader reader = new AlgorithmDefinitionReader(InputSemantic.OFFLINE);
+        assertThrows(IllegalArgumentException.class, () -> reader.parse("""
+                {"algorithm_name":"root","algorithm_version":"1","algorithm_factory_classname":"fixtures.RootFactory",
+                 "dependencies":{"shared-child@1":{"scope":"shared","algorithm_parameters":{"threshold":0.7}}}}
+                """));
     }
 
     @Test
@@ -555,7 +513,7 @@ class AlgorithmInstanceFactoryDependencyDeclarationTest {
     }
 
     @Test
-    void exposesAmbientApplicationBindingsOnlyThroughThePublishedSingletonFactoryContract() throws Exception {
+    void exposesHostServicesAlongsideDeclaredChildrenToModernAndLegacyFactories() throws Exception {
         AlgorithmDependencies applicationBindings = new AlgorithmDependencies(Map.of(
                 "feature-store",
                 instance("feature-store", getClass().getClassLoader())));
@@ -582,22 +540,23 @@ class AlgorithmInstanceFactoryDependencyDeclarationTest {
 
         AlgorithmDefinition currentRoot = definition(
                 "current-root",
-                Map.of(),
+                Map.of("child", new AlgorithmDependencyDeclaration.Private("child", Optional.empty())),
                 DeclaredDependencyConsumerFactory.class.getName());
+        AlgorithmDefinition child = definition("child", Map.of(), GenericAlgorithmFactory.class.getName());
         AlgorithmInstanceFactory currentFactory = new AlgorithmInstanceFactory(
                 getClass().getClassLoader(),
                 new AlgorithmInstanceFactory.Options(EXECUTION_CONTEXT.inputSemantic(), true, false, Optional.empty()));
         RealProvider currentProvider = new RealProvider(
                 "current-provider",
                 currentFactory,
-                Map.of("current-root", currentRoot));
+                Map.of("current-root", currentRoot, "child", child));
         try (AlgorithmGraph<DependencyNamesAlgorithm> graph = AlgorithmGraphResolver.resolve(
                 new RealCatalog(currentProvider),
                 currentRoot,
                 applicationBindings,
                 AlgorithmGraphDependencies.empty(),
                 ExecutionContext.realtime(InputSemantic.ONLINE))) {
-            assertEquals(Set.of(), graph.algorithm().dependencyNames());
+            assertEquals(Set.of("feature-store", "child"), graph.algorithm().dependencyNames());
         }
     }
 

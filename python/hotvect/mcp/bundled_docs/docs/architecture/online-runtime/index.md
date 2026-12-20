@@ -25,8 +25,9 @@ The `hv algorithm serve` command is a local debugging surface, not the productio
 
 `AlgorithmDownloader` obtains the algorithm JAR and, when selected metadata contains both a parameter ID and path, its
 parameter ZIP. Parameter metadata must contain both values or neither. A parameterless algorithm is loaded without a
-ZIP and receives `NA` as the parameter component of its runtime ID. The downloader creates an
-`AlgorithmInstanceFactory` with `REALTIME` workload mode and `ONLINE` input semantics. The factory reads the embedded
+ZIP and receives `NA` as the parameter component of its runtime ID. Live serving configures the
+`AlgorithmInstanceFactory` for `ONLINE` inputs and loads the graph with a `REALTIME` execution context.
+The factory reads the embedded
 definition, resolves children, loads parameter streams, and constructs an owned `AlgorithmGraph`. Its root
 `AlgorithmInstance` is only the constructed algorithm value and declared type contract; graph topology, recursive
 identity, classloaders, and lifecycle remain on the graph owner. This repository flow
@@ -41,15 +42,23 @@ artifacts resolve its code to one canonical provider artifact and classloader se
 source. That code provider wins even if another artifact packages different hyperparameters for the same
 `name@version`.
 
-Parameter selection is independent of code selection. Every refresh compares the nested `algorithm-parameters.json`
-for each current artifact that packages the shared `name@version`. The candidate with the latest `last_test_time` wins;
-`ran_at` breaks ties between reruns for the same logical data date. A parameter-bearing shared namespace must contain
-`last_test_time` because the runtime cannot otherwise compare its data recency.
+Parameter selection is independent of code selection. A shared `name@version` takes its parameters from its own EMS
+registration: the parameter EMS reports as latest for that algorithm (EMS 15.1.0 or later: the greatest `training_cutoff_time`,
+ties broken by bytewise parameter ID). The downloaded archive must carry that parameter ID; parent archives never supply shared
+parameters.
+
+For a patch-enabled shared feature state, this target can be a patch. Preparation pins the revision inventory
+returned with the target, reconstructs the state from a snapshot and its connected patches, and installs it with
+the affected parent graphs. A missing predecessor rejects the candidate generation. In-flight calls retain their
+previous graph and state. See [Incremental shared state](../../components/ems-runtime-client/index.md#incremental-shared-state)
+for cold starts, warm refreshes and history retention.
 
 Parsed metadata is cached by immutable root parameter identity, so an unchanged refresh does not download every large
 candidate ZIP again. Before inspecting a complete refresh, the repository evicts metadata for parameter archives that
-are absent from that refresh; old serving generations do not need it. A later rollback downloads and inspects the old
-ZIP once again. The selected ZIP is staged when a new shared instance must be constructed. The new serving generation
+are absent from that refresh; old serving generations do not need that metadata cache. Downloaded ZIPs have separate
+ownership: preparations and loaded graphs retain them by algorithm name/version, parameter ID, and source URI until
+the last owner releases them. A rollback can reuse a ZIP still held by an older generation; otherwise it downloads it
+again. Rebuilding a parent after a child update reuses its unchanged ZIP but still constructs a new model. The new serving generation
 constructs one shared instance from the canonical code provider and those selected parameters. Calling roots'
 parameter IDs do not create separate instances. When the selected shared parameter revision changes, the new
 generation receives a new shared instance; the previous generation retains its old instance until in-flight work
@@ -118,7 +127,10 @@ See [Dependencies and bindings](../../concepts/dependencies-and-bindings/index.m
 The online utility module includes an Experiment Management Service (EMS) read client, slot and experiment state types,
 deterministic variant assignment, periodic state refresh, and conversion of selected metadata into loaded algorithm instances. For each
 configured slot, startup fetches the default variant and active experiments before serving. Later refreshes resolve all
-referenced algorithms and atomically replace the immutable serving snapshot.
+referenced algorithms and atomically replace the immutable serving snapshot. A root may select global EMS
+assignments or scope its root and nested slot reads to an explicit project. Shared algorithm identities and
+their registered parameters are common to both. See
+[Choose the EMS slot namespace](../../guides/connect-online-runtime-to-ems/index.md#choose-the-ems-slot-namespace).
 
 The containing application chooses the slot and assignment key and owns how refresh or selection failures affect
 traffic. Hotvect applies forced assignments first, then the configured shard, experiment, variant-allocation, and
@@ -126,8 +138,8 @@ ramp-up rules. The result selects an exact algorithm identity and, for parameter
 it does not change the loading contract described above.
 
 The configured EMS endpoint is deployed from the standalone EMS repository. A serving application depends on
-`hotvect-online-util`, not the server. `hv exp` provides inspection and typed control-plane mutations with EMS
-approval; the containing application exercises the runtime client path in its own integration tests and deployments.
+`hotvect-online-util`, not the server. `hv exp` is the inspection CLI; the containing application exercises
+the client path in its own integration tests and deployments.
 
 Read [EMS runtime client, refresh, and assignment](../../components/ems-runtime-client/index.md) for this component,
 [EMS control plane](../../components/experiment-management-service/index.md) for the server boundary, or

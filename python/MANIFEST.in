@@ -1,4 +1,6 @@
 include LICENSE
+include LICENSE.roc-comparison
 include NOTICE
 recursive-include hotvect/mcp/bundled_docs/docs *
 recursive-include hotvect/hotvectjar *.jar
+global-exclude .env .env.* .DS_Store *.audit.metadata.json *.audit.output.schema *.py[cod]

@@ -1,29 +1,14 @@
 import datetime
-import importlib.util
 import json
 import sys
-from importlib.machinery import SourceFileLoader
 from pathlib import Path
 
 from hotvect.backtest import BacktestIterationResult, BacktestResult
-
-
-def _load_hv_module():
-    for parent in Path(__file__).resolve().parents:
-        candidate = parent / "bin" / "hv"
-        if candidate.exists():
-            loader = SourceFileLoader("hv_cli_backtest_manifest", str(candidate))
-            spec = importlib.util.spec_from_loader(loader.name, loader)
-            assert spec is not None
-            module = importlib.util.module_from_spec(spec)
-            loader.exec_module(module)
-            return module
-    raise FileNotFoundError("Could not locate bin/hv relative to test file")
+from hotvect.cli import backtest as cli_backtest
+from hotvect.cli import main as cli_main
 
 
 def test_hv_backtest_remote_writes_submission_manifest_and_status_in_unique_metadata_dirs(monkeypatch, tmp_path: Path):
-    hv = _load_hv_module()
-
     output_dir = tmp_path / "out"
     scratch_dir = tmp_path / "scratch"
     monkeypatch.setattr("hotvect.extra.config.try_load_config", lambda: {})
@@ -35,7 +20,7 @@ def test_hv_backtest_remote_writes_submission_manifest_and_status_in_unique_meta
                 backtest_iteration_results=[
                     BacktestIterationResult(
                         parameter_version="pv1",
-                        test_data_time="2026-04-01",
+                        test_data_time="2000-04-01",
                         result={
                             "training_job_name": "job-a",
                             "training_job_arn": "arn:aws:sagemaker:eu-central-1:123:training-job/job-a",
@@ -52,8 +37,8 @@ def test_hv_backtest_remote_writes_submission_manifest_and_status_in_unique_meta
     class FakeDateTime:
         _values = iter(
             [
-                datetime.datetime(2026, 4, 1, 12, 0, 0, tzinfo=datetime.UTC),
-                datetime.datetime(2026, 4, 1, 12, 0, 1, tzinfo=datetime.UTC),
+                datetime.datetime(2000, 4, 1, 12, 0, 0, tzinfo=datetime.UTC),
+                datetime.datetime(2000, 4, 1, 12, 0, 1, tzinfo=datetime.UTC),
             ]
         )
 
@@ -61,7 +46,7 @@ def test_hv_backtest_remote_writes_submission_manifest_and_status_in_unique_meta
         def now(_tz):
             return next(FakeDateTime._values)
 
-    monkeypatch.setattr(hv, "datetime", FakeDateTime)
+    monkeypatch.setattr(cli_backtest, "datetime", FakeDateTime)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -76,8 +61,8 @@ def test_hv_backtest_remote_writes_submission_manifest_and_status_in_unique_meta
             str(output_dir),
             "--scratch-dir",
             str(scratch_dir),
-            "--last-test-time",
-            "2026-04-01",
+            "--training-cutoff-time",
+            "2000-04-01T00:00:00Z",
             "--sagemaker",
             "--sagemaker-job-prefix",
             "ml-exp-test",
@@ -90,12 +75,12 @@ def test_hv_backtest_remote_writes_submission_manifest_and_status_in_unique_meta
         ],
     )
 
-    hv.main()
-    hv.main()
+    cli_main.main()
+    cli_main.main()
 
     submission_root = output_dir / "meta" / "_backtest_submissions"
     run_dirs = sorted(path for path in submission_root.iterdir() if path.is_dir())
-    assert [path.name for path in run_dirs] == ["20260401T120000.000000Z", "20260401T120001.000000Z"]
+    assert [path.name for path in run_dirs] == ["20000401T120000.000000Z", "20000401T120001.000000Z"]
 
     assert not (output_dir / "backtest_submission_manifest.json").exists()
     assert not (output_dir / "backtest_submission_status.json").exists()

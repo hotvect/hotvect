@@ -1,6 +1,6 @@
 ---
 title: Ranking and prediction contracts
-description: Exact ordering, identity, tie-breaking, metadata, and JSON-output rules for rankers and bulk scorers
+description: Exact ordering, identity, tie-breaking, metadata, and JSON-output rules for ranking, TopK, grouped themes, and Search
 tags: [reference, ranking, scoring, prediction, action-id, output]
 related_docs:
   - ../../concepts/data-model/index.md
@@ -169,6 +169,10 @@ With `--include-feature-store-responses`, the root additional properties also co
 TopK has no request candidate list to align against. Its `result` array follows the returned decision order and assigns
 `rank` from that zero-based position. Outcomes are joined by action ID when available.
 
+Each result may also contain `metadata`, the nonempty `TopKDecision.metadata()` map of consumer-facing fields
+(for example `{"lowest_price": 1299, "campaign_id": "campaign-1"}`). Numeric and structured values are preserved.
+It is never merged with diagnostic `additional_properties`. This applies to every TopK variant.
+
 `ThemedTopK` adds these root fields:
 
 ```json
@@ -182,11 +186,68 @@ TopK has no request candidate list to align against. Its `result` array follows 
 
 The algorithm must consistently return `ThemedTopKResponse` when it exposes the `ThemedTopK` shape.
 
+### Search prediction JSON
+
+`Search` adds `eligible_count`, the ordered `filters` and its consumer `metadata`; `InteractiveSearch` also adds
+`suggestions` after `filters`:
+
+```json
+{
+  "eligible_count": 40,
+  "filters": [],
+  "metadata": {
+    "title": "Boots"
+  },
+  "suggestions": []
+}
+```
+
+`action_list_metadata` and Search `metadata` are response contracts for the consuming application;
+`additional_properties` are diagnostics. Decision `metadata` is the corresponding per-action consumer contract.
+
+Each Interactive Search suggestion has a `label`, optional `detail`, a `count` when known, and `assignments` for every
+primary, filter and refinement control in the demo. Optional `placement` is `filter` or `alternative`, with
+`alternative` as the default. The assignments replace the complete query and filter state. A themed interactive
+result also includes its `action_list_id`. The offline writer waits for suggestions, applies any filter updates,
+and includes nonempty suggestion diagnostics under `suggestion_additional_properties`.
+
+## Grouped TopK prediction JSON
+
+A `MultiThemedTopK` prediction writes one row per example, with each theme in display order. Within each list the
+ordinary TopK rules apply, including zero-based rank, action-ID outcome matching and optional consumer metadata.
+An action appearing in two themes can have a different rank in each. For example, this action is second in one list
+and first in another.
+
+```json
+{
+  "example_id": "example-001",
+  "themes": [
+    {
+      "action_list_id": "by-name",
+      "action_list_metadata": {"title": "By name"},
+      "result": [{"action_id": "item-a", "rank": 0}, {"action_id": "item-b", "rank": 1}]
+    },
+    {
+      "action_list_id": "featured",
+      "action_list_metadata": {"title": "Featured"},
+      "result": [{"action_id": "item-b", "rank": 0}]
+    }
+  ]
+}
+```
+
+Read `themes[].result` for offline predictions. In `POST /predict` and the raw demo run, the response has
+`type: "multi_themed_topk"` and each theme holds `decisions`. Both preserve the two levels of ordering.
+Optional response and theme diagnostics live under their respective `additional_properties` keys.
+See [Build a TopK algorithm](../../guides/topk-algorithms/index.md#return-several-lists-with-multithemedtopk) for the Java factory.
+
 ## Local server output is a different projection
 
 `hv algorithm serve` accepts one raw decoder-compatible example but returns a serving/debug projection rather than the offline
 prediction row. Ranker decisions are in final rank order under `decisions`, rewards are omitted, display metadata may
 be added, and the selected algorithm, parameter, and runtime identities are attached.
+The demo's projected response maps response metadata to `extra_data` and decision metadata to
+`processed_candidates[].extra_data`; diagnostics are not included in either.
 
 Do not use the local-server JSON shape as the offline evaluator input. See
 [Local algorithm server and debugger](../../components/local-algorithm-server/index.md) for that API.

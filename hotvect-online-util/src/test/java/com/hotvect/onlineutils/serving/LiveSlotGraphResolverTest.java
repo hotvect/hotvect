@@ -8,21 +8,30 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.hash.Hashing;
 import com.google.common.reflect.TypeToken;
+import com.hotvect.api.algodefinition.AlgorithmDefinition;
 import com.hotvect.api.algodefinition.AlgorithmDependencies;
 import com.hotvect.api.algodefinition.AlgorithmId;
 import com.hotvect.api.algodefinition.AlgorithmInstance;
+import com.hotvect.api.algodefinition.AlgorithmParameterMetadata;
 import com.hotvect.api.algodefinition.HyperparameterizedAlgorithmId;
 import com.hotvect.api.algodefinition.ParameterizedAlgorithmId;
 import com.hotvect.api.algodefinition.common.CompositeAlgorithmFactory;
 import com.hotvect.api.algodefinition.ranking.SimpleRankerFactory;
 import com.hotvect.api.algodefinition.storage.LocalStateStorage;
+import com.hotvect.api.algodefinition.state.ReplayableFeatureStateFactory;
 import com.hotvect.api.algodefinition.topk.SimpleTopKFactory;
 import com.hotvect.api.algorithms.Ranker;
+import com.hotvect.api.algorithms.ReplayableFeatureState;
 import com.hotvect.api.algorithms.TopK;
 import com.hotvect.api.data.ranking.RankingRequest;
 import com.hotvect.api.data.ranking.RankingResponse;
+import com.hotvect.api.data.FeatureStoreResponseContainer;
+import com.hotvect.api.data.topk.InteractiveSearchResponse;
+import com.hotvect.api.data.topk.SearchSuggestions;
 import com.hotvect.api.data.topk.TopKRequest;
 import com.hotvect.api.data.topk.TopKResponse;
 import com.hotvect.api.execution.ExecutionContext;
@@ -30,8 +39,13 @@ import com.hotvect.api.execution.InputSemantic;
 import com.hotvect.onlineutils.experimentmanagement.algodownload.AlgorithmDownloader;
 import com.hotvect.onlineutils.experimentmanagement.algodownload.DownloadedAlgorithmArtifact;
 import com.hotvect.onlineutils.experimentmanagement.algodownload.DownloadedAlgorithmArtifacts;
+import com.hotvect.onlineutils.experimentmanagement.SlotNotFoundException;
+import com.hotvect.onlineutils.experimentmanagement.algodownload.ParameterArtifactMirror;
+import com.hotvect.onlineutils.experimentmanagement.algodownload.ParameterArtifactMirrorFixtures;
 import com.hotvect.onlineutils.experimentmanagement.httpclient.ExperimentManagementServiceClient;
 import com.hotvect.onlineutils.experimentmanagement.models.AlgorithmMetadata;
+import com.hotvect.onlineutils.experimentmanagement.models.AlgorithmWithRevisions;
+import com.hotvect.onlineutils.experimentmanagement.models.ParameterRevision;
 import com.hotvect.onlineutils.experimentmanagement.models.Experiment;
 import com.hotvect.onlineutils.experimentmanagement.models.Shard;
 import com.hotvect.onlineutils.experimentmanagement.models.Slot;
@@ -44,6 +58,7 @@ import com.hotvect.onlineutils.hotdeploy.AlgorithmInstanceFactory;
 import com.hotvect.onlineutils.hotdeploy.SharedNodeInterner;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -57,6 +72,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -68,12 +84,245 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class LiveSlotGraphResolverTest {
+    private static final ObjectMapper JSON = new ObjectMapper();
+
     @TempDir
     Path tempDir;
+
+    @Test
+    void discoversSharedChildWithoutAnyChildSlotAndRetainsSnapshotWhenLookupFails() throws Exception {
+        AlgorithmMetadata root = metadata("shared-root");
+        AlgorithmMetadata child = metadata("bridge");
+        Map<AlgorithmMetadata, Map<String, String>> definitions = Map.of(
+                root, Map.of("shared-root-algorithm-definition.json", definition("shared-root", RootFactory.class,
+                        "\"dependencies\":{\"bridge@1\":{\"scope\":\"shared\"}}")),
+                child, Map.of("bridge-algorithm-definition.json", definition("bridge", ChildFactory.class, null)));
+        MutableEmsClient client = new MutableEmsClient(Map.of("root-slot", rootSlot(root)));
+        client.algorithms.put(child.algorithmId(), child);
+        AlgorithmRepository repository = repository(new DefinitionBackedDownloader(tempDir, definitions));
+        LiveSlotGraphResolver resolver = new LiveSlotGraphResolver(
+                Map.of("root-slot", servingSlot("root-slot", "search")), repository, client, Duration.ofMinutes(1));
+        try {
+            resolver.refreshNow();
+            assertTrue(resolver.status().ready());
+            assertEquals(List.of("root-slot"), client.requestedSlots());
+            assertEquals(List.of(child.algorithmId()), client.requestedAlgorithms);
+            long generation = resolver.status().generation();
+            client.algorithms.clear();
+            assertThrows(IOException.class, resolver::refreshNow);
+            assertEquals(generation, resolver.status().generation());
+            assertTrue(invokeRanker(resolver, "root-slot", "search", "customer").result());
+        } finally {
+            close(resolver, repository, client);
+        }
+    }
+
+    @Test
+    void activatesOnlyRegisteredTargetsRetriesGapsAndRetainsInflightGraphs() throws Exception {
+        IncrementalStateFactory.reset();
+        Instant midnight = Instant.parse("2000-09-22T00:00:00Z");
+        Instant quarter = midnight.plusSeconds(900);
+        Instant half = quarter.plusSeconds(900);
+        Path parameterRoot = tempDir.resolve("published");
+        String stateDefinition = incrementalStateDefinition();
+        Path snapshot = writeStateArtifact(
+                parameterRoot, stateDefinition, "training_cutoff_time_20000922T000000Z-snapshot", "snapshot", null, midnight, "1");
+
+        AlgorithmMetadata firstRoot = metadata("incremental-root-a");
+        AlgorithmMetadata secondRoot = metadata("incremental-root-b");
+        AlgorithmMetadata state = new AlgorithmMetadata(
+                "state",
+                "1",
+                "training_cutoff_time_20000922T000000Z-snapshot",
+                "s3://test/state.jar",
+                snapshot.toUri().toString());
+        Map<AlgorithmMetadata, Map<String, String>> definitions = Map.of(
+                firstRoot, Map.of(
+                        "incremental-root-a-algorithm-definition.json",
+                        definition(
+                                "incremental-root-a",
+                                IncrementalRootFactory.class,
+                                "\"dependencies\":{\"state@1\":{\"scope\":\"shared\"}}")),
+                secondRoot, Map.of(
+                        "incremental-root-b-algorithm-definition.json",
+                        definition(
+                                "incremental-root-b",
+                                IncrementalRootFactory.class,
+                                "\"dependencies\":{\"state@1\":{\"scope\":\"shared\"}}")),
+                state, Map.of("state-algorithm-definition.json", stateDefinition));
+        MutableEmsClient client = new MutableEmsClient(Map.of(
+                "root-a", rootSlot(firstRoot),
+                "root-b", rootSlot(secondRoot)));
+        client.s3Parameters = true;
+        client.register(state, snapshot, "snapshot", midnight, null, true);
+        DefinitionBackedDownloader downloader = new DefinitionBackedDownloader(tempDir, definitions);
+        Path staging = tempDir.resolve("staged-parameters");
+        AlgorithmRepository repository = new AlgorithmRepository(
+                downloader, ParameterArtifactMirrorFixtures.localS3(staging), null, AlgorithmDependencies.empty());
+        LiveSlotGraphResolver resolver = new LiveSlotGraphResolver(
+                Map.of(
+                        "root-a", servingSlot("root-a", "search"),
+                        "root-b", servingSlot("root-b", "homepage")),
+                repository,
+                client,
+                Duration.ofMinutes(1));
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            resolver.refreshNow();
+            assertEquals("1", invokeState(resolver, "root-a", "search"));
+            assertEquals("1", invokeState(resolver, "root-b", "homepage"));
+            assertEquals(2, downloader.graphLoadCount());
+            assertEquals(1, IncrementalStateFactory.snapshotConstructions());
+            assertNoDownloads(staging);
+
+            CountDownLatch invocationStarted = new CountDownLatch(1);
+            CountDownLatch releaseInvocation = new CountDownLatch(1);
+            Future<String> held = executor.submit(() -> resolver.invoke(
+                            servingSlot("root-a", "search"),
+                            "held-customer",
+                            (Ranker<String, String> ranker) -> {
+                                invocationStarted.countDown();
+                                try {
+                                    if (!releaseInvocation.await(10, TimeUnit.SECONDS)) {
+                                        throw new IllegalStateException("Timed out waiting to release held invocation");
+                                    }
+                                } catch (InterruptedException error) {
+                                    Thread.currentThread().interrupt();
+                                    throw new IllegalStateException("Held invocation was interrupted", error);
+                                }
+                                return stateValue(ranker);
+                            })
+                    .result());
+            assertTrue(invocationStarted.await(10, TimeUnit.SECONDS));
+
+            Path quarterPatch = writeStateArtifact(parameterRoot, stateDefinition, "training_cutoff_time_20000922T001500Z-patch-1", "patch", midnight, quarter, "2");
+            resolver.refreshNow();
+            assertEquals("1", invokeState(resolver, "root-a", "search"));
+            client.register(state, quarterPatch, "patch", quarter, midnight, true);
+            resolver.refreshNow();
+            assertEquals("2", invokeState(resolver, "root-a", "search"));
+            assertEquals("2", invokeState(resolver, "root-b", "homepage"));
+            assertEquals(4, downloader.graphLoadCount());
+            assertEquals(1, IncrementalStateFactory.patchApplications());
+            assertNoDownloads(staging);
+            releaseInvocation.countDown();
+            assertEquals("1", held.get(10, TimeUnit.SECONDS));
+
+            // The later target may register before its predecessor. Keep serving and retry the same target.
+            Instant threeQuarters = half.plusSeconds(900);
+            Path orphan = writeStateArtifact(parameterRoot, stateDefinition, "training_cutoff_time_20000922T004500Z-orphan", "patch", half, threeQuarters, "4");
+            client.register(state, orphan, "patch", threeQuarters, half, true);
+            long activeGeneration = resolver.status().generation();
+            assertThrows(IllegalArgumentException.class, resolver::refreshNow);
+            assertEquals(activeGeneration, resolver.status().generation());
+            assertEquals("2", invokeState(resolver, "root-a", "search"));
+            Path missing = writeStateArtifact(parameterRoot, stateDefinition, "training_cutoff_time_20000922T003000Z-late", "patch", quarter, half, "3");
+            client.register(state, missing, "patch", half, quarter, false);
+            byte[] retainedSnapshot = Files.readAllBytes(snapshot);
+            Files.delete(snapshot); // A warm state does not need to reread its expired bootstrap.
+            resolver.refreshNow();
+            assertEquals("4", invokeState(resolver, "root-a", "search"));
+            assertEquals(1, IncrementalStateFactory.snapshotConstructions());
+
+            // A fresh runtime reconstructs the same pinned patch from the registered snapshot and chain.
+            var coldRepository = new AlgorithmRepository(
+                    new DefinitionBackedDownloader(tempDir.resolve("cold"), definitions),
+                    ParameterArtifactMirrorFixtures.localS3(tempDir.resolve("cold-staging")),
+                    null, AlgorithmDependencies.empty());
+            var cold = new LiveSlotGraphResolver(Map.of("root-a", servingSlot("root-a", "search")),
+                    coldRepository, client, Duration.ofMinutes(1));
+            try {
+                assertThrows(java.io.UncheckedIOException.class, cold::refreshNow);
+                Files.write(snapshot, retainedSnapshot);
+                cold.refreshNow();
+                assertEquals("4", invokeState(cold, "root-a", "search"));
+            } finally {
+                cold.close();
+                coldRepository.close();
+            }
+
+            Instant hour = threeQuarters.plusSeconds(900);
+            Path bad = writeStateArtifact(parameterRoot, stateDefinition, "training_cutoff_time_20000922T010000Z-bad", "patch", threeQuarters, hour, "broken");
+            client.register(state, bad, "patch", hour, threeQuarters, true);
+            activeGeneration = resolver.status().generation();
+            assertThrows(NumberFormatException.class, resolver::refreshNow);
+            assertNoDownloads(staging);
+            assertEquals(activeGeneration, resolver.status().generation());
+            assertEquals("4", invokeState(resolver, "root-a", "search"));
+            assertEquals("4", invokeState(resolver, "root-b", "homepage"));
+
+            Path healed = writeStateArtifact(parameterRoot, stateDefinition, "training_cutoff_time_20000922T011500Z-healed", "snapshot", null, hour.plusSeconds(900), "6");
+            client.register(state, healed, "snapshot", hour.plusSeconds(900), null, true);
+            resolver.refreshNow();
+            assertEquals("6", invokeState(resolver, "root-a", "search"));
+            Path lateSnapshot = writeStateArtifact(parameterRoot, stateDefinition, "training_cutoff_time_20000922T003000Z-snapshot", "snapshot", null, half, "3");
+            client.register(state, lateSnapshot, "snapshot", half, null, false);
+            int constructions = IncrementalStateFactory.snapshotConstructions();
+            resolver.refreshNow();
+            assertEquals("6", invokeState(resolver, "root-a", "search"));
+            assertEquals(constructions, IncrementalStateFactory.snapshotConstructions());
+
+            // An expired, unused transition must not block a newer complete bootstrap.
+            Instant ninety = midnight.plusSeconds(5400);
+            Instant bootstrapTime = midnight.plusSeconds(6300);
+            Instant twoHours = midnight.plusSeconds(7200);
+            Path expired = writeStateArtifact(parameterRoot, stateDefinition, "training_cutoff_time_20000922T013000Z-expired", "patch", hour.plusSeconds(900), ninety, "7");
+            client.register(state, expired, "patch", ninety, hour.plusSeconds(900), false);
+            Files.delete(expired);
+            Path bootstrap = writeStateArtifact(parameterRoot, stateDefinition, "training_cutoff_time_20000922T014500Z-bootstrap", "snapshot", null, bootstrapTime, "7");
+            client.register(state, bootstrap, "snapshot", bootstrapTime, null, false);
+            Path target = writeStateArtifact(parameterRoot, stateDefinition, "training_cutoff_time_20000922T020000Z-target", "patch", bootstrapTime, twoHours, "8");
+            client.register(state, target, "patch", twoHours, bootstrapTime, true);
+            resolver.refreshNow();
+            assertEquals("8", invokeState(resolver, "root-a", "search"));
+        } finally {
+            executor.shutdownNow();
+            close(resolver, repository, client);
+        }
+    }
+
+    @Test
+    void pinsColdStartupAndRefreshToTheCapturedParameterInventory() throws Exception {
+        Instant start = Instant.parse("2000-09-22T00:00:00Z");
+        String stateDefinition = incrementalStateDefinition();
+        Path parameters = tempDir.resolve("race-parameters");
+        Path first = writeStateArtifact(parameters, stateDefinition, "training_cutoff_time_20000922T000000Z-first",
+                "snapshot", null, start, "1");
+        Path second = writeStateArtifact(parameters, stateDefinition, "training_cutoff_time_20000922T001500Z-second",
+                "snapshot", null, start.plusSeconds(900), "2");
+        Path third = writeStateArtifact(parameters, stateDefinition, "training_cutoff_time_20000922T003000Z-third",
+                "snapshot", null, start.plusSeconds(1800), "3");
+        AlgorithmMetadata root = metadata("race-root");
+        AlgorithmMetadata state = new AlgorithmMetadata("state", "1", first.getParent().getFileName().toString(),
+                "s3://test/state.jar", first.toUri().toString());
+        var definitions = Map.of(
+                root, Map.of("race-root-algorithm-definition.json", definition("race-root", IncrementalRootFactory.class,
+                        "\"dependencies\":{\"state@1\":{\"scope\":\"shared\"}}")),
+                state, Map.of("state-algorithm-definition.json", stateDefinition));
+        MutableEmsClient client = new MutableEmsClient(Map.of("root", rootSlot(root)));
+        client.register(state, first, "snapshot", start, null, true);
+        try (var repository = repository(new DefinitionBackedDownloader(tempDir, definitions));
+             var resolver = new LiveSlotGraphResolver(Map.of("root", servingSlot("root", "search")),
+                     repository, client, Duration.ofMinutes(1))) {
+            client.afterAlgorithmRead = () -> client.register(state, second, "snapshot", start.plusSeconds(900), null, true);
+            resolver.refreshNow();
+            assertEquals("1", invokeState(resolver, "root", "search"));
+
+            client.afterAlgorithmRead = () -> client.register(state, third, "snapshot", start.plusSeconds(1800), null, true);
+            resolver.refreshNow();
+            assertEquals("2", invokeState(resolver, "root", "search"));
+            resolver.refreshNow();
+            assertEquals("3", invokeState(resolver, "root", "search"));
+        } finally {
+            client.close();
+        }
+    }
 
     @Test
     void rejectsSubMillisecondRefreshPeriodDuringConstruction() throws Exception {
@@ -675,6 +924,46 @@ class LiveSlotGraphResolverTest {
     }
 
     @Test
+    void pendingSuggestionsKeepTheirRetiredGenerationReachableUntilTheyComplete() throws Exception {
+        ArtifactFixture artifacts = artifacts();
+        AlgorithmMetadata retiringRoot = metadata("retiring-root");
+        Map<AlgorithmMetadata, Map<String, String>> definitions = new LinkedHashMap<>(artifacts.definitions());
+        definitions.put(retiringRoot, Map.of(
+                "retiring-root-algorithm-definition.json",
+                definition("retiring-root", BlockingCloseRankerFactory.class, null)));
+        MutableEmsClient emsClient = new MutableEmsClient(Map.of("root-slot", rootSlot(retiringRoot)));
+        AlgorithmRepository repository = repository(
+                new DefinitionBackedDownloader(tempDir, Map.copyOf(definitions)));
+        LiveSlotGraphResolver resolver = new LiveSlotGraphResolver(
+                Map.of("root-slot", servingSlot("root-slot", "search")),
+                repository,
+                emsClient,
+                Duration.ofMinutes(1));
+        CompletableFuture<SearchSuggestions> pending = new CompletableFuture<>();
+        try {
+            BlockingCloseRanker.prepareClose();
+            resolver.refreshNow();
+            resolver.invoke(
+                    servingSlot("root-slot", "search"),
+                    "customer-1",
+                    (Ranker<String, String> ranker) -> InteractiveSearchResponse.<String>newResponse(
+                            List.of(), 0, List.of(), pending, Map.of(), FeatureStoreResponseContainer.empty(), Map.of()));
+
+            emsClient.setSlot("root-slot", rootSlot(2, artifacts.childA()));
+            resolver.refreshNow();
+
+            assertFalse(BlockingCloseRanker.awaitClose(200, TimeUnit.MILLISECONDS));
+            pending.complete(new SearchSuggestions(List.of(), Map.of()));
+            assertTrue(BlockingCloseRanker.awaitClose());
+            BlockingCloseRanker.releaseClose();
+        } finally {
+            pending.complete(new SearchSuggestions(List.of(), Map.of()));
+            BlockingCloseRanker.releaseClose();
+            close(resolver, repository, emsClient);
+        }
+    }
+
+    @Test
     void failedInvocationDoesNotKeepARetiredCandidateReachable() throws Exception {
         ArtifactFixture artifacts = artifacts();
         AlgorithmMetadata retiringRoot = metadata("retiring-root");
@@ -813,6 +1102,87 @@ class LiveSlotGraphResolverTest {
                     emsClient.close();
                 }
             }
+        }
+    }
+
+    @Test
+    void isolatesSameSlotNamesAcrossProjectsWhileSharingSharedDependencies() throws Exception {
+        AlgorithmMetadata root = metadata("proj-root");
+        AlgorithmMetadata sharedBridge = metadata("bridge");
+        AlgorithmMetadata childA = metadata("child-a");
+        AlgorithmMetadata childB = metadata("child-b");
+        Map<AlgorithmMetadata, Map<String, String>> definitions = Map.of(
+                root, Map.of("proj-root-algorithm-definition.json", definition("proj-root", RootFactory.class,
+                        "\"dependencies\":{\"policy-slot\":{\"scope\":\"slot\"},\"bridge@1\":{\"scope\":\"shared\"}}")),
+                sharedBridge, Map.of("bridge-algorithm-definition.json", definition("bridge", ChildFactory.class, null)),
+                childA, Map.of("child-a-algorithm-definition.json", definition("child-a", ChildFactory.class, null)),
+                childB, Map.of("child-b-algorithm-definition.json", definition("child-b", ChildFactory.class, null)));
+
+        ServingSlot baselineSlot = ServingSlot.builder("root-slot", new TypeToken<Ranker<String, String>>() {})
+                .project("baseline")
+                .touchpoints(Set.of("baseline:search"))
+                .build();
+        ServingSlot proposalSlot = ServingSlot.builder("root-slot", new TypeToken<Ranker<String, String>>() {})
+                .project("proposal-001")
+                .touchpoints(Set.of("proposal-001:search"))
+                .build();
+
+        MutableEmsClient emsClient = new MutableEmsClient(Map.of(
+                "baseline/root-slot", rootSlot(1, root),
+                "baseline/policy-slot", policySlot(childA),
+                "proposal-001/root-slot", rootSlot(11, root),
+                "proposal-001/policy-slot", policySlot(childB)));
+        emsClient.algorithms.put(sharedBridge.algorithmId(), sharedBridge);
+        DefinitionBackedDownloader downloader = new DefinitionBackedDownloader(tempDir, definitions);
+        AlgorithmRepository repository = repository(downloader);
+        LiveSlotGraphResolver resolver = new LiveSlotGraphResolver(
+                Map.of(
+                        baselineSlot.slotKey(), baselineSlot,
+                        proposalSlot.slotKey(), proposalSlot),
+                repository,
+                emsClient,
+                Duration.ofMinutes(1));
+
+        try {
+            resolver.refreshNow();
+
+            assertEquals(
+                    Set.of(
+                            "baseline/root-slot",
+                            "baseline/policy-slot",
+                            "proposal-001/root-slot",
+                            "proposal-001/policy-slot"),
+                    Set.copyOf(emsClient.requestedSlots()));
+            // Shared dependency is looked up and reused across both projects in one repository.
+            assertEquals(List.of(sharedBridge.algorithmId()), emsClient.requestedAlgorithms);
+
+            AlgorithmExecution<Boolean> baselineExec = resolver.invoke(
+                    baselineSlot,
+                    "customer-1",
+                    (Ranker<String, String> ranker) -> ranker.rank(
+                            RankingRequest.ofAvailableActions("r1", "shared", List.of())).decisions().isEmpty());
+            AlgorithmExecution<Boolean> proposalExec = resolver.invoke(
+                    proposalSlot,
+                    "customer-1",
+                    (Ranker<String, String> ranker) -> ranker.rank(
+                            RankingRequest.ofAvailableActions("r2", "shared", List.of())).decisions().isEmpty());
+
+            assertTrue(baselineExec.result());
+            assertTrue(proposalExec.result());
+            assertEquals("baseline/root-slot", baselineExec.selection().rootSlot());
+            assertEquals("proposal-001/root-slot", proposalExec.selection().rootSlot());
+            assertEquals(
+                    Map.of(
+                            "baseline/root-slot", new SlotAssignment("1", parameterizedAlgorithm("proj-root")),
+                            "baseline/policy-slot", new SlotAssignment("2", parameterizedAlgorithm("child-a"))),
+                    baselineExec.selection().assignments());
+            assertEquals(
+                    Map.of(
+                            "proposal-001/root-slot", new SlotAssignment("11", parameterizedAlgorithm("proj-root")),
+                            "proposal-001/policy-slot", new SlotAssignment("2", parameterizedAlgorithm("child-b"))),
+                    proposalExec.selection().assignments());
+        } finally {
+            close(resolver, repository, emsClient);
         }
     }
 
@@ -971,6 +1341,166 @@ class LiveSlotGraphResolverTest {
         }
     }
 
+    @Test
+    void missingProjectDependencyIsSkippedOnlyWhenOptional() throws Exception {
+        ArtifactFixture artifacts = artifacts();
+        ServingSlot root = ServingSlot.builder("root-slot", new TypeToken<Ranker<String, String>>() {})
+                .project("proposal-1-0-0").touchpoints(Set.of("search")).build();
+        MutableEmsClient emsClient = new MutableEmsClient(Map.of(
+                root.slotKey(), rootSlot(11, artifacts.optionalRoot()),
+                "policy-slot", policySlot(artifacts.childA())));
+        AlgorithmRepository repository = repository(new DefinitionBackedDownloader(tempDir, artifacts.definitions()));
+        LiveSlotGraphResolver resolver = new LiveSlotGraphResolver(
+                Map.of(root.slotKey(), root), repository, emsClient, Duration.ofMinutes(1));
+        try {
+            resolver.refreshNow();
+            var selected = resolver.invokeVariant(root, "customer-1", "11",
+                    (Ranker<String, String> ranker) -> ((TestRanker) ranker).name());
+            assertEquals("without-policy", selected.result());
+            assertEquals(List.of(root.slotKey(), "proposal-1-0-0/policy-slot"), emsClient.requestedSlots());
+
+            emsClient.setSlot(root.slotKey(), rootSlot(12, artifacts.root()));
+            SlotNotFoundException missing = assertThrows(SlotNotFoundException.class, resolver::refreshNow);
+            assertEquals("proposal-1-0-0/policy-slot", missing.slotName());
+            assertEquals(1, resolver.status().generation());
+        } finally {
+            close(resolver, repository, emsClient);
+        }
+    }
+
+    @Test
+    void sharedOptionalSlotHasOnePresencePerRefresh() throws Exception {
+        ArtifactFixture artifacts = artifacts();
+        AtomicInteger policyReads = new AtomicInteger();
+        MutableEmsClient emsClient = new MutableEmsClient(Map.of(
+                "root-slot", rootSlot(artifacts.optionalRoot()),
+                "other-root", rootSlot(artifacts.optionalRoot()),
+                "policy-slot", policySlot(artifacts.childA()))) {
+            @Override
+            public Slot getDefaultVariantAndActiveExperiments(String name) throws IOException {
+                if (name.equals("policy-slot") && policyReads.incrementAndGet() == 1) {
+                    throw new SlotNotFoundException(name, "created immediately after this read");
+                }
+                return super.getDefaultVariantAndActiveExperiments(name);
+            }
+        };
+        AlgorithmRepository repository = repository(new DefinitionBackedDownloader(tempDir, artifacts.definitions()));
+        LiveSlotGraphResolver resolver = new LiveSlotGraphResolver(
+                Map.of("root-slot", servingSlot("root-slot", "search"),
+                        "other-root", servingSlot("other-root", "homepage")),
+                repository, emsClient, Duration.ofMinutes(1));
+        try {
+            resolver.refreshNow();
+            assertEquals("without-policy", invokeName(resolver, "root-slot"));
+            assertEquals("without-policy", invokeName(resolver, "other-root"));
+            assertEquals(1, policyReads.get());
+
+            resolver.refreshNow();
+            assertEquals("with-policy", invokeName(resolver, "root-slot"));
+            assertEquals("with-policy", invokeName(resolver, "other-root"));
+            assertEquals(2, policyReads.get());
+        } finally {
+            close(resolver, repository, emsClient);
+        }
+    }
+
+    @Test
+    void optionalDependencySlotAbsentFromEmsLeavesTheRootRunningWithoutIt() throws Exception {
+        ArtifactFixture artifacts = artifacts();
+        MutableEmsClient emsClient = new MutableEmsClient(Map.of("root-slot", rootSlot(artifacts.optionalRoot())));
+        AlgorithmRepository repository = repository(
+                new DefinitionBackedDownloader(tempDir, artifacts.definitions()));
+        LiveSlotGraphResolver resolver = new LiveSlotGraphResolver(
+                Map.of("root-slot", servingSlot("root-slot", "search")),
+                repository,
+                emsClient,
+                Duration.ofMinutes(1));
+
+        try {
+            resolver.refreshNow();
+
+            assertEquals(Set.of("root-slot"), resolver.status().assignments().keySet());
+            assertEquals(List.of("root-slot", "policy-slot"), emsClient.requestedSlots());
+            assertEquals("without-policy", invokeName(resolver, "root-slot"));
+        } finally {
+            close(resolver, repository, emsClient);
+        }
+    }
+
+    @Test
+    void optionalDependencySlotPresentInEmsIsLoadedAndInjected() throws Exception {
+        ArtifactFixture artifacts = artifacts();
+        MutableEmsClient emsClient = new MutableEmsClient(Map.of(
+                "root-slot", rootSlot(artifacts.optionalRoot()),
+                "policy-slot", policySlot(artifacts.childA())));
+        AlgorithmRepository repository = repository(
+                new DefinitionBackedDownloader(tempDir, artifacts.definitions()));
+        LiveSlotGraphResolver resolver = new LiveSlotGraphResolver(
+                Map.of("root-slot", servingSlot("root-slot", "search")),
+                repository,
+                emsClient,
+                Duration.ofMinutes(1));
+
+        try {
+            resolver.refreshNow();
+
+            assertEquals(Set.of("root-slot", "policy-slot"), resolver.status().assignments().keySet());
+            assertEquals("with-policy", invokeName(resolver, "root-slot"));
+        } finally {
+            close(resolver, repository, emsClient);
+        }
+    }
+
+    @Test
+    void absentSlotStillFailsWhenADependentDoesNotDeclareItOptional() throws Exception {
+        ArtifactFixture artifacts = artifacts();
+        MutableEmsClient emsClient = new MutableEmsClient(Map.of("root-slot", rootSlot(artifacts.root())));
+        AlgorithmRepository repository = repository(
+                new DefinitionBackedDownloader(tempDir, artifacts.definitions()));
+        LiveSlotGraphResolver resolver = new LiveSlotGraphResolver(
+                Map.of("root-slot", servingSlot("root-slot", "search")),
+                repository,
+                emsClient,
+                Duration.ofMinutes(1));
+
+        try {
+            SlotNotFoundException failure = assertThrows(SlotNotFoundException.class, resolver::refreshNow);
+
+            assertEquals("policy-slot", failure.slotName());
+            assertFalse(resolver.status().ready());
+        } finally {
+            close(resolver, repository, emsClient);
+        }
+    }
+
+    @Test
+    void absentConfiguredRootSlotAlwaysFails() throws Exception {
+        ArtifactFixture artifacts = artifacts();
+        MutableEmsClient emsClient = new MutableEmsClient(Map.of());
+        AlgorithmRepository repository = repository(
+                new DefinitionBackedDownloader(tempDir, artifacts.definitions()));
+        LiveSlotGraphResolver resolver = new LiveSlotGraphResolver(
+                Map.of("root-slot", servingSlot("root-slot", "search")),
+                repository,
+                emsClient,
+                Duration.ofMinutes(1));
+
+        try {
+            SlotNotFoundException failure = assertThrows(SlotNotFoundException.class, resolver::refreshNow);
+
+            assertEquals("root-slot", failure.slotName());
+        } finally {
+            close(resolver, repository, emsClient);
+        }
+    }
+
+    private static String invokeName(LiveSlotGraphResolver resolver, String rootSlot) {
+        return resolver.invoke(
+                servingSlot(rootSlot, "search"),
+                "customer-1",
+                (Ranker<String, String> ranker) -> ((TestRanker) ranker).name()).result();
+    }
+
     private MutableEmsClient multiRootEmsClient(ArtifactFixture artifacts) {
         return new MutableEmsClient(Map.of(
                 "root-slot", rootSlot(artifacts.root()),
@@ -1079,8 +1609,12 @@ class LiveSlotGraphResolverTest {
                 .build();
     }
 
-    private static AlgorithmRepository repository(AlgorithmDownloader downloader) {
-        return new AlgorithmRepository(downloader, null, AlgorithmDependencies.empty());
+    private AlgorithmRepository repository(AlgorithmDownloader downloader) {
+        return new AlgorithmRepository(
+                downloader,
+                new ParameterArtifactMirror(tempDir.resolve("published-parameters")),
+                null,
+                AlgorithmDependencies.empty());
     }
 
     private static void close(
@@ -1112,6 +1646,7 @@ class LiveSlotGraphResolverTest {
         AlgorithmMetadata childB = metadata("child-b");
         AlgorithmMetadata unusedRoot = metadata("unused-root");
         AlgorithmMetadata badRoot = metadata("bad-root");
+        AlgorithmMetadata optionalRoot = metadata("optional-root");
         Map<AlgorithmMetadata, Map<String, String>> definitions = new LinkedHashMap<>();
         definitions.put(root, Map.of(
                 "root-algorithm-definition.json", definition(
@@ -1130,7 +1665,13 @@ class LiveSlotGraphResolverTest {
                 "unused-root-algorithm-definition.json", definition("unused-root", RootFactory.class, null)));
         definitions.put(badRoot, Map.of(
                 "bad-root-algorithm-definition.json", definition("bad-root", BadRootFactory.class, null)));
-        return new ArtifactFixture(root, childA, childB, unusedRoot, badRoot, Map.copyOf(definitions));
+        definitions.put(optionalRoot, Map.of(
+                "optional-root-algorithm-definition.json", definition(
+                        "optional-root",
+                        OptionalPolicyRootFactory.class,
+                        "\"dependencies\": {\"policy-slot\": {\"scope\": \"slot\", \"optional\": true}}")));
+        return new ArtifactFixture(
+                root, childA, childB, unusedRoot, badRoot, optionalRoot, Map.copyOf(definitions));
     }
 
     private static String definition(String name, Class<?> factoryClass, String dependencies) {
@@ -1142,6 +1683,88 @@ class LiveSlotGraphResolverTest {
                   "algorithm_factory_classname": "%s"%s
                 }
                 """.formatted(name, factoryClass.getName(), dependencyField);
+    }
+
+    private static String incrementalStateDefinition() {
+        return """
+                {
+                  "algorithm_name": "state",
+                  "algorithm_version": "1",
+                  "algorithm_factory_classname": "%s",
+                  "source_data": {
+                    "events": {
+                      "window": "PT15M",
+                      "lag": "PT0S",
+                      "partition_duration": "PT15M",
+                      "uri": "s3://bucket/events/"
+                    }
+                  },
+                  "parameter_updates": {
+                    "snapshot_interval": "P1D",
+                    "patch_interval": "PT15M"
+                  }
+                }
+                """.formatted(IncrementalStateFactory.class.getName());
+    }
+
+    private static Path writeStateArtifact(
+            Path root,
+            String definition,
+            String id,
+            String kind,
+            Instant base,
+            Instant target,
+            String value) throws Exception {
+        ObjectNode metadata = JSON.createObjectNode()
+                .put("algorithm_name", "state")
+                .put("algorithm_version", "1")
+                .put("parameter_id", id)
+                .put("artifact_type", kind)
+                .put("training_cutoff_time", target.toString())
+                .put("ran_at", target.plusSeconds(1).toString());
+        if (base != null) {
+            metadata.put("base_training_cutoff_time", base.toString());
+        }
+        metadata.set("algorithm_definition", JSON.readTree(definition));
+        metadata.putObject("inputs")
+                .putObject("events")
+                .put("source_uri", "s3://bucket/events/")
+                .putArray("partitions")
+                .addObject().put("label", target.minusSeconds(900).toString());
+        String suffix = kind.equals("snapshot") ? "-snapshot.zip" : "-patch.zip";
+        Path archive = root.resolve("state/1/" + id + "/" + id + suffix);
+        Files.createDirectories(archive.getParent());
+        try (ZipOutputStream output = new ZipOutputStream(Files.newOutputStream(archive))) {
+            output.putNextEntry(new ZipEntry("state/algorithm-parameters.json"));
+            output.write(JSON.writeValueAsBytes(metadata));
+            output.closeEntry();
+            output.putNextEntry(new ZipEntry("state/value.txt"));
+            output.write(value.getBytes(StandardCharsets.UTF_8));
+            output.closeEntry();
+        }
+        return archive;
+    }
+
+    private static String invokeState(LiveSlotGraphResolver resolver, String slot, String touchpoint) {
+        return resolver.invoke(
+                        servingSlot(slot, touchpoint),
+                        "customer",
+                        (Ranker<String, String> ranker) -> stateValue(ranker))
+                .result();
+    }
+
+    private static void assertNoDownloads(Path staging) throws IOException {
+        try (var files = Files.list(staging)) {
+            assertEquals(List.of(), files.toList());
+        }
+    }
+
+    private static String stateValue(Ranker<String, String> ranker) {
+        RankingRequest<String, String> request = RankingRequest.ofAvailableActions(
+                "request",
+                "shared",
+                List.of());
+        return (String) ranker.rank(request).additionalProperties().get("state");
     }
 
     private static ParameterizedAlgorithmId parameterizedAlgorithm(String name) {
@@ -1227,6 +1850,7 @@ class LiveSlotGraphResolverTest {
             AlgorithmMetadata childB,
             AlgorithmMetadata unusedRoot,
             AlgorithmMetadata badRoot,
+            AlgorithmMetadata optionalRoot,
             Map<AlgorithmMetadata, Map<String, String>> definitions) {
     }
 
@@ -1236,7 +1860,40 @@ class LiveSlotGraphResolverTest {
             Map<String, ServingSlot> servingSlots) {
     }
 
-    private static final class MutableEmsClient extends ExperimentManagementServiceClient {
+    private static class MutableEmsClient extends ExperimentManagementServiceClient {
+        private final Map<AlgorithmId, AlgorithmMetadata> algorithms = new LinkedHashMap<>();
+        private final Map<String, ParameterRevision> revisions = new LinkedHashMap<>();
+        private Runnable afterAlgorithmRead;
+        private boolean s3Parameters;
+
+        private void register(AlgorithmMetadata code, Path archive, String type, Instant cutoff, Instant base, boolean select) {
+            String id = archive.getParent().getFileName().toString();
+            String uri = s3Parameters ? "s3://test" + archive.toAbsolutePath() : archive.toUri().toString();
+            revisions.put(id, new ParameterRevision(id, cutoff, type, base, uri));
+            if (select) algorithms.put(code.algorithmId(), new AlgorithmMetadata(code.algorithmName(), code.algorithmVersion(),
+                    id, code.absoluteS3AlgorithmJarPath(), uri));
+        }
+
+        @Override
+        public ParameterRevision getParameterRevision(String id) {
+            return revisions.get(id);
+        }
+
+        @Override
+        public ParameterRevision getLatestSnapshot(AlgorithmId id, Instant through) {
+            return revisions.values().stream().filter(revision -> revision.artifactType().equals("snapshot")
+                            && !revision.trainingCutoffTime().isAfter(through))
+                    .max(java.util.Comparator.comparing(ParameterRevision::trainingCutoffTime)
+                            .thenComparing(ParameterRevision::parameterId)).orElseThrow();
+        }
+
+        @Override
+        public List<ParameterRevision> getParameterRevisions(AlgorithmId id, Instant from, Instant through) {
+            return revisions.values().stream().filter(revision -> revision.trainingCutoffTime().isAfter(from)
+                    && !revision.trainingCutoffTime().isAfter(through)).toList();
+        }
+
+        private final List<AlgorithmId> requestedAlgorithms = new java.util.ArrayList<>();
         private final Map<String, Slot> slots = new LinkedHashMap<>();
         private final List<String> requestedSlots = new java.util.ArrayList<>();
         private final Set<String> failingSlots = new HashSet<>();
@@ -1251,6 +1908,38 @@ class LiveSlotGraphResolverTest {
                     Duration.ofSeconds(1),
                     () -> null);
             this.slots.putAll(slots);
+        }
+
+        @Override
+        public AlgorithmWithRevisions getAlgorithm(AlgorithmId id) throws IOException {
+            requestedAlgorithms.add(id);
+            AlgorithmMetadata metadata = algorithms.get(id);
+            if (metadata == null) {
+                throw new IOException("Unknown independently registered algorithm " + id);
+            }
+            ParameterRevision target = revisions.get(metadata.latestAlgorithmParameter());
+            List<ParameterRevision> selected = List.of();
+            if (target != null) {
+                selected = List.of(target);
+                if (target.artifactType().equals("patch")) {
+                    var bootstrap = getLatestSnapshot(id, target.baseTrainingCutoffTime());
+                    selected = java.util.stream.Stream.concat(java.util.stream.Stream.of(bootstrap),
+                            getParameterRevisions(id, bootstrap.trainingCutoffTime(), target.trainingCutoffTime()).stream())
+                            .toList();
+                }
+            }
+            var result = new AlgorithmWithRevisions(metadata, selected);
+            if (afterAlgorithmRead != null) {
+                var action = afterAlgorithmRead;
+                afterAlgorithmRead = null;
+                action.run();
+            }
+            return result;
+        }
+
+        @Override
+        public Slot getDefaultVariantAndActiveExperiments(String project, String slotName) throws IOException {
+            return getDefaultVariantAndActiveExperiments(ServingSlot.qualify(project, slotName));
         }
 
         @Override
@@ -1273,7 +1962,7 @@ class LiveSlotGraphResolverTest {
             }
             Slot slot = slots.get(slotName);
             if (slot == null) {
-                throw new IOException("Unknown EMS slot " + slotName);
+                throw new SlotNotFoundException(slotName, "not configured in the test");
             }
             return slot;
         }
@@ -1333,7 +2022,9 @@ class LiveSlotGraphResolverTest {
 
         @Override
         public DownloadedAlgorithmArtifact downloadAlgorithmArtifact(AlgorithmMetadata metadata) {
-            Map<String, String> artifactDefinitions = definitions.get(metadata);
+            Map<String, String> artifactDefinitions = definitions.entrySet().stream()
+                    .filter(entry -> entry.getKey().algorithmId().equals(metadata.algorithmId()))
+                    .map(Map.Entry::getValue).findFirst().orElse(null);
             if (artifactDefinitions == null) {
                 throw new IllegalArgumentException("No test artifact for " + metadata.algorithmId());
             }
@@ -1365,6 +2056,7 @@ class LiveSlotGraphResolverTest {
         @Override
         public AlgorithmGraph<?> loadAlgorithmGraph(
                 AlgorithmMetadata metadata,
+                AlgorithmDefinition algorithmDefinition,
                 DownloadedAlgorithmArtifact artifact,
                 File parameterFile,
                 AlgorithmDependencies hostBindings,
@@ -1376,6 +2068,7 @@ class LiveSlotGraphResolverTest {
             graphLoadCount++;
             return super.loadAlgorithmGraph(
                     metadata,
+                    algorithmDefinition,
                     artifact,
                     parameterFile,
                     hostBindings,
@@ -1401,6 +2094,115 @@ class LiveSlotGraphResolverTest {
                 AlgorithmDependencies dependencies) {
             dependencies.only("bridge", new TypeToken<Ranker<String, String>>() {});
             return new TestRanker("root");
+        }
+    }
+
+    public static final class OptionalPolicyRootFactory implements CompositeAlgorithmFactory<Ranker<String, String>> {
+        @Override
+        public Ranker<String, String> create(
+                ExecutionContext executionContext,
+                Optional<LocalStateStorage> localStateStorage,
+                Optional<JsonNode> hyperparameters,
+                Map<String, java.io.InputStream> parameters,
+                AlgorithmDependencies dependencies) {
+            boolean bound = dependencies.optional("policy-slot", new TypeToken<Ranker<String, String>>() {})
+                    .isPresent();
+            return new TestRanker(bound ? "with-policy" : "without-policy");
+        }
+    }
+
+    public static final class IncrementalRootFactory implements CompositeAlgorithmFactory<Ranker<String, String>> {
+        @Override
+        public Ranker<String, String> create(
+                ExecutionContext executionContext,
+                Optional<LocalStateStorage> localStateStorage,
+                Optional<JsonNode> hyperparameters,
+                Map<String, InputStream> parameters,
+                AlgorithmDependencies dependencies) {
+            return new DelegatingStateRanker(
+                    dependencies.only("state", new TypeToken<ReplayableFeatureState<StateValue>>() {}));
+        }
+    }
+
+    public static final class IncrementalStateFactory
+            implements ReplayableFeatureStateFactory<StateValue> {
+        private static final AtomicInteger SNAPSHOTS = new AtomicInteger();
+        private static final AtomicInteger PATCHES = new AtomicInteger();
+
+        @Override
+        public StateValue create(
+                AlgorithmParameterMetadata snapshotMetadata,
+                ExecutionContext context,
+                Optional<LocalStateStorage> storage,
+                Map<String, InputStream> snapshotInputs,
+                Optional<JsonNode> hyperparameters) {
+            String state = readState(snapshotInputs);
+            SNAPSHOTS.incrementAndGet();
+            return new StateValue(state);
+        }
+
+        @Override
+        public StateValue createPatched(
+                StateValue previous,
+                AlgorithmParameterMetadata previousMetadata,
+                AlgorithmParameterMetadata targetMetadata,
+                ExecutionContext executionContext,
+                Optional<LocalStateStorage> localStateStorage,
+                Map<String, InputStream> patchInputs,
+                Optional<JsonNode> hyperparameters) {
+            String state = readState(patchInputs);
+            PATCHES.incrementAndGet();
+            return new StateValue(state);
+        }
+
+        private static void reset() {
+            SNAPSHOTS.set(0);
+            PATCHES.set(0);
+        }
+
+        private static int snapshotConstructions() {
+            return SNAPSHOTS.get();
+        }
+
+        private static int patchApplications() {
+            return PATCHES.get();
+        }
+
+        private static String readState(Map<String, InputStream> parameters) {
+            try {
+                String value = new String(parameters.get("value.txt").readAllBytes(), StandardCharsets.UTF_8);
+                return Integer.toString(Integer.parseInt(value));
+            } catch (IOException error) {
+                throw new RuntimeException(error);
+            }
+        }
+    }
+
+    private static final class StateValue implements AutoCloseable {
+        private final String value;
+        private boolean closed;
+
+        private StateValue(String value) {
+            this.value = value;
+        }
+
+        public String value() {
+            if (closed) {
+                throw new IllegalStateException("Incremental state was closed while still in use");
+            }
+            return value;
+        }
+
+        @Override
+        public void close() {
+            closed = true;
+        }
+    }
+
+    private record DelegatingStateRanker(ReplayableFeatureState<StateValue> state) implements Ranker<String, String> {
+        @Override
+        public RankingResponse<String> rank(RankingRequest<String, String> request) {
+            return RankingResponse.newResponse(List.of(), Map.of("state", state.forRequest(request).value()));
         }
     }
 

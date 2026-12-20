@@ -9,12 +9,12 @@ import java.util.Objects;
 
 public class ThemedTopKResponse<ACTION> extends TopKResponse<ACTION> {
     private final String actionListId;
-    private final Map<String, String> actionListMetadata;
+    private final Map<String, Object> actionListMetadata;
 
     private ThemedTopKResponse(
             String actionListId,
             List<TopKDecision<ACTION>> topKDecisions,
-            Map<String, String> actionListMetadata,
+            Map<String, Object> actionListMetadata,
             FeatureStoreResponseContainer featureStoreResponseContainer,
             Map<String, Object> additionalProperties) {
         super(topKDecisions, featureStoreResponseContainer, additionalProperties);
@@ -36,7 +36,7 @@ public class ThemedTopKResponse<ACTION> extends TopKResponse<ACTION> {
         return actionListId;
     }
 
-    public Map<String, String> getActionListMetadata() {
+    public Map<String, Object> getActionListMetadata() {
         return actionListMetadata;
     }
 
@@ -49,7 +49,7 @@ public class ThemedTopKResponse<ACTION> extends TopKResponse<ACTION> {
     public static <ACTION> ThemedTopKResponse<ACTION> newResponse(
             String actionListId,
             List<TopKDecision<ACTION>> topKDecisions,
-            Map<String, String> actionListMetadata) {
+            Map<String, Object> actionListMetadata) {
         return new ThemedTopKResponse<>(
                 Objects.requireNonNull(actionListId, "actionListId cannot be null"),
                 Objects.requireNonNull(topKDecisions, "topKDecisions cannot be null"),
@@ -62,7 +62,7 @@ public class ThemedTopKResponse<ACTION> extends TopKResponse<ACTION> {
     public static <ACTION> ThemedTopKResponse<ACTION> newResponse(
             String actionListId,
             List<TopKDecision<ACTION>> topKDecisions,
-            Map<String, String> actionListMetadata,
+            Map<String, Object> actionListMetadata,
             FeatureStoreResponseContainer featureStoreResponseContainer) {
         return new ThemedTopKResponse<>(
                 Objects.requireNonNull(actionListId, "actionListId cannot be null"),
@@ -76,7 +76,7 @@ public class ThemedTopKResponse<ACTION> extends TopKResponse<ACTION> {
     public static <ACTION> ThemedTopKResponse<ACTION> newResponse(
             String actionListId,
             List<TopKDecision<ACTION>> topKDecisions,
-            Map<String, String> actionListMetadata,
+            Map<String, Object> actionListMetadata,
             Map<String, Object> additionalProperties) {
         return new ThemedTopKResponse<>(
                 Objects.requireNonNull(actionListId, "actionListId cannot be null"),
@@ -90,7 +90,7 @@ public class ThemedTopKResponse<ACTION> extends TopKResponse<ACTION> {
     public static <ACTION> ThemedTopKResponse<ACTION> newResponse(
             String actionListId,
             List<TopKDecision<ACTION>> topKDecisions,
-            Map<String, String> actionListMetadata,
+            Map<String, Object> actionListMetadata,
             FeatureStoreResponseContainer featureStoreResponseContainer,
             Map<String, Object> additionalProperties) {
         return new ThemedTopKResponse<>(
@@ -105,7 +105,7 @@ public class ThemedTopKResponse<ACTION> extends TopKResponse<ACTION> {
     public static class Builder<ACTION> {
         private final String actionListId;
         private final List<TopKDecision<ACTION>> topKDecisions;
-        private Map<String, String> actionListMetadata = Collections.emptyMap();
+        private Map<String, Object> actionListMetadata = Collections.emptyMap();
         private FeatureStoreResponseContainer featureStoreResponseContainer = FeatureStoreResponseContainer.empty();
         private Map<String, Object> additionalProperties = Collections.emptyMap();
 
@@ -114,7 +114,7 @@ public class ThemedTopKResponse<ACTION> extends TopKResponse<ACTION> {
             this.topKDecisions = Objects.requireNonNull(topKDecisions, "topKDecisions cannot be null");
         }
 
-        public Builder<ACTION> withActionListMetadata(Map<String, String> actionListMetadata) {
+        public Builder<ACTION> withActionListMetadata(Map<String, Object> actionListMetadata) {
             this.actionListMetadata = actionListMetadata != null ? actionListMetadata : Collections.emptyMap();
             return this;
         }

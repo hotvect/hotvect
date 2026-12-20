@@ -29,6 +29,11 @@ from hotvect.utils import (
 )
 
 
+def test_run_id_is_alphanumeric_even_for_all_zero_random_bytes(monkeypatch):
+    monkeypatch.setattr("hotvect.utils.secrets.token_hex", lambda _: "00000000")
+    assert utils.generate_runid() == "a"
+
+
 @given(
     num_git_ref=st.integers(min_value=1, max_value=12),
     num_runs=st.integers(min_value=1, max_value=30),
@@ -817,45 +822,55 @@ def test_stream_output_raises_on_failure():
 
 
 def test_resolve_data_dependency_s3_uri_string_form():
-    """Test resolution of string-form s3_uri."""
+    """Test resolution of string-form uri."""
     dep = DataDependency(
         algorithm_name="test-algo",
         algorithm_version="1.0.0",
         data_prefix="my_data",
         data_dates={date(2025, 10, 23)},
         data_type="test",
-        additional_properties={"s3_uri": "s3://bucket/path/"},
+        additional_properties={"uri": "s3://bucket/path/"},
     )
     result = resolve_data_dependency_s3_uri(dep)
     assert result == "s3://bucket/path/"
 
 
 def test_resolve_data_dependency_s3_uri_dict_form_production():
-    """Test resolution of dict-form s3_uri with production environment."""
+    """Test resolution of dict-form uri with production environment."""
     dep = DataDependency(
         algorithm_name="test-algo",
         algorithm_version="1.0.0",
         data_prefix="my_data",
         data_dates={date(2025, 10, 23)},
         data_type="test",
-        additional_properties={"s3_uri": {"production": "s3://prod-bucket/", "staging": "s3://stage-bucket/"}},
+        additional_properties={
+            "uri": {
+                "production": "s3://example-production-bucket/data/",
+                "staging": "s3://example-staging-bucket/data/",
+            }
+        },
     )
     result = resolve_data_dependency_s3_uri(dep, environment="production")
-    assert result == "s3://prod-bucket/"
+    assert result == "s3://example-production-bucket/data/"
 
 
 def test_resolve_data_dependency_s3_uri_dict_form_staging():
-    """Test resolution of dict-form s3_uri with staging environment."""
+    """Test resolution of dict-form uri with staging environment."""
     dep = DataDependency(
         algorithm_name="test-algo",
         algorithm_version="1.0.0",
         data_prefix="my_data",
         data_dates={date(2025, 10, 23)},
         data_type="test",
-        additional_properties={"s3_uri": {"production": "s3://prod-bucket/", "staging": "s3://stage-bucket/"}},
+        additional_properties={
+            "uri": {
+                "production": "s3://example-production-bucket/data/",
+                "staging": "s3://example-staging-bucket/data/",
+            }
+        },
     )
     result = resolve_data_dependency_s3_uri(dep, environment="staging")
-    assert result == "s3://stage-bucket/"
+    assert result == "s3://example-staging-bucket/data/"
 
 
 def test_resolve_data_dependency_s3_uri_dict_form_case_sensitive():
@@ -866,13 +881,18 @@ def test_resolve_data_dependency_s3_uri_dict_form_case_sensitive():
         data_prefix="my_data",
         data_dates={date(2025, 10, 23)},
         data_type="test",
-        additional_properties={"s3_uri": {"Production": "s3://prod-bucket/", "STAGING": "s3://stage-bucket/"}},
+        additional_properties={
+            "uri": {
+                "Production": "s3://example-production-bucket/data/",
+                "STAGING": "s3://example-staging-bucket/data/",
+            }
+        },
     )
 
-    assert resolve_data_dependency_s3_uri(dep, environment="Production") == "s3://prod-bucket/"
-    assert resolve_data_dependency_s3_uri(dep, environment="STAGING") == "s3://stage-bucket/"
+    assert resolve_data_dependency_s3_uri(dep, environment="Production") == "s3://example-production-bucket/data/"
+    assert resolve_data_dependency_s3_uri(dep, environment="STAGING") == "s3://example-staging-bucket/data/"
 
-    with pytest.raises(ValueError, match=r"Environment 'production' not found"):
+    with pytest.raises(ValueError, match=r"Missing uri environment 'production'"):
         resolve_data_dependency_s3_uri(dep, environment="production")
 
 
@@ -884,19 +904,24 @@ def test_resolve_data_dependency_s3_uri_dict_form_missing_environment():
         data_prefix="my_data",
         data_dates={date(2025, 10, 23)},
         data_type="test",
-        additional_properties={"s3_uri": {"production": "s3://prod-bucket/", "staging": "s3://stage-bucket/"}},
+        additional_properties={
+            "uri": {
+                "production": "s3://example-production-bucket/data/",
+                "staging": "s3://example-staging-bucket/data/",
+            }
+        },
     )
 
     with pytest.raises(ValueError) as exc_info:
         resolve_data_dependency_s3_uri(dep, environment="test")
 
-    assert "Environment 'test' not found" in str(exc_info.value)
+    assert "Missing uri environment 'test'" in str(exc_info.value)
     assert "production" in str(exc_info.value)
     assert "staging" in str(exc_info.value)
 
 
 def test_resolve_data_dependency_s3_uri_fallback_to_default():
-    """Test fallback to default_s3_base when no s3_uri."""
+    """Test fallback to default_s3_base when no URI is declared."""
     dep = DataDependency(
         algorithm_name="test-algo",
         algorithm_version="1.0.0",

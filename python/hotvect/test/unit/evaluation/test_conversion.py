@@ -81,7 +81,7 @@ def test_extract_evaluation_rejects_contradictory_algorithm_definition_identity(
 def test_extract_evaluation_preserves_run_suffix_with_matching_base_identity():
     result = extract_evaluation(
         {
-            "algorithm_id": "algo@1.0.0-3day-hv10.12.0",
+            "algorithm_id": "algo@1.0.0-example-run",
             "test_data_time": "2000-01-01",
             "algorithm_definition": {
                 "algorithm_name": "algo",
@@ -94,7 +94,7 @@ def test_extract_evaluation_preserves_run_suffix_with_matching_base_identity():
     )
 
     assert result is not None
-    assert result["algorithm_id"] == "algo@1.0.0-3day-hv10.12.0"
+    assert result["algorithm_id"] == "algo@1.0.0-example-run"
 
 
 def test_extract_evaluation_rejects_empty_run_suffix():

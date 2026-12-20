@@ -1,5 +1,7 @@
 import importlib.util
-from datetime import date
+import json
+import zipfile
+from datetime import datetime, timezone
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from shutil import copyfile
@@ -138,7 +140,9 @@ def test_resolve_encoded_file_rejects_gzipped_extensionless_part(tmp_path: Path)
         module.resolve_encoded_file(str(tmp_path))
 
 
-def test_algorithm_pipeline_train_runs_catboost_train_on_mock_encoded_tsv(tmp_path: Path):
+def test_algorithm_pipeline_train_runs_catboost_train_on_mock_encoded_tsv(
+    tmp_path: Path,
+):
     pytest.importorskip("catboost")
     catboost_train_path = _catboost_train_path()
     algorithm_definition = {
@@ -146,7 +150,7 @@ def test_algorithm_pipeline_train_runs_catboost_train_on_mock_encoded_tsv(tmp_pa
         "algorithm_version": "1.0.0",
         "algorithm_factory_classname": "example.CatBoostFactory",
         "training_command": (
-            "LAST_TEST_TIME={{ last_test_time.strftime('%Y-%m-%d') }} {{ python_executable }} "
+            "LAST_TEST_TIME={{ training_cutoff_time.strftime('%Y-%m-%d') }} {{ python_executable }} "
             f"{catboost_train_path} "
             "--algorithm_definition_path {{ algorithm_definition_path }} "
             "--algorithm_jar_path {{ algorithm_jar_path }} "
@@ -159,7 +163,13 @@ def test_algorithm_pipeline_train_runs_catboost_train_on_mock_encoded_tsv(tmp_pa
             "iterations": 2,
             "verbose": False,
             "text_processing": {
-                "tokenizers": [{"tokenizer_id": "Space", "separator_type": "ByDelimiter", "delimiter": " "}],
+                "tokenizers": [
+                    {
+                        "tokenizer_id": "Space",
+                        "separator_type": "ByDelimiter",
+                        "delimiter": " ",
+                    }
+                ],
                 "dictionaries": [
                     {
                         "dictionary_id": "Word",
@@ -179,16 +189,19 @@ def test_algorithm_pipeline_train_runs_catboost_train_on_mock_encoded_tsv(tmp_pa
             },
         },
     }
+    algorithm_jar = tmp_path / "algorithm.jar"
+    with zipfile.ZipFile(algorithm_jar, "w") as jar:
+        jar.writestr("catboost-algo-algorithm-definition.json", json.dumps(algorithm_definition))
     pipeline = AlgorithmPipeline(
         algorithm_pipeline_context=AlgorithmPipelineContext(
-            algorithm_jar_path=tmp_path / "algorithm.jar",
+            algorithm_jar_path=algorithm_jar,
             data_base_path=tmp_path / "data",
             metadata_base_path=tmp_path / "metadata",
             output_base_path=tmp_path / "output",
             jvm_options=[],
         ),
         algorithm_definition=algorithm_definition,
-        last_test_time=date(2000, 2, 17),
+        training_cutoff_time=datetime(2000, 2, 17, tzinfo=timezone.utc),
         evaluation_func=None,
     )
     encoded_dir = Path(pipeline.encoded_data_file_path())

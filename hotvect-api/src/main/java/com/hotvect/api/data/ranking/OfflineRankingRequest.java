@@ -3,7 +3,9 @@ package com.hotvect.api.data.ranking;
 import com.hotvect.api.data.AvailableAction;
 import com.hotvect.api.data.FeatureStoreResponseContainer;
 import com.hotvect.api.data.OfflineRequest;
+import com.hotvect.api.algodefinition.AlgorithmRuntimeId;
 
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
@@ -16,6 +18,7 @@ import java.util.Objects;
  */
 public class OfflineRankingRequest<SHARED, ACTION> extends RankingRequest<SHARED, ACTION> implements OfflineRequest<SHARED> {
     private final FeatureStoreResponseContainer featureStoreResponseContainer;
+    private final AlgorithmRuntimeId recordedRuntimeId;
 
     private OfflineRankingRequest(
             String exampleId,
@@ -28,6 +31,7 @@ public class OfflineRankingRequest<SHARED, ACTION> extends RankingRequest<SHARED
                 featureStoreResponseContainer,
                 "featureStoreResponseContainer cannot be null"
         );
+        this.recordedRuntimeId = null;
     }
 
     private OfflineRankingRequest(
@@ -46,11 +50,25 @@ public class OfflineRankingRequest<SHARED, ACTION> extends RankingRequest<SHARED
             FeatureStoreResponseContainer featureStoreResponseContainer,
             Map<String, Object> additionalProperties
     ) {
-        super(exampleId, shared, availableActions, additionalProperties);
+        this(exampleId, shared, availableActions, featureStoreResponseContainer,
+                additionalProperties, null, null);
+    }
+
+    private OfflineRankingRequest(
+            String exampleId,
+            SHARED shared,
+            Collection<AvailableAction<ACTION>> availableActions,
+            FeatureStoreResponseContainer featureStoreResponseContainer,
+            Map<String, Object> additionalProperties,
+            Instant occurredAt,
+            AlgorithmRuntimeId recordedRuntimeId
+    ) {
+        super(exampleId, shared, availableActions, additionalProperties, occurredAt);
         this.featureStoreResponseContainer = Objects.requireNonNull(
                 featureStoreResponseContainer,
                 "featureStoreResponseContainer cannot be null"
         );
+        this.recordedRuntimeId = recordedRuntimeId;
     }
 
     @Override
@@ -59,17 +77,23 @@ public class OfflineRankingRequest<SHARED, ACTION> extends RankingRequest<SHARED
     }
 
     @Override
+    public AlgorithmRuntimeId recordedRuntimeId() {
+        return recordedRuntimeId;
+    }
+
+    @Override
     public boolean equals(Object o) {
         if (this == o) return true;
         if (o == null || getClass() != o.getClass()) return false;
         if (!super.equals(o)) return false;
         OfflineRankingRequest<?, ?> that = (OfflineRankingRequest<?, ?>) o;
-        return Objects.equals(featureStoreResponseContainer, that.featureStoreResponseContainer);
+        return Objects.equals(featureStoreResponseContainer, that.featureStoreResponseContainer)
+                && Objects.equals(recordedRuntimeId, that.recordedRuntimeId);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), featureStoreResponseContainer);
+        return Objects.hash(super.hashCode(), featureStoreResponseContainer, recordedRuntimeId);
     }
 
     public static <SHARED, ACTION> OfflineRankingRequest<SHARED, ACTION> ofAvailableActions(
@@ -109,6 +133,13 @@ public class OfflineRankingRequest<SHARED, ACTION> extends RankingRequest<SHARED
 
     public static <SHARED, ACTION> OfflineRankingRequest<SHARED, ACTION> ofAvailableActions(
             String exampleId, SHARED shared, List<AvailableAction<ACTION>> availableActions,
+            Map<String, Object> additionalProperties, Instant occurredAt) {
+        return ofAvailableActions(exampleId, shared, availableActions, FeatureStoreResponseContainer.empty(),
+                additionalProperties, occurredAt, null);
+    }
+
+    public static <SHARED, ACTION> OfflineRankingRequest<SHARED, ACTION> ofAvailableActions(
+            String exampleId, SHARED shared, List<AvailableAction<ACTION>> availableActions,
             FeatureStoreResponseContainer featureStoreResponseContainer,
             Map<String, Object> additionalProperties) {
         return new OfflineRankingRequest<>(
@@ -118,6 +149,18 @@ public class OfflineRankingRequest<SHARED, ACTION> extends RankingRequest<SHARED
                 featureStoreResponseContainer,
                 additionalProperties
         );
+    }
+
+    public static <SHARED, ACTION> OfflineRankingRequest<SHARED, ACTION> ofAvailableActions(
+            String exampleId, SHARED shared, List<AvailableAction<ACTION>> availableActions,
+            FeatureStoreResponseContainer featureStoreResponseContainer,
+            Map<String, Object> additionalProperties,
+            Instant occurredAt,
+            AlgorithmRuntimeId recordedRuntimeId
+    ) {
+        return new OfflineRankingRequest<>(exampleId, shared,
+                (Collection<AvailableAction<ACTION>>) availableActions,
+                featureStoreResponseContainer, additionalProperties, occurredAt, recordedRuntimeId);
     }
 
     /**
@@ -179,6 +222,7 @@ public class OfflineRankingRequest<SHARED, ACTION> extends RankingRequest<SHARED
         return "OfflineRankingRequest{" +
                 "exampleId='" + exampleId() + '\'' +
                 ", shared=" + shared() +
+                ", occurredAt=" + occurredAt() +
                 ", additionalProperties=" + additionalProperties() +
                 ", availableActions=" + actions() +
                 ", featureStoreResponseContainer=" + featureStoreResponseContainer +

@@ -38,7 +38,7 @@ hv algorithm train \
   --algorithm-jar /path/to/example-ranker.jar \
   --data-base-dir /path/to/data \
   --output-base-dir ./training-output \
-  --last-test-time 2000-01-01
+  --training-cutoff-time 2000-01-01T00:00:00Z
 ```
 
 Hotvect recursively prepares dependencies before the parent continues. A dependency may train, generate state, reuse
@@ -96,7 +96,7 @@ This affects data requirements:
 - training and source data are needed to prepare child parameters;
 - child test data is needed only when that child is evaluated;
 - parent test data remains separate;
-- each dependency resolves its dates from the shared `last_test_time` and its own lag/window settings.
+- each dependency resolves its dates from the shared `training_cutoff_time` and its own lag/window settings.
 
 Use `hv data dependencies inspect` with the same target and override as the planned run. See
 [Data dependencies](../data-dependencies/index.md).
@@ -120,11 +120,10 @@ The parent packages or consumes dependency artifacts according to its algorithm 
 children does not by itself define their order or data flow; that comes from the definitions and runtime wiring.
 
 Each private nested algorithm receives parameter streams from its own namespace in the parent graph's parameter ZIP.
-In online serving, every refresh selects the freshest available static-shared namespace by logical data date
-`last_test_time`, using `ran_at` to break ties between reruns of that date. The canonical code provider constructs one
-instance from that ZIP for every caller in the new generation; callers' parameter IDs never split it. A
-parameter-bearing shared namespace must include `last_test_time`, and a parameterized ZIP must package every node's
-files below that node's algorithm name.
+A shared child instead uses its own exact EMS algorithm registration and latest parameter, without a child slot or
+parent-bundle lookup. One child instance serves all its parents in a generation. Offline fixed compositions preserve
+the same declared name/version and bind the child's artifact explicitly. Parent ZIPs include private bytes and shared
+provenance, not shared bytes. Independent publication still permits one JAR or one training job for several outputs.
 
 ## Failure checklist
 

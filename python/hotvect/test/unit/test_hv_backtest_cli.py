@@ -1,31 +1,58 @@
-import importlib.util
 import json
 import logging
 import sys
-from importlib.machinery import SourceFileLoader
 from pathlib import Path
 
 import pytest
 
 from hotvect.backtest import BacktestResult
+from hotvect.cli import main as cli_main
 
 
-def _load_hv_module():
-    for parent in Path(__file__).resolve().parents:
-        candidate = parent / "bin" / "hv"
-        if candidate.exists():
-            loader = SourceFileLoader("hv_cli_backtest", str(candidate))
-            spec = importlib.util.spec_from_loader(loader.name, loader)
-            assert spec is not None
-            module = importlib.util.module_from_spec(spec)
-            loader.exec_module(module)
-            return module
-    raise FileNotFoundError("Could not locate bin/hv relative to test file")
+def test_backtest_passes_history_to_the_candidate_pipeline(monkeypatch, tmp_path):
+    from hotvect.offline.task import EmsHistorySource
+
+    captured = {}
+    monkeypatch.setattr("hotvect.extra.config.try_load_config", lambda: {})
+    monkeypatch.setattr(
+        "hotvect.backtest.run_backtest_on_git_references", lambda **kwargs: captured.update(kwargs) or []
+    )
+    assert (
+        cli_main.main(
+            [
+                "algorithm",
+                "backtest",
+                "--git-reference",
+                "candidate",
+                "--algo-repo-url",
+                "https://example.invalid/repo",
+                "--data-base-dir",
+                str(tmp_path / "data"),
+                "--output-base-dir",
+                str(tmp_path / "out"),
+                "--scratch-dir",
+                str(tmp_path / "scratch"),
+                "--training-cutoff-time",
+                "2000-10-29T00:00:00Z",
+                "--ems-slot",
+                "search",
+                "--ems-history",
+                str(tmp_path / "history.json"),
+                "--request-time-json-pointer",
+                "/time",
+                "--debug-data-json-pointer",
+                "/debug",
+            ]
+        )
+        == 0
+    )
+    assert captured["algorithm_source"] == EmsHistorySource(
+        "search", tmp_path / "history.json", "/time", debug_data_json_pointer="/debug"
+    )
+    assert captured["additional_jars"] is None
 
 
 def test_hv_backtest_exits_nonzero_when_remote_submission_returns_errors(monkeypatch, tmp_path: Path, caplog):
-    hv = _load_hv_module()
-
     monkeypatch.setattr("hotvect.extra.config.try_load_config", lambda: {})
     monkeypatch.setattr(
         "hotvect.backtest.run_backtest_on_git_references",
@@ -48,8 +75,8 @@ def test_hv_backtest_exits_nonzero_when_remote_submission_returns_errors(monkeyp
             str(tmp_path / "out"),
             "--scratch-dir",
             str(tmp_path / "scratch"),
-            "--last-test-time",
-            "2026-04-01",
+            "--training-cutoff-time",
+            "2000-04-01T00:00:00Z",
             "--sagemaker",
             "--sagemaker-job-prefix",
             "ml-exp-test",
@@ -64,7 +91,7 @@ def test_hv_backtest_exits_nonzero_when_remote_submission_returns_errors(monkeyp
 
     with caplog.at_level(logging.INFO):
         with pytest.raises(SystemExit) as excinfo:
-            hv.main()
+            cli_main.main()
 
     assert excinfo.value.code == 1
     assert "ExpiredToken: token expired" in caplog.text
@@ -72,8 +99,6 @@ def test_hv_backtest_exits_nonzero_when_remote_submission_returns_errors(monkeyp
 
 
 def test_hv_backtest_remote_success_keeps_zero_exit(monkeypatch, tmp_path: Path, caplog):
-    hv = _load_hv_module()
-
     monkeypatch.setattr("hotvect.extra.config.try_load_config", lambda: {})
     monkeypatch.setattr(
         "hotvect.backtest.run_backtest_on_git_references",
@@ -99,8 +124,8 @@ def test_hv_backtest_remote_success_keeps_zero_exit(monkeypatch, tmp_path: Path,
             str(tmp_path / "out"),
             "--scratch-dir",
             str(tmp_path / "scratch"),
-            "--last-test-time",
-            "2026-04-01",
+            "--training-cutoff-time",
+            "2000-04-01T00:00:00Z",
             "--sagemaker",
             "--sagemaker-job-prefix",
             "ml-exp-test",
@@ -114,23 +139,23 @@ def test_hv_backtest_remote_success_keeps_zero_exit(monkeypatch, tmp_path: Path,
     )
 
     with caplog.at_level(logging.INFO):
-        hv.main()
+        cli_main.main()
 
     assert "SageMaker jobs submitted successfully!" in caplog.text
     assert "Backtest execution completed" in caplog.text
 
 
-def test_hv_backtest_with_explicit_directories_does_not_load_config(monkeypatch, tmp_path: Path):
-    hv = _load_hv_module()
+def test_hv_backtest_with_explicit_directories_still_loads_shared_training_config(monkeypatch, tmp_path: Path):
+    captured = {}
+    monkeypatch.setattr("hotvect.extra.config.try_load_config", lambda: {"parameter_store": "s3://test/final"})
 
-    def fail_if_config_is_loaded():
-        pytest.fail("config should not be loaded when all backtest directories are explicit")
+    def run(**kwargs):
+        captured.update(kwargs)
+        return []
 
-    monkeypatch.setattr("hotvect.extra.config.load_config", fail_if_config_is_loaded)
-    monkeypatch.setattr("hotvect.extra.config.try_load_config", fail_if_config_is_loaded)
     monkeypatch.setattr(
         "hotvect.backtest.run_backtest_on_git_references",
-        lambda **_kwargs: [],
+        run,
     )
 
     monkeypatch.setattr(
@@ -149,16 +174,17 @@ def test_hv_backtest_with_explicit_directories_does_not_load_config(monkeypatch,
             str(tmp_path / "out"),
             "--scratch-dir",
             str(tmp_path / "scratch"),
-            "--last-test-time",
-            "2026-04-01",
+            "--training-cutoff-time",
+            "2000-04-01T00:00:00Z",
         ],
     )
 
-    hv.main()
+    cli_main.main()
+    assert captured["training_options"].parameter_store == "s3://test/final"
+    assert captured["training_options"].publish is False
 
 
 def test_hv_backtest_records_algorithm_override_metadata(monkeypatch, tmp_path: Path):
-    hv = _load_hv_module()
     captured = {}
     override_path = tmp_path / "candidate.override.json"
     override = {
@@ -199,12 +225,12 @@ def test_hv_backtest_records_algorithm_override_metadata(monkeypatch, tmp_path: 
             str(tmp_path / "out"),
             "--scratch-dir",
             str(tmp_path / "scratch"),
-            "--last-test-time",
-            "2000-04-01",
+            "--training-cutoff-time",
+            "2000-04-01T00:00:00Z",
         ],
     )
 
-    hv.main()
+    cli_main.main()
 
     assert captured["algo_git_references"] == [
         (
@@ -221,7 +247,6 @@ def test_hv_backtest_records_algorithm_override_metadata(monkeypatch, tmp_path: 
 
 
 def test_hv_backtest_rejects_override_reason_without_override(monkeypatch, tmp_path: Path, capsys):
-    hv = _load_hv_module()
     monkeypatch.setattr("hotvect.extra.config.load_config", lambda: {})
     monkeypatch.setattr("hotvect.extra.config.try_load_config", lambda: {})
     monkeypatch.setattr(
@@ -242,13 +267,13 @@ def test_hv_backtest_rejects_override_reason_without_override(monkeypatch, tmp_p
             str(tmp_path / "out"),
             "--scratch-dir",
             str(tmp_path / "scratch"),
-            "--last-test-time",
-            "2000-04-01",
+            "--training-cutoff-time",
+            "2000-04-01T00:00:00Z",
         ],
     )
 
     with pytest.raises(SystemExit) as excinfo:
-        hv.main()
+        cli_main.main()
 
     assert excinfo.value.code == 2
     assert "--algorithm-override-reason requires --algorithm-override" in capsys.readouterr().err

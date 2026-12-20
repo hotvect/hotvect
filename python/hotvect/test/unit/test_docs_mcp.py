@@ -166,5 +166,7 @@ class TestDocsMcpServer(unittest.TestCase):
             self.assertNotIn("list-available-results", quality.messages[0].content.text)
 
             sagemaker = anyio.run(server.get_prompt, "sagemaker_backtest_runbook", None)
-            self.assertIn("hv results download", sagemaker.messages[0].content.text)
+            self.assertIn(
+                "hv docs read agents/runbooks/sagemaker-backtest/index.md", sagemaker.messages[0].content.text
+            )
             self.assertNotIn("download-results", sagemaker.messages[0].content.text)

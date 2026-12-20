@@ -15,8 +15,8 @@ Offline workflows execute complete Hotvect algorithms for state generation, enco
 prediction, evaluation, and performance work. It combines Python orchestration with Java execution from
 `hotvect-offline-util` and the selected [algorithm package](../algorithm-package/index.md).
 
-It can run on a developer machine or managed batch compute such as SageMaker. It is not a permanently deployed request
-service.
+The Python CLI runs local workflows and submits SageMaker jobs. Spark state generators can run as managed JAR
+tasks on Databricks.
 
 ## Inputs and outputs
 
@@ -53,6 +53,10 @@ request-time remote service.
 
 The offline runtime owns workflow retries, scratch layout, caching, and batch-job metadata. The selected compute
 environment owns machine resources, credentials, and job-level isolation.
+
+To publish a table-backed state component, configure a [Spark state generator](../../guides/spark-state-generation/index.md).
+To measure a deployed slot over time, configure [slot evaluation](../../guides/slot-evaluation/index.md).
+The latter runs one SageMaker job per slot and evaluation cutoff using committed request logs and exported EMS history.
 
 ## Relationship to EMS
 

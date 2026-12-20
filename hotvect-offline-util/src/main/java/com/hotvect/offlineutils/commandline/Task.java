@@ -59,9 +59,10 @@ public abstract class Task extends VerboseCallable<Map<String, Object>> {
         boolean mappingsMode = !offlineTaskContext.options().sourceDestMappings.isEmpty();
         if (!mappingsMode) {
             LOGGER.info(
-                    "Running {} from {} to {}",
+                    "Running {}: channels={}, source_paths={}, destination={}",
                     this.getClass().getSimpleName(),
-                    offlineTaskContext.options().sourceFiles,
+                    offlineTaskContext.options().sourceFiles.size(),
+                    offlineTaskContext.options().sourceFiles.values().stream().mapToInt(java.util.List::size).sum(),
                     offlineTaskContext.options().destinationFile
             );
         } else {
@@ -72,22 +73,27 @@ public abstract class Task extends VerboseCallable<Map<String, Object>> {
             );
         }
 
+        LOGGER.debug("Task sources: {}", offlineTaskContext.options().sourceFiles);
+
         MemoryMXBean memBean = ManagementFactory.getMemoryMXBean();
-        AtomicLong maxHeapMemoryUsage = new AtomicLong();
+        AtomicLong maxMemoryUsage = new AtomicLong();
 
         ScheduledExecutorService memoryUsageReporter = exitingScheduledExecutor();
         Runnable reportMemoryUsage = new VerboseRunnable() {
             @Override
             protected void doRun() throws Exception {
-                // Best estimate of current RAM usage
+                // Sampled JVM heap + nonheap bytes, not process RSS.
                 final long totalMemoryUsage = memBean.getHeapMemoryUsage().getUsed() + memBean.getNonHeapMemoryUsage().getUsed();
-                maxHeapMemoryUsage.getAndUpdate(previous -> Math.max(totalMemoryUsage, previous));
+                maxMemoryUsage.getAndUpdate(previous -> Math.max(totalMemoryUsage, previous));
             }
         };
-        memoryUsageReporter.scheduleAtFixedRate(reportMemoryUsage, 5, 2, TimeUnit.SECONDS);
+        reportMemoryUsage.run();
+        memoryUsageReporter.scheduleAtFixedRate(reportMemoryUsage, 2, 2, TimeUnit.SECONDS);
         try {
 
             Map<String, Object> metadata = perform();
+            reportMemoryUsage.run();
+            metadata.put("execution_defaults_algorithm", offlineTaskContext.options().executionDefaultsAlgorithm);
             metadata.put("task_type", this.getClass().getSimpleName());
             metadata.put("metadata_location", offlineTaskContext.options().metadataLocation.toString());
             if(offlineTaskContext.options().destinationFile != null){
@@ -96,17 +102,8 @@ public abstract class Task extends VerboseCallable<Map<String, Object>> {
             if (!mappingsMode) {
                 metadata.put("source_file", offlineTaskContext.options().sourceFiles.toString());
             }
-            if (offlineTaskContext.source() instanceof OfflineTaskContext.DirectRuntime direct) {
-                OfflineAlgorithmSource.Direct algorithmSource = direct.algorithmSource();
-                metadata.put("algorithm_jar", algorithmSource.algorithmJar());
-                metadata.put("algorithm_name", offlineTaskContext.algorithmDefinition().algorithmId().algorithmName());
-                metadata.put("algorithm_version", offlineTaskContext.algorithmDefinition().algorithmId().algorithmVersion());
-                metadata.put("algorithm_definition", offlineTaskContext.algorithmDefinition().toString());
-                if (algorithmSource.parameters() != null) {
-                    metadata.put("parameters", algorithmSource.parameters());
-                }
-            }
-            metadata.put("max_memory_usage", maxHeapMemoryUsage.get());
+            metadata.putAll(offlineTaskContext.sourceMetadata());
+            metadata.put("max_memory_usage", maxMemoryUsage.get());
             return metadata;
         } finally {
             memoryUsageReporter.shutdown();

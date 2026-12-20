@@ -1,11 +1,8 @@
 package com.hotvect.onlineutils.concurrency.fileutils;
 
-import com.hotvect.onlineutils.testutil.StreamTestUtils;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import com.google.common.collect.ImmutableList;
 import com.google.common.hash.Hashing;
-import com.hotvect.utils.Pair;
-import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.io.*;
@@ -114,18 +111,12 @@ public class OrderedFileMapperTest {
             assertTrue(metadata.containsKey("mean_throughput"));
             assertTrue(metadata.containsKey("total_record_count"));
             try (BufferedReader original = getAsReader(); BufferedReader processed = getAsReader(dest)) {
-                StreamTestUtils.zip(original.lines(), processed.lines(), (original1, actual) -> {
-                    int expected = Hashing.sha512().hashUnencodedChars(original1).asInt();
-                    Integer actualOut = Integer.valueOf(actual);
-                    return Pair.of(expected, actualOut);
-                })
-                        .forEach(p -> Assertions.assertEquals(p.first(), p.second()));
-            }
-
-            if (sample > 0) {
-                try (BufferedReader processed = getAsReader(dest)) {
-                    long lineNum = processed.lines().mapToInt(i -> 1).sum();
-                    assertEquals(sample, lineNum);
+                List<String> inputs = original.lines().toList();
+                List<Integer> output = processed.lines().map(Integer::parseInt).toList();
+                assertEquals(sample > 0 ? sample : inputs.size(), output.size());
+                // Both files in the directory exercise the same ordered fixture.
+                for (int i = 0; i < output.size(); i++) {
+                    assertEquals(Hashing.sha512().hashUnencodedChars(inputs.get(i % inputs.size())).asInt(), output.get(i));
                 }
             }
         } finally {

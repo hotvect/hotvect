@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import sys
+import zipfile
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -12,6 +14,7 @@ from typing import Any
 from urllib.parse import quote
 
 import boto3
+from botocore.exceptions import BotoCoreError, ClientError
 
 from hotvect.experiment_management import (
     DEFAULT_CONNECT_TIMEOUT_SECONDS,
@@ -20,6 +23,7 @@ from hotvect.experiment_management import (
     ExperimentManagementClient,
     TokenProviderAuth,
 )
+from hotvect.experiment_management.algorithm_definitions import jar_definitions, tick_owned
 from hotvect.experiment_management.approval import (
     NativeMutation,
     approval_review,
@@ -37,7 +41,7 @@ from hotvect.experiment_management.mutations import (
 )
 from hotvect.experiment_management.online_results import OnlineEvaluationResultsStore
 from hotvect.extra import config as hv_config
-from hotvect.utils import get_boto_session_after_assuming_role, stream_output
+from hotvect.utils import MalformedAlgorithmException, get_boto_session_after_assuming_role, stream_output
 
 
 def _resolve_timeout_seconds(value: Any, *, arg_name: str, default: float) -> float:
@@ -49,22 +53,11 @@ def _resolve_timeout_seconds(value: Any, *, arg_name: str, default: float) -> fl
     return resolved
 
 
-def _load_config_from_path(path: Path) -> dict[str, Any]:
-    data = json.loads(path.read_text(encoding="utf-8"))
-    if isinstance(data, dict) and "config" in data and isinstance(data["config"], dict):
-        return data["config"]
-    if isinstance(data, dict):
-        return data
-    raise ValueError(f"Invalid config JSON (expected object): {path}")
-
-
 def _load_hotvect_config_from_args(args) -> dict[str, Any]:
     config_path = getattr(args, "config_path", None)
     if config_path:
-        cfg_path = Path(str(config_path)).expanduser()
-        if not cfg_path.exists():
-            raise FileNotFoundError(f"Config not found: {cfg_path}")
-        return _load_config_from_path(cfg_path)
+        with hv_config.use_config_path(Path(config_path)):
+            return hv_config.load_config()
     return hv_config.load_config()
 
 
@@ -216,6 +209,46 @@ def _print_json(value: dict[str, Any]) -> None:
     print(json.dumps(value, indent=2))
 
 
+def _backfill_definitions(client: ExperimentManagementClient, args) -> int:
+    s3 = boto3.client("s3")
+    recorded, legacy, unreadable = [], [], []
+    for record in client.get_algorithms():
+        name, version = record.algorithm_name, record.algorithm_version
+        identity = f"{name}@{version}"
+        try:
+            definitions = jar_definitions(
+                record.absolute_s3_jar_path, algorithm_name=name, algorithm_version=version, s3=s3
+            )
+        except (
+            BotoCoreError,
+            ClientError,
+            OSError,
+            zipfile.BadZipFile,
+            ValueError,
+            MalformedAlgorithmException,
+        ) as error:
+            unreadable.append({"algorithm": identity, "jar": record.absolute_s3_jar_path, "error": str(error)})
+            continue
+        if not tick_owned(definitions[name]):
+            legacy.append(identity)
+        elif client.get_algorithm_definitions(name, version) == definitions:
+            continue
+        elif args.dry_run:
+            recorded.append({"algorithm": identity})
+        else:
+            mutation = json_mutation(
+                method="PUT",
+                target=f"/algorithms/{_path_component(name)}/{_path_component(version)}/definitions",
+                payload={"definitions": definitions},
+                reason=str(args.reason),
+            )
+            recorded.append({"algorithm": identity, **submit_native_mutation(client, mutation)})
+    _print_json(
+        {"ok": not unreadable, "dry_run": args.dry_run, "v12": recorded, "legacy": legacy, "unreadable": unreadable}
+    )
+    return 1 if unreadable else 0
+
+
 def _experiments_for_slot(client: ExperimentManagementClient, *, slot_name: str) -> list[dict[str, Any]]:
     experiments = client.get_experiments(slot_name)
     return [{"slot_name": slot_name, "experiment": e.model_dump(mode="json")} for e in experiments]
@@ -300,8 +333,9 @@ class ExperimentCommand:
     def register_parser(cls, parser: Any) -> Any:
         parser.add_argument(
             "--config-path",
-            default="",
-            help="Path to hotvect config JSON (default: ~/.hotvect/config.json)",
+            type=Path,
+            default=argparse.SUPPRESS,  # Preserve the root selector when this option is omitted.
+            help="Path to Hotvect config JSON (default: ~/.hotvect/config.json)",
         )
         parser.add_argument(
             "--url",
@@ -348,6 +382,31 @@ class ExperimentCommand:
             default=[],
             help="JAR containing domain-model classes shared by captured artifacts (repeatable)",
         )
+
+        history = top.add_parser("history", help="Export reusable historical EMS configuration")
+        history_sub = history.add_subparsers(dest="history_subcommand", required=True)
+        history_export = history_sub.add_parser("export", help="Export historical compositions over HTTP")
+        history_export.add_argument("--root-slot", required=True)
+        history_export.add_argument(
+            "--from",
+            dest="history_from",
+            required=True,
+            help="Inclusive start: ISO date (UTC midnight) or timestamp with offset",
+        )
+        history_export.add_argument(
+            "--through",
+            required=True,
+            help="Exclusive end: ISO date (UTC midnight) or timestamp with offset; exports [from, through)",
+        )
+        history_export.add_argument("--output", required=True, help="New local EMS history JSON file")
+        history_export.add_argument(
+            "--algorithm-jar",
+            action="append",
+            default=[],
+            help="Candidate JAR whose dependencies must also be exported (repeatable)",
+        )
+        history_export.add_argument("--algorithm-name", help="Candidate root algorithm name")
+        history_export.add_argument("--algorithm-override", help="Candidate definition override JSON")
 
         slot = top.add_parser("slot", help="Slot operations")
         slot_sub = slot.add_subparsers(dest="slot_subcommand", required=True, metavar="<subcommand>")
@@ -437,6 +496,10 @@ class ExperimentCommand:
         algorithm = top.add_parser("algorithm", help="Algorithm operations")
         algo_sub = algorithm.add_subparsers(dest="algorithm_subcommand", required=True, metavar="<subcommand>")
 
+        from hotvect.experiment_management.algorithm_operations import register_parsers
+
+        register_parsers(algo_sub)
+
         algo_list = algo_sub.add_parser("list", help="List algorithms")
         algo_list.add_argument("--slot-name", default="", help="Optional slot name")
 
@@ -456,6 +519,14 @@ class ExperimentCommand:
         algo_create = algo_sub.add_parser("create", help="Create an algorithm (approval required when enabled)")
         algo_create.add_argument("--spec-file", type=Path, required=True, help="Algorithm registration JSON file")
         algo_create.add_argument("--reason", required=True, help="Reason recorded for the approval request")
+
+        algo_backfill = algo_sub.add_parser(
+            "backfill-definitions",
+            help="Record JAR definitions for v12 algorithms whose EMS definitions are missing or differ "
+            "(approval required when enabled)",
+        )
+        algo_backfill.add_argument("--dry-run", action="store_true", help="List what would be recorded; write nothing")
+        algo_backfill.add_argument("--reason", required=True, help="Reason recorded for each approval request")
 
         algo_state = algo_sub.add_parser("state", help="Set algorithm state (approval required when enabled)")
         algo_state.add_argument("--algorithm-name", required=True)
@@ -534,6 +605,49 @@ class ExperimentCommand:
                 _print_json({"ok": True, "approval": approval_review(get_approval_request(client, args.approval_id))})
                 return 0
             raise ValueError(f"Unknown approval subcommand: {args.approval_subcommand}")
+        if args.subcommand == "algorithm" and args.algorithm_subcommand == "train":
+            from hotvect.experiment_management.algorithm_operations import execute
+
+            execute(args, _create_client_from_args(args))
+            return 0
+
+        if args.subcommand == "history":
+            from hotvect.algorithm_definition_overrides import apply_algorithm_definition_override
+            from hotvect.experiment_management.history import export_history
+            from hotvect.input_revisions import parse_time
+            from hotvect.training.invocation import aws_session
+            from hotvect.utils import read_algorithm_definition_from_jar
+
+            if bool(args.algorithm_jar) != bool(args.algorithm_name):
+                raise ValueError("Candidate discovery requires --algorithm-jar and --algorithm-name")
+            if args.algorithm_override and not args.algorithm_jar:
+                raise ValueError("--algorithm-override requires a candidate JAR")
+            override = json.loads(Path(args.algorithm_override).read_text()) if args.algorithm_override else None
+            candidates = []
+            for jar in args.algorithm_jar:
+                definition = read_algorithm_definition_from_jar(args.algorithm_name, Path(jar))
+                definition = apply_algorithm_definition_override(definition, override, offline=True)
+                candidates.append(
+                    (
+                        {
+                            "algorithm_name": definition["algorithm_name"],
+                            "algorithm_version": definition["algorithm_version"],
+                            "absolute_s3_jar_path": Path(jar).resolve().as_uri(),
+                        },
+                        definition,
+                    )
+                )
+            export_history(
+                _create_client_from_args(args),
+                s3=aws_session().client("s3"),
+                root_slot=args.root_slot,
+                candidates=candidates,
+                start=parse_time(args.history_from),
+                through=parse_time(args.through),
+                output=args.output,
+            )
+            print(json.dumps({"ok": True, "output": str(Path(args.output).resolve())}))
+            return 0
 
         if args.subcommand == "snapshot":
             if args.snapshot_subcommand != "export":
@@ -766,14 +880,22 @@ class ExperimentCommand:
                 return 0
             if args.algorithm_subcommand == "create":
                 algorithm = _load_spec(args.spec_file, AlgorithmCreateInput)
+                definitions = jar_definitions(
+                    algorithm.absolute_s3_jar_path,
+                    algorithm_name=algorithm.algorithm_name,
+                    algorithm_version=algorithm.algorithm_version,
+                )
                 mutation = json_mutation(
                     method="POST",
                     target="/algorithms",
-                    payload=algorithm.model_dump(mode="json", exclude_none=True),
+                    payload={**algorithm.model_dump(mode="json", exclude_none=True), "definitions": definitions},
                     reason=str(args.reason),
                 )
                 _print_json(submit_native_mutation(_create_client_from_args(args), mutation))
                 return 0
+
+            if args.algorithm_subcommand == "backfill-definitions":
+                return _backfill_definitions(_create_client_from_args(args), args)
 
             if args.algorithm_subcommand == "state":
                 mutation = json_mutation(

@@ -2,9 +2,10 @@ package com.hotvect.onlineutils.serving;
 
 import com.google.common.util.concurrent.AbstractScheduledService;
 import com.hotvect.api.algorithms.Algorithm;
+import com.hotvect.api.data.topk.InteractiveSearchResponse;
 import com.hotvect.api.execution.ExecutionContext;
 import com.hotvect.api.execution.InputSemantic;
-import com.hotvect.onlineutils.experimentmanagement.httpclient.ExperimentManagementServiceClient;
+import com.hotvect.onlineutils.experimentmanagement.ExperimentManagementStateSource;
 import com.hotvect.onlineutils.util.Closeables;
 import java.time.Duration;
 import java.time.Instant;
@@ -19,6 +20,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -45,16 +47,16 @@ final class LiveSlotGraphResolver extends AbstractScheduledService implements Au
     LiveSlotGraphResolver(
             Map<String, ServingSlot> rootSlots,
             AlgorithmRepository algorithmRepository,
-            ExperimentManagementServiceClient emsClient,
+            ExperimentManagementStateSource emsClient,
             Duration refreshPeriod) {
         this.refreshPeriod = requireSchedulableRefreshPeriod(refreshPeriod);
         TreeMap<String, ServingSlot> resolvedRootSlots = new TreeMap<>();
-        Objects.requireNonNull(rootSlots, "rootSlots must not be null").forEach((name, slot) -> {
+        Objects.requireNonNull(rootSlots, "rootSlots must not be null").forEach((key, slot) -> {
             ServingSlot resolvedSlot = Objects.requireNonNull(slot, "rootSlot must not be null");
-            if (!resolvedSlot.name().equals(name)) {
-                throw new IllegalArgumentException("Root slot key must match slot name: " + name);
+            if (!resolvedSlot.slotKey().equals(key)) {
+                throw new IllegalArgumentException("Root slot key must match slot key: " + key);
             }
-            resolvedRootSlots.put(name, resolvedSlot);
+            resolvedRootSlots.put(key, resolvedSlot);
         });
         if (resolvedRootSlots.isEmpty()) {
             throw new IllegalArgumentException("At least one root slot is required");
@@ -65,17 +67,21 @@ final class LiveSlotGraphResolver extends AbstractScheduledService implements Au
                 algorithmRepository,
                 emsClient,
                 (slotName, algorithmInstance) ->
-                        this.rootSlots.get(slotName).validate(algorithmInstance));
+                        this.rootSlots.get(slotName).validate(algorithmInstance),
+                null);
     }
 
-    /** Invokes one prepared root composition from a single immutable serving generation. */
+    /**
+     * Invokes one prepared root composition from a single immutable serving generation. The generation stays retained
+     * until the result's InteractiveSearch suggestions, if any, complete.
+     */
     <ALGORITHM extends Algorithm, RESULT> AlgorithmExecution<RESULT> invoke(
             ServingSlot rootSlot,
             String assignmentKey,
             Function<? super ALGORITHM, ? extends RESULT> invocation) {
-        try (RetainedResource.Lease<ServingSnapshot> lease = acquireSnapshot()) {
-            return invokeSelected(rootSlot, lease.resource().select(rootSlot.name(), assignmentKey), invocation);
-        }
+        RetainedResource.Lease<ServingSnapshot> lease = acquireSnapshot();
+        return invokeRetaining(lease, rootSlot,
+                () -> lease.resource().select(rootSlot.slotKey(), assignmentKey), invocation);
     }
 
     <ALGORITHM extends Algorithm, RESULT> AlgorithmExecution<RESULT> invokeVariant(
@@ -83,12 +89,30 @@ final class LiveSlotGraphResolver extends AbstractScheduledService implements Au
             String assignmentKey,
             String rootVariantId,
             Function<? super ALGORITHM, ? extends RESULT> invocation) {
-        try (RetainedResource.Lease<ServingSnapshot> lease = acquireSnapshot()) {
-            return invokeSelected(
-                    rootSlot,
-                    lease.resource().selectForcedRootVariant(rootSlot.name(), assignmentKey, rootVariantId),
-                    invocation);
+        RetainedResource.Lease<ServingSnapshot> lease = acquireSnapshot();
+        return invokeRetaining(lease, rootSlot,
+                () -> lease.resource().selectForcedRootVariant(rootSlot.slotKey(), assignmentKey, rootVariantId),
+                invocation);
+    }
+
+    private static <ALGORITHM extends Algorithm, RESULT> AlgorithmExecution<RESULT> invokeRetaining(
+            RetainedResource.Lease<ServingSnapshot> lease,
+            ServingSlot rootSlot,
+            Supplier<PreparedComposition> selection,
+            Function<? super ALGORITHM, ? extends RESULT> invocation) {
+        AlgorithmExecution<RESULT> execution;
+        try {
+            execution = invokeSelected(rootSlot, selection.get(), invocation);
+        } catch (RuntimeException | Error error) {
+            lease.close();
+            throw error;
         }
+        if (execution.result() instanceof InteractiveSearchResponse<?> response) {
+            response.suggestions().whenComplete((ignored, error) -> lease.close());
+        } else {
+            lease.close();
+        }
+        return execution;
     }
 
     private static <ALGORITHM extends Algorithm, RESULT> AlgorithmExecution<RESULT> invokeSelected(
@@ -96,7 +120,7 @@ final class LiveSlotGraphResolver extends AbstractScheduledService implements Au
             PreparedComposition selected,
             Function<? super ALGORITHM, ? extends RESULT> invocation) {
         AlgorithmRepository.CachedAlgorithmGraph rootGraph = selected.rootGraph();
-        AlgorithmSelection selection = AlgorithmSelection.from(rootSlot.name(), selected);
+        AlgorithmSelection selection = AlgorithmSelection.from(rootSlot.slotKey(), selected);
         @SuppressWarnings("unchecked")
         ALGORITHM algorithm = (ALGORITHM) rootGraph.instance().algorithm();
         RESULT result = invocation.apply(algorithm);
@@ -134,6 +158,9 @@ final class LiveSlotGraphResolver extends AbstractScheduledService implements Au
             refreshSnapshot();
         } catch (Exception error) {
             LOG.error("Rejected complete live serving snapshot", error);
+        } catch (Error error) {
+            LOG.error("Fatal error while refreshing live serving snapshot", error);
+            throw error;
         }
     }
 

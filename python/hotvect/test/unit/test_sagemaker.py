@@ -6,19 +6,18 @@ from unittest.mock import MagicMock
 import pytest
 from botocore.exceptions import ClientError
 
-from hotvect.offline_source_manifest import OFFLINE_SOURCE_MANIFEST_HYPERPARAMETER
-from hotvect.sagemaker import (
+from hotvect.offline.source_manifest import OFFLINE_SOURCE_MANIFEST_HYPERPARAMETER
+from hotvect.sagemaker.config import HOTVECT_PREFERRED_INSTANCE_TYPES_KEY, HOTVECT_SUBMISSION_OPTIONS_KEY
+from hotvect.sagemaker.contracts import HOTVECT_INSTANCE_TYPE_HYPERPARAMETER, OneShotSagemakerHyperparameters
+from hotvect.sagemaker.execution import (
     ALGO_DEF_S3_URI_HYPERPARAMETER,
     ALGORITHM_DEFINITION_S3_URI_HYPERPARAMETER,
-    HOTVECT_PREFERRED_INSTANCE_TYPES_KEY,
-    HOTVECT_SUBMISSION_OPTIONS_KEY,
     SAGEMAKER_TAR_INCLUDE_METADATA_ENV_VARIABLE,
     SAGEMAKER_TAR_INCLUDE_OUTPUT_ENV_VARIABLE,
     OneShotSagemakerExecutor,
     SagemakerAlgorithmPipelineRebuilder,
     SagemakerTrainingExecutor,
 )
-from hotvect.sagemaker_contracts import HOTVECT_INSTANCE_TYPE_HYPERPARAMETER, OneShotSagemakerHyperparameters
 
 
 def test_algorithm_definition_s3_uri_hyperparameter_backcompat_alias():
@@ -55,7 +54,7 @@ def _capture_effective_training_job_definition_uploads(monkeypatch, events=None)
         if events is not None:
             events.append(("upload", payload["ResourceConfig"]["InstanceType"]))
 
-    monkeypatch.setattr("hotvect.sagemaker._upload_json_to_s3", _capture)
+    monkeypatch.setattr("hotvect.sagemaker.execution._upload_json_to_s3", _capture)
     return uploads
 
 
@@ -105,7 +104,7 @@ def test_one_shot_sagemaker_executor_retries_with_effective_definition_and_bench
     assert executor.training_job_definition["ResourceConfig"]["InstanceType"] == "ml.r7i.8xlarge"
     assert executor.hyperparameters[HOTVECT_INSTANCE_TYPE_HYPERPARAMETER] == "ml.r7i.8xlarge"
 
-    from hotvect.sagemaker_tasks import _build_one_shot_benchmark_contract
+    from hotvect.sagemaker.tasks import _build_one_shot_benchmark_contract
 
     request_hp = OneShotSagemakerHyperparameters.from_hyperparameters(executor.hyperparameters)
     benchmark_contract = _build_one_shot_benchmark_contract(
@@ -309,18 +308,36 @@ def test_rebuilder_adds_sagemaker_metadata_to_result_json(tmp_path):
     metadata_dir = tmp_path / "meta"
     metadata_dir.mkdir()
     result_path = metadata_dir / "result.json"
-    result_path.write_text(json.dumps({"evaluate": {"roc_auc": 0.8}}))
+    output = tmp_path / "job-output"
+    paths = {
+        "outcomes": "outcome-evaluation/run-1/outcomes.parquet",
+        "predictions": "outcome-evaluation/run-1/predictions",
+    }
+    result_path.write_text(
+        json.dumps(
+            {
+                "evaluate": {
+                    "roc_auc": 0.8,
+                    "outcome_artifacts": {name: str(output / path) for name, path in paths.items()},
+                }
+            }
+        )
+    )
 
     rebuilder = SagemakerAlgorithmPipelineRebuilder.__new__(SagemakerAlgorithmPipelineRebuilder)
-    rebuilder.algorithm_pipeline = SimpleNamespace(metadata_path=lambda: str(metadata_dir))
+    rebuilder.algorithm_pipeline = SimpleNamespace(
+        metadata_path=lambda: str(metadata_dir),
+        algorithm_pipeline_context=SimpleNamespace(training_execution=None),
+    )
     rebuilder.sagemaker_env = SimpleNamespace(
         job_name="bt-demo-job",
+        output_data_dir=str(output),
         hyperparameters={"s3_uri_result_file": "s3://bucket/jobs/bt-demo-job/result.json"},
     )
 
     rebuilder._add_sagemaker_metadata_to_result_file()
 
     result = json.loads(result_path.read_text())
-    assert result["evaluate"] == {"roc_auc": 0.8}
+    assert result["evaluate"] == {"roc_auc": 0.8, "outcome_artifacts": paths}
     assert result["sagemaker_training_job_name"] == "bt-demo-job"
     assert result["s3_uri_result_file"] == "s3://bucket/jobs/bt-demo-job/result.json"

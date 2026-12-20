@@ -7,6 +7,8 @@ import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Objects;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ExecutionException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -18,6 +20,7 @@ import software.amazon.awssdk.core.async.AsyncResponseTransformer;
 import software.amazon.awssdk.services.s3.S3AsyncClient;
 import software.amazon.awssdk.services.s3.S3Uri;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
+import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
 
 public class S3AlgorithmDownloadClient implements AlgorithmDownloadClient {
     private static final Logger LOG = LoggerFactory.getLogger(S3AlgorithmDownloadClient.class);
@@ -81,6 +84,35 @@ public class S3AlgorithmDownloadClient implements AlgorithmDownloadClient {
             throw new RuntimeException("File from S3 couldn't get downloaded : " + s3Uri, e);
         } catch (ExecutionException | IOException e) {
             throw new RuntimeException("File from S3 couldn't get downloaded : " + s3Uri, e);
+        }
+    }
+
+    /** Lists immutable parameter artifacts below one exact S3 prefix. */
+    List<String> listFiles(String s3Prefix) {
+        try {
+            S3Uri source = s3Client.utilities().parseUri(URI.create(s3Prefix));
+            String bucket = source.bucket()
+                    .orElseThrow(() -> new IllegalArgumentException("Unable to get bucket from: " + s3Prefix));
+            String prefix = source.key()
+                    .orElseThrow(() -> new IllegalArgumentException("Unable to get key from: " + s3Prefix));
+            List<String> result = new ArrayList<>();
+            String continuation = null;
+            do {
+                var response = s3Client.listObjectsV2(ListObjectsV2Request.builder()
+                                .bucket(bucket)
+                                .prefix(prefix)
+                                .continuationToken(continuation)
+                                .build())
+                        .get();
+                response.contents().forEach(item -> result.add("s3://" + bucket + "/" + item.key()));
+                continuation = response.nextContinuationToken();
+            } while (continuation != null);
+            return result;
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException("S3 parameter listing was interrupted: " + s3Prefix, error);
+        } catch (ExecutionException error) {
+            throw new RuntimeException("Could not list S3 parameters: " + s3Prefix, error);
         }
     }
 

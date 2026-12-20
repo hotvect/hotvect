@@ -37,15 +37,15 @@ from another machine.
 {
   "experiment_management": {
     "url": "https://experiments.example.com",
-    "token_provider_command": "printenv EXAMPLE_TOKEN",
+    "token_provider_command": "ztoken token -n ems",
     "token_provider_ttl_ms": 3600000
   }
 }
 ```
 
 The token must include the EMS `uid` claim. Write operations require the deployment's normal EMS write authorization;
-approval inspection needs its read authorization. Tokens for human operators use dual approval for every
-business mutation, including experiment termination and parameter registration. EMS may allow service tokens
+approval inspection needs its read authorization. Employee tokens use dual approval for every
+business mutation, including experiment termination and parameter registration. EMS may allow service-realm tokens
 to publish parameters directly through its configured exact `POST /algorithm-parameters` bypass. The CLI follows the
 server's response and supplies no local approval exemption.
 
@@ -103,7 +103,9 @@ execution identity and timestamps.
 
 ## Native mutation commands
 
-The 10 CLI mutation commands below use the business write endpoints of an EMS release that supports dual approval.
+The CLI mutation commands below use the EMS business write endpoints.
+Recording definitions (`algorithm create` and `algorithm backfill-definitions`) needs the EMS algorithm definitions
+endpoints.
 All commands below require `--reason` and request approval when EMS requires it.
 
 | `hv exp` command | EMS method and target |
@@ -112,6 +114,7 @@ All commands below require `--reason` and request approval when EMS requires it.
 | `experiment ramp-up` | `PATCH /slots/{slot}/experiments/{id}/changeRampUpPercentage` |
 | `experiment terminate` | `PUT /slots/{slot}/experiments/{id}/terminate` |
 | `algorithm create` | `POST /algorithms` |
+| `algorithm backfill-definitions` | `PUT /algorithms/{name}/{version}/definitions` |
 | `algorithm state` | `PATCH /algorithms/{name}/{version}` |
 | `algorithm promote` | `PUT /algorithms/{name}/{version}/promote` |
 | `algorithm parameter create` | `POST /algorithm-parameters` |
@@ -155,7 +158,9 @@ An algorithm spec identifies its name, version, and artifact URI:
 
 `parameter_mode` is `REQUIRED` by default and may be `NONE` for parameterless algorithms. Null is invalid.
 `algorithm_training_image_name` is optional; EMS defaults it to the empty string. The algorithm package declares the
-training container.
+training container. The CLI reads the algorithm's definition and those of the private dependencies it reaches from the
+JAR and sends them with the registration; the JAR must define the registered name and version, and a spec cannot
+supply definitions.
 
 An experiment spec contains the traffic settings and variants:
 
@@ -180,10 +185,11 @@ A parameter spec identifies the algorithm version and parameter artifact:
 {
   "algorithm_parameter_id": "ranker-params-1",
   "algorithm": {"algorithm_name": "ranker", "algorithm_version": "1.0.0"},
-  "absolute_s3_path": "s3://example-artifacts/ranker-params-1.zip"
+  "absolute_s3_path": "s3://example-artifacts/ranker-params-1.zip",
+  "training_cutoff_time": "2000-10-22T00:00:00Z"
 }
 ```
 
-`evaluation_results` is a JSON-encoded string and defaults to `"{}"`. Optional `created_at` must be an ISO-8601
-timestamp with a timezone; omit it to let EMS assign the creation time. Registration records the existing artifact;
-the command does not upload its contents.
+`training_cutoff_time` is required and must be an ISO-8601 timestamp with a timezone, taken from the artifact's
+logical generation cutoff. A v11 `last_test_date_D` artifact uses midnight UTC on D. EMS assigns registration time
+separately. Registration records the existing artifact; the command does not upload its contents.

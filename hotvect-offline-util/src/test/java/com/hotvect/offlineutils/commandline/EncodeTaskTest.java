@@ -26,6 +26,8 @@ import com.hotvect.onlineutils.concurrency.fileutils.UnorderedFileMapper;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.File;
 import java.io.InputStream;
@@ -192,13 +194,11 @@ public class EncodeTaskTest {
     void shouldFailWhenEncoderReturnsNullExtension() throws Exception {
         Options options = OfflineTaskTestOptions.direct();
 
-        try (URLClassLoader classLoader = new URLClassLoader(new URL[0], this.getClass().getClassLoader())) {
-            OfflineTaskContext offlineTaskContext = new OfflineTaskContext(
-                    classLoader,
+        try (OfflineTaskContext offlineTaskContext = OfflineTaskContext.forDirect("encode",
+                new URLClassLoader(new URL[0], this.getClass().getClassLoader()),
                     new SimpleMeterRegistry(),
                     options,
-                    nullExtensionAlgorithmDefinition()
-            );
+                    nullExtensionAlgorithmDefinition(), null)) {
 
             EncodeTask<RankingExample<String, String, String>> testSubject = new EncodeTask<>(offlineTaskContext);
 
@@ -220,13 +220,11 @@ public class EncodeTaskTest {
         File tempDir = Files.createTempDirectory("encode-task-test-no-params").toFile();
         options.destinationFile = tempDir;
 
-        try (URLClassLoader classLoader = new URLClassLoader(new URL[0], this.getClass().getClassLoader())) {
-            OfflineTaskContext offlineTaskContext = new OfflineTaskContext(
-                    classLoader,
+        try (OfflineTaskContext offlineTaskContext = OfflineTaskContext.forDirect("encode",
+                new URLClassLoader(new URL[0], this.getClass().getClassLoader()),
                     new SimpleMeterRegistry(),
                     options,
-                    queueLengthAlgorithmDefinition()
-            );
+                    queueLengthAlgorithmDefinition(), null)) {
 
             final boolean[] invoked = new boolean[1];
             EncodeTask<? extends Example<?, ?>> testSubject = new EncodeTask<>(offlineTaskContext) {
@@ -245,43 +243,48 @@ public class EncodeTaskTest {
         }
     }
 
-    @Test
-    void sourceDestMappingsReuseOneInitializedEncoder(@TempDir Path tempDir) throws Exception {
+    @ParameterizedTest
+    @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+    void sourceDestMappingsReuseOneInitializedEncoderAndAllowEmptyPartitions(
+            boolean allEmpty, boolean ordered, @TempDir Path tempDir) throws Exception {
         File source = Paths.get(
                 Objects.requireNonNull(this.getClass().getResource("multiple")).toURI()
         ).toFile();
+        File empty = Files.createDirectory(tempDir.resolve("empty")).toFile();
+        Files.createFile(empty.toPath().resolve("_SUCCESS"));
         Options options = OfflineTaskTestOptions.direct();
         options.sourceDestMappings = List.of(
-                new SourceDestMapping(List.of(source), tempDir.resolve("day-1").toFile()),
-                new SourceDestMapping(List.of(source), tempDir.resolve("day-2").toFile())
+                new SourceDestMapping(List.of(empty), tempDir.resolve("day-1").toFile()),
+                new SourceDestMapping(List.of(allEmpty ? empty : source), tempDir.resolve("day-2").toFile())
         );
+        options.ordered = ordered;
+        options.writerNumShards = 1;
         options.maxThreads = 3;
         options.batchSize = 5;
         QueueLengthTransformerFactory.INVOCATION_COUNT.set(0);
 
-        try (URLClassLoader classLoader = new URLClassLoader(new URL[0], this.getClass().getClassLoader())) {
-            OfflineTaskContext offlineTaskContext = new OfflineTaskContext(
-                    classLoader,
+        try (OfflineTaskContext offlineTaskContext = OfflineTaskContext.forDirect("encode",
+                new URLClassLoader(new URL[0], this.getClass().getClassLoader()),
                     new SimpleMeterRegistry(),
                     options,
-                    queueLengthAlgorithmDefinition()
-            );
-            AtomicInteger mapperInvocationCount = new AtomicInteger();
-            EncodeTask<? extends Example<?, ?>> testSubject = new EncodeTask<>(offlineTaskContext) {
-                @Override
-                protected Map<String, Object> callUnorderedFileMapper(UnorderedFileMapper<String> mapper) {
-                    mapperInvocationCount.incrementAndGet();
-                    return new HashMap<>(Map.of("lines_written", 1L));
-                }
-            };
+                    queueLengthAlgorithmDefinition(), null)) {
+            EncodeTask<? extends Example<?, ?>> testSubject = new EncodeTask<>(offlineTaskContext);
 
-            Map<String, Object> metadata = testSubject.perform();
+            if (allEmpty) {
+                Exception failure = assertThrows(Exception.class, testSubject::perform);
+                assertEquals("No rows have been written.", failure.getMessage());
+            } else {
+                Map<String, Object> metadata = testSubject.perform();
+                assertEquals(2, ((List<?>) metadata.get("source_dest_mappings")).size());
+                assertNotNull(metadata.get("example_decoder"));
+                assertNotNull(metadata.get("example_encoder"));
+                try (var files = Files.list(tempDir.resolve("day-1"))) {
+                    assertEquals(0L, files.mapToLong(path -> path.toFile().length()).sum());
+                }
+                assertTrue(Files.readAllLines(tempDir.resolve("day-2/part-00000.txt")).contains("encoded"));
+            }
 
             assertEquals(1, QueueLengthTransformerFactory.INVOCATION_COUNT.get());
-            assertEquals(2, mapperInvocationCount.get());
-            assertEquals(2, ((List<?>) metadata.get("source_dest_mappings")).size());
-            assertNotNull(metadata.get("example_decoder"));
-            assertNotNull(metadata.get("example_encoder"));
             assertTrue(Files.isDirectory(tempDir.resolve("day-1")));
             assertTrue(Files.isDirectory(tempDir.resolve("day-2")));
         }
@@ -301,13 +304,11 @@ public class EncodeTaskTest {
         File tempDir = Files.createTempDirectory("encode-task-test").toFile();
         options.destinationFile = tempDir;
 
-        try (URLClassLoader classLoader = new URLClassLoader(new URL[0], this.getClass().getClassLoader())) {
-            OfflineTaskContext offlineTaskContext = new OfflineTaskContext(
-                    classLoader,
+        try (OfflineTaskContext offlineTaskContext = OfflineTaskContext.forDirect("encode",
+                new URLClassLoader(new URL[0], this.getClass().getClassLoader()),
                     new SimpleMeterRegistry(),
                     options,
-                    queueLengthAlgorithmDefinition()
-            );
+                    queueLengthAlgorithmDefinition(), null)) {
 
             final UnorderedFileMapper<String>[] captured = new UnorderedFileMapper[1];
             EncodeTask<? extends Example<?, ?>> testSubject = new EncodeTask<>(offlineTaskContext) {
@@ -343,13 +344,11 @@ public class EncodeTaskTest {
         File tempDir = Files.createTempDirectory("encode-task-test-split-queue").toFile();
         options.destinationFile = tempDir;
 
-        try (URLClassLoader classLoader = new URLClassLoader(new URL[0], this.getClass().getClassLoader())) {
-            OfflineTaskContext offlineTaskContext = new OfflineTaskContext(
-                    classLoader,
+        try (OfflineTaskContext offlineTaskContext = OfflineTaskContext.forDirect("encode",
+                new URLClassLoader(new URL[0], this.getClass().getClassLoader()),
                     new SimpleMeterRegistry(),
                     options,
-                    queueLengthAlgorithmDefinition()
-            );
+                    queueLengthAlgorithmDefinition(), null)) {
 
             final UnorderedFileMapper<String>[] captured = new UnorderedFileMapper[1];
             EncodeTask<? extends Example<?, ?>> testSubject = new EncodeTask<>(offlineTaskContext) {
@@ -384,13 +383,11 @@ public class EncodeTaskTest {
         File tempDir = Files.createTempDirectory("encode-task-test-ordered").toFile();
         options.destinationFile = tempDir;
 
-        try (URLClassLoader classLoader = new URLClassLoader(new URL[0], this.getClass().getClassLoader())) {
-            OfflineTaskContext offlineTaskContext = new OfflineTaskContext(
-                    classLoader,
+        try (OfflineTaskContext offlineTaskContext = OfflineTaskContext.forDirect("encode",
+                new URLClassLoader(new URL[0], this.getClass().getClassLoader()),
                     new SimpleMeterRegistry(),
                     options,
-                    queueLengthAlgorithmDefinition()
-            );
+                    queueLengthAlgorithmDefinition(), null)) {
 
             EncodeTask<? extends Example<?, ?>> testSubject = new EncodeTask<>(offlineTaskContext);
             testSubject.perform();
@@ -424,17 +421,15 @@ public class EncodeTaskTest {
         ObjectNode trainDecoderParameter = rawAlgorithmDefinition.putObject("train_decoder_parameters");
         trainDecoderParameter.put("ordering", "unordered");
 
-        try (URLClassLoader classLoader = new URLClassLoader(new URL[0], this.getClass().getClassLoader())) {
-            OfflineTaskContext offlineTaskContext = new OfflineTaskContext(
-                    classLoader,
+        try (OfflineTaskContext offlineTaskContext = OfflineTaskContext.forDirect("encode",
+                new URLClassLoader(new URL[0], this.getClass().getClassLoader()),
                     new SimpleMeterRegistry(),
                     options,
                     queueLengthAlgorithmDefinition(
                             rawAlgorithmDefinition,
                             Optional.empty(),
                             Optional.of(trainDecoderParameter)
-                    )
-            );
+                    ), null)) {
 
             EncodeTask<? extends Example<?, ?>> testSubject = new EncodeTask<>(offlineTaskContext);
             testSubject.perform();
@@ -466,17 +461,15 @@ public class EncodeTaskTest {
         ObjectNode trainDecoderParameter = rawAlgorithmDefinition.putObject("train_decoder_parameters");
         trainDecoderParameter.put("ordering", "ordered");
 
-        try (URLClassLoader classLoader = new URLClassLoader(new URL[0], this.getClass().getClassLoader())) {
-            OfflineTaskContext offlineTaskContext = new OfflineTaskContext(
-                    classLoader,
+        try (OfflineTaskContext offlineTaskContext = OfflineTaskContext.forDirect("encode",
+                new URLClassLoader(new URL[0], this.getClass().getClassLoader()),
                     new SimpleMeterRegistry(),
                     options,
                     queueLengthAlgorithmDefinition(
                             rawAlgorithmDefinition,
                             Optional.empty(),
                             Optional.of(trainDecoderParameter)
-                    )
-            );
+                    ), null)) {
 
             final boolean[] invoked = new boolean[1];
             EncodeTask<? extends Example<?, ?>> testSubject = new EncodeTask<>(offlineTaskContext) {
@@ -507,13 +500,11 @@ public class EncodeTaskTest {
         File tempDir = Files.createTempDirectory("encode-task-test-null-queue").toFile();
         options.destinationFile = tempDir;
 
-        try (URLClassLoader classLoader = new URLClassLoader(new URL[0], this.getClass().getClassLoader())) {
-            OfflineTaskContext offlineTaskContext = new OfflineTaskContext(
-                    classLoader,
+        try (OfflineTaskContext offlineTaskContext = OfflineTaskContext.forDirect("encode",
+                new URLClassLoader(new URL[0], this.getClass().getClassLoader()),
                     new SimpleMeterRegistry(),
                     options,
-                    queueLengthAlgorithmDefinition()
-            );
+                    queueLengthAlgorithmDefinition(), null)) {
 
             final UnorderedFileMapper<String>[] captured = new UnorderedFileMapper[1];
             EncodeTask<? extends Example<?, ?>> testSubject = new EncodeTask<>(offlineTaskContext) {

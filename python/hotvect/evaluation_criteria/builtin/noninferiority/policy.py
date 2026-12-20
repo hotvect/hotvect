@@ -559,6 +559,24 @@ def evaluate_audit_parity(payload: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def _performance_noninferiority_reasons(treatment_id: str, noninferior: bool | None) -> list[dict[str, str]]:
+    if noninferior is None:
+        return [
+            make_reason(
+                "missing_performance_statistical_noninferiority",
+                f"Missing paired system metrics for statistical performance evaluation for {treatment_id}.",
+            )
+        ]
+    if noninferior is not True:
+        return [
+            make_reason(
+                "performance_statistical_noninferiority",
+                f"{treatment_id}: system performance noninferiority was not established.",
+            )
+        ]
+    return []
+
+
 def _evaluate_system_performance_treatment(treatment: dict[str, Any], *, index: int) -> dict[str, Any]:
     treatment_id = entity_id(treatment, default=f"treatment-{index}")
     reasons: list[dict[str, str]] = []
@@ -588,20 +606,7 @@ def _evaluate_system_performance_treatment(treatment: dict[str, Any], *, index: 
             )
         )
 
-    if performance_statistically_noninferior is None:
-        reasons.append(
-            make_reason(
-                "missing_performance_statistical_noninferiority",
-                f"Missing paired system metrics for statistical performance evaluation for {treatment_id}.",
-            )
-        )
-    elif performance_statistically_noninferior is not True:
-        reasons.append(
-            make_reason(
-                "performance_statistical_noninferiority",
-                f"{treatment_id}: system performance showed a statistically supported regression.",
-            )
-        )
+    reasons.extend(_performance_noninferiority_reasons(treatment_id, performance_statistically_noninferior))
 
     if any(reason["code"].startswith("missing_") for reason in reasons):
         judgment = "inconclusive"
@@ -627,7 +632,7 @@ def _evaluate_system_performance_treatment(treatment: dict[str, Any], *, index: 
         {
             "p99_ms": metric_value(treatment, "p99_ms", default=None),
             "throughput_rps": metric_value(treatment, "throughput_rps", default=None),
-            "peak_rss_gib": metric_value(treatment, "peak_rss_gib", default=None),
+            "peak_heap_gib": metric_value(treatment, "peak_heap_gib", default=None),
         }
     )
     return decision
@@ -780,20 +785,7 @@ def _evaluate_multi_day_treatment(treatment: dict[str, Any], *, index: int) -> d
             )
         )
 
-    if performance_statistically_noninferior is None:
-        reasons.append(
-            make_reason(
-                "missing_performance_statistical_noninferiority",
-                f"Missing paired system metrics for statistical performance evaluation for {treatment_id}.",
-            )
-        )
-    elif performance_statistically_noninferior is not None and performance_statistically_noninferior is not True:
-        reasons.append(
-            make_reason(
-                "performance_statistical_noninferiority",
-                f"{treatment_id}: performance showed a statistically supported regression.",
-            )
-        )
+    reasons.extend(_performance_noninferiority_reasons(treatment_id, performance_statistically_noninferior))
 
     if performance_spec_compatible is None:
         reasons.append(

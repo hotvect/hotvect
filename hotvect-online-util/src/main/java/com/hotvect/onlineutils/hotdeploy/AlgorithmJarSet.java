@@ -92,11 +92,11 @@ public final class AlgorithmJarSet implements AutoCloseable {
 
     /** Returns the canonical packaged definition for one algorithm. */
     public AlgorithmDefinition readAlgorithmDefinition(String algorithmName) {
-        return canonicalSharedProvider(algorithmName).readDefinition(algorithmName);
+        return rootProvider(algorithmName).readDefinition(algorithmName);
     }
 
     ClassLoader classLoader(String algorithmName) {
-        return canonicalSharedProvider(algorithmName).classLoader();
+        return rootProvider(algorithmName).classLoader();
     }
 
     /** Resolves and constructs one direct graph through the common resolver. */
@@ -223,7 +223,8 @@ public final class AlgorithmJarSet implements AutoCloseable {
             @Override
             public AlgorithmGraphResolver.Provider sharedProvider(
                     AlgorithmDependencyDeclaration.Shared declaration) {
-                return providerFor(canonicalSharedProvider(declaration.algorithmId()));
+                throw new IllegalArgumentException("Shared dependency requires a fixed composition binding: "
+                        + declaration.algorithmId());
             }
 
             private JarProvider providerFor(LoadedJar loadedJar) {
@@ -248,10 +249,10 @@ public final class AlgorithmJarSet implements AutoCloseable {
     }
 
     private LoadedJar rootProvider(AlgorithmDefinition definition) {
-        return canonicalSharedProvider(definition.algorithmId());
+        return rootProvider(definition.algorithmId());
     }
 
-    private LoadedJar canonicalSharedProvider(String algorithmName) {
+    private LoadedJar rootProvider(String algorithmName) {
         LinkedHashMap<AlgorithmId, LoadedJar> distinctProviders = new LinkedHashMap<>();
         for (ProviderCandidate candidate : providersFor(algorithmName)) {
             distinctProviders.putIfAbsent(candidate.identity(), candidate.loadedJar());
@@ -264,7 +265,7 @@ public final class AlgorithmJarSet implements AutoCloseable {
         return distinctProviders.values().iterator().next();
     }
 
-    private LoadedJar canonicalSharedProvider(AlgorithmId algorithmId) {
+    private LoadedJar rootProvider(AlgorithmId algorithmId) {
         List<ProviderCandidate> candidates = providersByAlgorithmId.get(algorithmId);
         if (candidates == null || candidates.isEmpty()) {
             throw new IllegalArgumentException("No algorithm JAR defines " + algorithmId);

@@ -4,17 +4,22 @@ import com.google.common.reflect.TypeToken;
 import com.hotvect.api.algodefinition.AlgorithmDependencies;
 import com.hotvect.api.algodefinition.AlgorithmInstance;
 import com.hotvect.api.algorithms.Algorithm;
+import com.hotvect.api.algorithms.InteractiveSearch;
 import com.hotvect.api.algorithms.Ranker;
+import com.hotvect.api.algorithms.Search;
 import com.hotvect.api.algorithms.ThemedTopK;
 import com.hotvect.api.algorithms.TopK;
 import com.hotvect.api.data.ranking.RankingRequest;
 import com.hotvect.api.data.ranking.RankingResponse;
+import com.hotvect.api.data.topk.InteractiveSearchResponse;
+import com.hotvect.api.data.topk.SearchResponse;
 import com.hotvect.api.data.topk.ThemedTopKResponse;
 import com.hotvect.api.data.topk.TopKRequest;
 import com.hotvect.api.data.topk.TopKResponse;
 import com.hotvect.onlineutils.experimentmanagement.algodownload.AlgorithmDownloadClient;
 import com.hotvect.onlineutils.experimentmanagement.algodownload.AlgorithmDownloader;
 import com.hotvect.onlineutils.experimentmanagement.algodownload.S3AlgorithmDownloadClient;
+import com.hotvect.onlineutils.experimentmanagement.algodownload.ParameterArtifactMirror;
 import com.hotvect.onlineutils.experimentmanagement.httpclient.ExperimentManagementServiceClient;
 import com.hotvect.onlineutils.util.Closeables;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -27,6 +32,12 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Supplier;
+import java.util.function.Function;
+import com.hotvect.api.algorithms.MultiThemedTopK;
+import com.hotvect.api.data.topk.MultiThemedTopKResponse;
+import com.hotvect.onlineutils.experimentmanagement.ExperimentManagementStateSource;
+import com.hotvect.onlineutils.experimentmanagement.httpclient.FileExperimentManagementStateSource;
+import com.hotvect.onlineutils.experimentmanagement.algodownload.ArtifactUriAlgorithmDownloadClient;
 
 /**
  * Loads EMS-selected algorithm graphs and executes requests against the current serving snapshot.
@@ -75,14 +86,14 @@ public final class HotvectServingRuntime implements AutoCloseable {
     private final Map<String, ServingSlot> touchpoints;
     private final LiveSlotGraphResolver resolver;
     private final AlgorithmRepository algorithmRepository;
-    private final ExperimentManagementServiceClient emsClient;
+    private final ExperimentManagementStateSource emsClient;
     private final AlgorithmDownloadClient downloadClient;
 
     private HotvectServingRuntime(
             Map<String, ServingSlot> touchpoints,
             AlgorithmRepository algorithmRepository,
             LiveSlotGraphResolver resolver,
-            ExperimentManagementServiceClient emsClient,
+            ExperimentManagementStateSource emsClient,
             AlgorithmDownloadClient downloadClient) {
         this.touchpoints = Map.copyOf(touchpoints);
         this.algorithmRepository = Objects.requireNonNull(algorithmRepository, "algorithmRepository must not be null");
@@ -166,15 +177,16 @@ public final class HotvectServingRuntime implements AutoCloseable {
     /**
      * Assigns the root and its dependencies through EMS, then selects actions with a TopK algorithm.
      *
-     * <p>This also accepts a {@link com.hotvect.api.algorithms.ThemedTopK} slot because its response
-     * is a subtype of {@link TopKResponse}. The caller's assignment target supplies the output action
-     * type because {@link TopKRequest} contains only the shared-input type. Call
-     * {@link #invokeThemedTopK(String, String, TopKRequest)} when the caller needs the concrete themed
-     * response type.</p>
+     * <p>This also accepts {@link com.hotvect.api.algorithms.ThemedTopK}, {@link Search} and {@link InteractiveSearch}
+     * slots because their responses are subtypes of {@link TopKResponse}. The caller's assignment target supplies the
+     * output action type because {@link TopKRequest} contains only the shared-input type. Call
+     * {@link #invokeThemedTopK(String, String, TopKRequest)}, {@link #invokeSearch(String, String, TopKRequest)} or
+     * {@link #invokeInteractiveSearch(String, String, TopKRequest)} when the caller needs the concrete response type.</p>
      *
      * @param <SHARED> shared-input type declared by the serving slot
      * @param <ACTION> output action type declared by the serving slot
-     * @param touchpoint nonblank application touchpoint registered for a {@link TopK} or {@link ThemedTopK} slot
+     * @param touchpoint nonblank application touchpoint registered for a {@link TopK}, {@link ThemedTopK},
+     *         {@link Search} or {@link InteractiveSearch} slot
      * @param assignmentKey nonblank key used for assignment in the root and dependency slots
      * @param request shared input and TopK selection options
      * @return the TopK response and the selections used to execute it
@@ -200,13 +212,16 @@ public final class HotvectServingRuntime implements AutoCloseable {
     /**
      * Selects actions with an explicit TopK root variant from the current snapshot.
      *
-     * <p>Accepts both {@link TopK} and {@link ThemedTopK} slots. Use
-     * {@link #invokeThemedTopK(String, String, String, TopKRequest)} to retain the concrete themed
-     * response type. Only the root is overridden; its dependencies still use {@code assignmentKey}.
+     * <p>Accepts {@link TopK}, {@link ThemedTopK}, {@link Search} and {@link InteractiveSearch} slots. Use
+     * {@link #invokeThemedTopK(String, String, String, TopKRequest)},
+     * {@link #invokeSearch(String, String, String, TopKRequest)} or
+     * {@link #invokeInteractiveSearch(String, String, String, TopKRequest)} to retain the concrete response type.
+     * Only the root is overridden; its dependencies still use {@code assignmentKey}.
      *
      * @param <SHARED> shared-input type declared by the serving slot
      * @param <ACTION> output action type declared by the serving slot
-     * @param touchpoint nonblank application touchpoint registered for a TopK or ThemedTopK slot
+     * @param touchpoint nonblank application touchpoint registered for a TopK, ThemedTopK, Search or
+     *         InteractiveSearch slot
      * @param assignmentKey nonblank key used to assign dependency slots, even with a root override
      * @param rootVariantId nonblank root-slot variant ID; currently a string parseable as an EMS integer ID
      * @param request shared input and TopK selection options
@@ -295,6 +310,155 @@ public final class HotvectServingRuntime implements AutoCloseable {
     }
 
     /**
+     * Assigns the root and its dependencies through EMS, then returns a concrete search response.
+     *
+     * @param <SHARED> shared-input type declared by the serving slot
+     * @param <ACTION> output action type declared by the serving slot
+     * @param touchpoint nonblank application touchpoint registered for a {@link Search} or {@link InteractiveSearch}
+     *         slot
+     * @param assignmentKey nonblank key used for assignment in the root and dependency slots
+     * @param request application query input and result limit
+     * @return the search response, including its eligible count, and the selections used to execute it
+     * @throws IllegalArgumentException if the touchpoint or key is blank, or the touchpoint is
+     *         unknown or does not serve a Search algorithm
+     * @throws NullPointerException if {@code request} is null
+     * @throws IllegalStateException if no serving snapshot is available or the runtime is closed
+     * @see #invokeSearch(String, String, String, TopKRequest)
+     */
+    public <SHARED, ACTION> AlgorithmExecution<SearchResponse<ACTION>> invokeSearch(
+            String touchpoint,
+            String assignmentKey,
+            TopKRequest<SHARED> request) {
+        String resolvedTouchpoint = requireNonBlank(touchpoint, "touchpoint");
+        TopKRequest<SHARED> resolvedRequest = Objects.requireNonNull(request, "request must not be null");
+        ServingSlot slot = route(resolvedTouchpoint, Search.class);
+        return resolver.invoke(
+                slot,
+                requireNonBlank(assignmentKey, "assignmentKey"),
+                (Search<SHARED, ACTION> search) -> search.search(resolvedRequest));
+    }
+
+    /**
+     * Returns a concrete search response using an explicit root variant from the current snapshot.
+     *
+     * <p>Only the root is overridden; its dependencies still use {@code assignmentKey}.</p>
+     *
+     * @param <SHARED> shared-input type declared by the serving slot
+     * @param <ACTION> output action type declared by the serving slot
+     * @param touchpoint nonblank application touchpoint registered for a {@link Search} or {@link InteractiveSearch}
+     *         slot
+     * @param assignmentKey nonblank key used to assign dependency slots, even with a root override
+     * @param rootVariantId nonblank root-slot variant ID; currently a string parseable as an EMS integer ID
+     * @param request application query input and result limit
+     * @return the search response with the explicit root selection and actual dependency selections
+     * @throws IllegalArgumentException if a routing or selection argument is blank or invalid,
+     *         the touchpoint does not serve a Search algorithm, or the variant is unavailable in its root slot
+     * @throws NullPointerException if {@code request} is null
+     * @throws IllegalStateException if the selected graph is unavailable or the runtime is closed
+     */
+    public <SHARED, ACTION> AlgorithmExecution<SearchResponse<ACTION>> invokeSearch(
+            String touchpoint,
+            String assignmentKey,
+            String rootVariantId,
+            TopKRequest<SHARED> request) {
+        String resolvedTouchpoint = requireNonBlank(touchpoint, "touchpoint");
+        TopKRequest<SHARED> resolvedRequest = Objects.requireNonNull(request, "request must not be null");
+        ServingSlot slot = route(resolvedTouchpoint, Search.class);
+        return resolver.invokeVariant(
+                slot,
+                requireNonBlank(assignmentKey, "assignmentKey"),
+                requireNonBlank(rootVariantId, "rootVariantId"),
+                (Search<SHARED, ACTION> search) -> search.search(resolvedRequest));
+    }
+
+    /**
+     * Assigns the root and its dependencies through EMS, then returns a concrete interactive search response.
+     *
+     * @param <SHARED> shared-input type declared by the serving slot
+     * @param <ACTION> output action type declared by the serving slot
+     * @param touchpoint nonblank application touchpoint registered for an {@link InteractiveSearch} slot
+     * @param assignmentKey nonblank key used for assignment in the root and dependency slots
+     * @param request application query input and result limit
+     * @return the search response with its suggestions, and the selections used to execute it; the serving
+     *         generation stays retained until the suggestions complete
+     * @throws IllegalArgumentException if the touchpoint or key is blank, or the touchpoint is
+     *         unknown or does not serve an InteractiveSearch algorithm
+     * @throws NullPointerException if {@code request} is null
+     * @throws IllegalStateException if no serving snapshot is available or the runtime is closed
+     * @see #invokeInteractiveSearch(String, String, String, TopKRequest)
+     */
+    public <SHARED, ACTION> AlgorithmExecution<InteractiveSearchResponse<ACTION>> invokeInteractiveSearch(
+            String touchpoint,
+            String assignmentKey,
+            TopKRequest<SHARED> request) {
+        String resolvedTouchpoint = requireNonBlank(touchpoint, "touchpoint");
+        TopKRequest<SHARED> resolvedRequest = Objects.requireNonNull(request, "request must not be null");
+        ServingSlot slot = route(resolvedTouchpoint, InteractiveSearch.class);
+        return resolver.invoke(
+                slot,
+                requireNonBlank(assignmentKey, "assignmentKey"),
+                (InteractiveSearch<SHARED, ACTION> search) -> search.search(resolvedRequest));
+    }
+
+    /**
+     * Returns a concrete interactive search response using an explicit root variant from the current snapshot.
+     *
+     * <p>Only the root is overridden; its dependencies still use {@code assignmentKey}.</p>
+     *
+     * @param <SHARED> shared-input type declared by the serving slot
+     * @param <ACTION> output action type declared by the serving slot
+     * @param touchpoint nonblank application touchpoint registered for an {@link InteractiveSearch} slot
+     * @param assignmentKey nonblank key used to assign dependency slots, even with a root override
+     * @param rootVariantId nonblank root-slot variant ID; currently a string parseable as an EMS integer ID
+     * @param request application query input and result limit
+     * @return the search response with its suggestions, the explicit root selection and actual dependency selections
+     * @throws IllegalArgumentException if a routing or selection argument is blank or invalid,
+     *         the touchpoint does not serve an InteractiveSearch algorithm, or the variant is unavailable in its root
+     *         slot
+     * @throws NullPointerException if {@code request} is null
+     * @throws IllegalStateException if the selected graph is unavailable or the runtime is closed
+     */
+    public <SHARED, ACTION> AlgorithmExecution<InteractiveSearchResponse<ACTION>> invokeInteractiveSearch(
+            String touchpoint,
+            String assignmentKey,
+            String rootVariantId,
+            TopKRequest<SHARED> request) {
+        String resolvedTouchpoint = requireNonBlank(touchpoint, "touchpoint");
+        TopKRequest<SHARED> resolvedRequest = Objects.requireNonNull(request, "request must not be null");
+        ServingSlot slot = route(resolvedTouchpoint, InteractiveSearch.class);
+        return resolver.invokeVariant(
+                slot,
+                requireNonBlank(assignmentKey, "assignmentKey"),
+                requireNonBlank(rootVariantId, "rootVariantId"),
+                (InteractiveSearch<SHARED, ACTION> search) -> search.search(resolvedRequest));
+    }
+
+    /** Invokes a grouped TopK root and returns its ordered themes. */
+    public <S, A> AlgorithmExecution<MultiThemedTopKResponse<A>> invokeMultiThemedTopK(
+            String touchpoint, String assignmentKey, TopKRequest<S> request) {
+        return consumeMultiThemedTopK(touchpoint, assignmentKey, request, Function.identity());
+    }
+
+    /** Consumes a grouped response while the selected graph is retained, including any deferred previews. */
+    public <S, A, R> AlgorithmExecution<R> consumeMultiThemedTopK(String touchpoint, String assignmentKey,
+            TopKRequest<S> request, Function<MultiThemedTopKResponse<A>, R> consumer) {
+        var slot = route(requireNonBlank(touchpoint, "touchpoint"), MultiThemedTopK.class);
+        Objects.requireNonNull(request, "request");
+        Objects.requireNonNull(consumer, "consumer");
+        return resolver.invoke(slot, requireNonBlank(assignmentKey, "assignmentKey"),
+                (MultiThemedTopK<S, A> grouped) -> consumer.apply(grouped.apply(request)));
+    }
+
+    /** Invokes an explicitly selected grouped TopK variant. */
+    public <S, A> AlgorithmExecution<MultiThemedTopKResponse<A>> invokeMultiThemedTopK(
+            String touchpoint, String assignmentKey, String rootVariantId, TopKRequest<S> request) {
+        var slot = route(requireNonBlank(touchpoint, "touchpoint"), MultiThemedTopK.class);
+        Objects.requireNonNull(request, "request");
+        return resolver.invokeVariant(slot, requireNonBlank(assignmentKey, "assignmentKey"),
+                requireNonBlank(rootVariantId, "rootVariantId"), (MultiThemedTopK<S, A> grouped) -> grouped.apply(request));
+    }
+
+    /**
      * Fetches EMS state and prepares a replacement snapshot synchronously.
      *
      * <p>All configured roots and their reachable dependencies must load and validate before the
@@ -345,6 +509,7 @@ public final class HotvectServingRuntime implements AutoCloseable {
      */
     public static final class Builder {
         private URI emsUri;
+        private Path emsSnapshot;
         private final Map<String, ServingSlot> rootSlots = new LinkedHashMap<>();
         private Path scratchDirectory;
         private Path localStateRoot;
@@ -362,13 +527,19 @@ public final class HotvectServingRuntime implements AutoCloseable {
         }
 
         /**
-         * Sets the required EMS service base URI; slot-specific paths are added by the client.
+         * Sets the live EMS service base URI. The client adds slot-specific paths.
          *
          * @param emsUri EMS service root URI
          * @return this builder
          */
         public Builder ems(URI emsUri) {
             this.emsUri = Objects.requireNonNull(emsUri, "emsUri must not be null");
+            return this;
+        }
+
+        /** Uses an immutable EMS state export and its artifact URIs in the online slot runtime. */
+        public Builder emsSnapshot(Path path) {
+            this.emsSnapshot = Objects.requireNonNull(path, "EMS snapshot path");
             return this;
         }
 
@@ -383,10 +554,10 @@ public final class HotvectServingRuntime implements AutoCloseable {
          */
         public Builder slot(ServingSlot slot) {
             ServingSlot resolved = Objects.requireNonNull(slot, "slot must not be null");
-            if (rootSlots.containsKey(resolved.name())) {
-                throw new IllegalArgumentException("Duplicate slot: " + resolved.name());
+            if (rootSlots.containsKey(resolved.slotKey())) {
+                throw new IllegalArgumentException("Duplicate slot: " + resolved.slotKey());
             }
-            rootSlots.put(resolved.name(), resolved);
+            rootSlots.put(resolved.slotKey(), resolved);
             return this;
         }
 
@@ -559,7 +730,7 @@ public final class HotvectServingRuntime implements AutoCloseable {
          * acquired by this attempt. The caller must close a successfully built runtime.
          *
          * @return an initialized runtime ready for invocation
-         * @throws NullPointerException if the required EMS URI was not supplied
+         * @throws NullPointerException if neither an EMS URI nor a state snapshot was supplied
          * @throws IllegalStateException if no root slots are registered, touchpoints overlap,
          *         no parent classloader is available, or initial loading fails in the background service
          * @throws Exception if runtime initialization fails
@@ -570,7 +741,8 @@ public final class HotvectServingRuntime implements AutoCloseable {
                         "No thread context class loader was available when this builder was created;"
                                 + " call algorithmParentClassLoader(...) explicitly");
             }
-            Objects.requireNonNull(emsUri, "ems configuration is required");
+            if (emsSnapshot == null) Objects.requireNonNull(emsUri, "ems configuration is required");
+            else if (emsUri != null) throw new IllegalStateException("Choose one EMS source");
             Map<String, ServingSlot> resolvedTouchpoints = resolveTouchpoints();
             Path scratch = scratchDirectory == null
                     ? Path.of(System.getProperty("java.io.tmpdir"))
@@ -580,15 +752,15 @@ public final class HotvectServingRuntime implements AutoCloseable {
                     ? scratch.resolve("algorithm-state")
                     : localStateRoot;
 
-            ExperimentManagementServiceClient emsClient = null;
+            ExperimentManagementStateSource emsClient = null;
             AlgorithmDownloadClient downloadClient = null;
             AlgorithmRepository repository = null;
             LiveSlotGraphResolver resolver = null;
             try {
-                emsClient = Objects.requireNonNull(
+                emsClient = emsSnapshot != null ? new FileExperimentManagementStateSource(emsSnapshot) : Objects.requireNonNull(
                         emsClientFactory.create(emsUri, connectTimeout, readTimeout, tokenSupplier),
                         "emsClientFactory must return an EMS client");
-                downloadClient = Objects.requireNonNull(
+                downloadClient = emsSnapshot != null ? new ArtifactUriAlgorithmDownloadClient() : Objects.requireNonNull(
                         algorithmDownloadClientFactory.get(),
                         "algorithmDownloadClientFactory must return an algorithm download client");
                 AlgorithmDependencies applicationBindings = new AlgorithmDependencies(dependencies);
@@ -601,7 +773,11 @@ public final class HotvectServingRuntime implements AutoCloseable {
                                 true,
                                 false,
                                 Optional.of(localState)));
-                repository = new AlgorithmRepository(downloader, meterRegistry, applicationBindings);
+                repository = new AlgorithmRepository(
+                        downloader,
+                        new ParameterArtifactMirror(localState.resolve("published-parameters")),
+                        meterRegistry,
+                        applicationBindings);
                 resolver = new LiveSlotGraphResolver(
                         rootSlots,
                         repository,

@@ -1,7 +1,7 @@
 ---
 title: Generated transformer backends
 description: Compile-time backend selection and feature type rules for @GenerateSimpleRankingTransformer
-tags: [reference, annotation-processor, generated-transformer, backends, catboost, tensorflow]
+tags: [reference, annotation-processor, generated-transformer, backends, catboost, tensorflow, onnx]
 related_docs:
   - ../../guides/simple-ranking-transformer/index.md
   - ../algorithm-definition/index.md
@@ -14,12 +14,13 @@ related_docs:
 The generated namespaces must use backend-specific `ValueType`s. A generated transformer backend is the small
 compile-time strategy that maps each generated output feature to one of those `ValueType`s.
 
-Hotvect ships two generated transformer backends:
+Hotvect ships three generated transformer backends:
 
 | Backend | Class literal | Module |
 |---|---|---|
 | CatBoost | `com.hotvect.catboost.CatBoostBackend.class` | `hotvect-catboost` |
 | TensorFlow | `com.hotvect.tensorflow.TensorFlowBackend.class` | `hotvect-tensorflow` |
+| ONNX | `com.hotvect.onnx.OnnxBackend.class` | `hotvect-onnx` |
 
 ## Backend-looking fields
 
@@ -29,7 +30,7 @@ There are three fields that often get confused. They are separate contracts.
 |---|---|---|---|
 | `@GenerateSimpleRankingTransformer.backend` | Java class literal | Annotation processor | Selects the generated transformer backend at compile time |
 | `transformer_parameters.features[].type` | Optional string | Selected generated transformer backend | Pins one output feature's backend-specific type |
-| `algorithm_parameters.backend` | String | Python worker runtime | Selects a serving/training worker backend such as `tensorflow` or `torch` |
+| `algorithm_parameters.backend` | String | Python worker runtime | Use `tensorflow` for the built-in worker. Algorithm-owned workers choose their own runtime. |
 
 Do not put generated transformer backend selection in the algorithm definition. There is no
 `transformer_parameters.backend` contract for the annotation processor.
@@ -104,7 +105,8 @@ Maven example for CatBoost:
 </build>
 ```
 
-For TensorFlow, use `hotvect-tensorflow` in both places instead of `hotvect-catboost`.
+For TensorFlow or ONNX, use `hotvect-tensorflow` or `hotvect-onnx` in both places instead of `hotvect-catboost`.
+The [ONNX scoring reference](../onnx/index.md) covers its feature types, model spec, and inference settings.
 
 Gradle example:
 
@@ -364,3 +366,26 @@ from Java return types:
   }
 }
 ```
+
+## Select feature state once per request
+
+`SharedContext.request()` exposes the full request, including `occurredAt()` and any logged parameter selection.
+Use an ordinary shared feature to select the view before candidate traversal:
+
+```java
+@SharedFeature("inventory_view")
+public static InventoryView inventory(
+        SharedContext<RequestContext> context,
+        @InjectAlgorithm("inventory") ReplayableFeatureState<InventoryView> state) {
+    return state.forRequest(context.request());
+}
+
+@Feature("in_stock")
+public static boolean inStock(Candidate candidate, @Inject("inventory_view") InventoryView inventory) {
+    return inventory.inStock(candidate.id());
+}
+```
+
+The generated transformer computes the shared value once per request for both stream and batch preparation.
+Candidate features receive that same value during lazy or parallel traversal. `InventoryView` is a plain domain
+interface; only the injected `ReplayableFeatureState<InventoryView>` is an algorithm dependency.

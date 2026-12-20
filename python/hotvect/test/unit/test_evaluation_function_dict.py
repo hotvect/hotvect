@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import date
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -52,9 +52,9 @@ def test_evaluation_function_dict_supports_name_and_arguments(tmp_path: Path, mo
     pipeline = AlgorithmPipeline(
         algorithm_pipeline_context=ctx,
         algorithm_definition=(algo_name, override_def),
-        last_test_time=date(2026, 1, 1),
+        training_cutoff_time=datetime(2000, 1, 1, tzinfo=timezone.utc),
         evaluation_func=lambda _: {"fallback": True},
-        parameter_version="pv",
+        parameter_version="training_cutoff_time_20000101T000000Z-pv",
     )
 
     # Ensure a "predictions" file exists, so the evaluation function can open it if it wants.
@@ -95,7 +95,7 @@ def test_evaluation_function_dict_requires_name(tmp_path: Path) -> None:
         AlgorithmPipeline(
             algorithm_pipeline_context=ctx,
             algorithm_definition=(algo_name, override_def),
-            last_test_time=date(2026, 1, 1),
+            training_cutoff_time=datetime(2000, 1, 1, tzinfo=timezone.utc),
             evaluation_func=lambda _: {"fallback": True},
-            parameter_version="pv",
+            parameter_version="training_cutoff_time_20000101T000000Z-pv",
         )

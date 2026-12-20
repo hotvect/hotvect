@@ -62,7 +62,7 @@ the version this tutorial was verified against; a source install only resolves t
   <properties>
     <maven.compiler.release>21</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-    <hotvect.version>10.44.11</hotvect.version>
+    <hotvect.version>12.9.0</hotvect.version>
     <jackson.version>2.21.1</jackson.version>
     <guava.version>33.5.0-jre</guava.version>
     <junit.version>6.0.2</junit.version>
@@ -378,16 +378,15 @@ The response contains `doc-a` at rank 0 and `doc-b` at rank 1:
     {"rank": 1, "action_id": "doc-b", "score": 1.0}
   ],
   "algorithm_id": "example-document-ranker@1.0.0",
-  "parameter_id": "NA",
-  "algorithm_runtime_id": "example-document-ranker@1.0.0@NA"
+  "parameter_id": "tutorial",
+  "algorithm_runtime_id": "example-document-ranker@1.0.0@tutorial"
 }
 ```
 
 The actual response also includes nullable display fields and empty metadata objects. Stop the server with Ctrl+C.
 
-The metadata-only ZIP satisfies the current local-server input contract, but the simple factory creates a
-parameterless instance. Its runtime identity therefore uses `parameter_id: "NA"`; the `tutorial` value inside the
-fixture does not become a learned-parameter identity.
+The ranker has no learned weights. The local server reports the parameter ID `tutorial` from the archive
+you passed, so you can match this response to the fixture that produced it.
 
 ## What to add next
 

@@ -104,6 +104,10 @@ public class AlgorithmDownloader {
         if (!algorithm.hasParameter()) {
             throw new IllegalArgumentException("Algorithm " + algorithm.algorithmId() + " has no parameter archive");
         }
+        java.net.URI source = java.net.URI.create(algorithm.absoluteS3AlgorithmParameterPath());
+        if ("file".equals(source.getScheme()) && Files.isDirectory(Path.of(source))) {
+            return DownloadedAlgorithmParameters.borrowDirectory(Path.of(source));
+        }
         String parameterName = algorithm.latestAlgorithmParameterFileName();
         Path parameterDirectory = localStateRoot.resolve(DOWNLOADS_DIRECTORY);
         Path destination = parameterDirectory.resolve(UUID.randomUUID() + "-" + parameterName);
@@ -131,6 +135,7 @@ public class AlgorithmDownloader {
     /** Loads one graph with distinct application and named EMS slot bindings. */
     public AlgorithmGraph<?> loadAlgorithmGraph(
             AlgorithmMetadata algorithm,
+            AlgorithmDefinition definition,
             DownloadedAlgorithmArtifact artifact,
             File parameterFile,
             AlgorithmDependencies dependencyOverrides,
@@ -141,7 +146,9 @@ public class AlgorithmDownloader {
             ExecutionContext executionContext) throws MalformedAlgorithmException {
         Objects.requireNonNull(executionContext, "executionContext must not be null");
         requireCompatibleInputSemantic(executionContext);
-        AlgorithmDefinition definition = readAlgorithmDefinition(artifact, algorithm.algorithmName());
+        if (!definition.algorithmId().equals(algorithm.algorithmId())) {
+            throw new IllegalArgumentException("Graph definition must describe " + algorithm.algorithmId());
+        }
         if (algorithm.hasParameter() != (parameterFile != null)) {
             throw new IllegalArgumentException(
                     "Algorithm " + algorithm.algorithmId() + (algorithm.hasParameter()

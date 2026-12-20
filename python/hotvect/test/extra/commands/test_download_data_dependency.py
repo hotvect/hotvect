@@ -6,7 +6,7 @@ import json
 import sys
 import unittest
 from contextlib import redirect_stdout
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -95,12 +95,12 @@ class TestResumeLogic(unittest.TestCase):
 
     def setUp(self):
         self.command = DataDependencyCommand()
-        self.s3_date_prefix = "tables/data/dt=2025-01-01"
+        self.s3_date_prefix = "tables/data/dt=1999-01-01"
 
     def test_complete_directory_skipped(self):
         """Test that complete directory with all files is skipped."""
         with TemporaryDirectory() as tmpdir:
-            local_dir = Path(tmpdir) / "data" / "dt=2025-01-01"
+            local_dir = Path(tmpdir) / "data" / "dt=1999-01-01"
             (local_dir / "a").mkdir(parents=True)
             (local_dir / "b").mkdir(parents=True)
 
@@ -123,7 +123,7 @@ class TestResumeLogic(unittest.TestCase):
     def test_incomplete_directory_resume(self):
         """Test that incomplete directory resumes with missing files."""
         with TemporaryDirectory() as tmpdir:
-            local_dir = Path(tmpdir) / "data" / "dt=2025-01-01"
+            local_dir = Path(tmpdir) / "data" / "dt=1999-01-01"
             local_dir.mkdir(parents=True)
 
             # Create only some files locally
@@ -147,7 +147,7 @@ class TestResumeLogic(unittest.TestCase):
     def test_extra_files_detected(self):
         """Test that extra local files are detected."""
         with TemporaryDirectory() as tmpdir:
-            local_dir = Path(tmpdir) / "data" / "dt=2025-01-01"
+            local_dir = Path(tmpdir) / "data" / "dt=1999-01-01"
             local_dir.mkdir(parents=True)
 
             # Create files including extras
@@ -182,7 +182,7 @@ class TestResumeLogic(unittest.TestCase):
         target_rel_paths = {self.command._relative_key_under_prefix(f, self.s3_date_prefix) for f in target_files}
 
         with TemporaryDirectory() as tmpdir:
-            local_dir = Path(tmpdir) / "data" / "dt=2025-01-01"
+            local_dir = Path(tmpdir) / "data" / "dt=1999-01-01"
             local_dir.mkdir(parents=True)
 
             # Simulate partial download: first 10 files of the sample
@@ -223,8 +223,8 @@ class TestDataDependencyCommandTarget(unittest.TestCase):
                 "./data",
                 "--scratch-dir",
                 "./scratch",
-                "--last-test-time",
-                "2026-01-03",
+                "--training-cutoff-time",
+                "2000-01-03T00:00:00Z",
                 *extra_args,
             ]
         )
@@ -253,10 +253,10 @@ class TestDataDependencyCommandTarget(unittest.TestCase):
 
         with TemporaryDirectory() as scratch_dir:
             result = self.command._get_data_dependencies(
-                repo_url="https://github.com/example-org/example-algorithm.git",
+                repo_url="https://github.com/company/example-algorithm.git",
                 git_reference="v77.0.0",
                 scratch_dir=scratch_dir,
-                last_test_time=date(2026, 1, 3),
+                training_cutoff_time=datetime(2000, 1, 3, tzinfo=timezone.utc),
                 target="predict",
                 algorithm_override=None,
             )
@@ -269,11 +269,11 @@ class TestDataDependencyCommandTarget(unittest.TestCase):
         with TemporaryDirectory() as tmpdir:
             local_data_dir = Path(tmpdir) / "local-data"
             args = SimpleNamespace(
-                last_test_time="2000-01-03",
+                training_cutoff_time="2000-01-03",
                 sample_ratio=None,
                 local_data_dir=str(local_data_dir),
                 scratch_dir=str(Path(tmpdir) / "scratch"),
-                repo_url="https://github.com/example-org/example-algorithm.git",
+                repo_url="https://github.com/company/example-algorithm.git",
                 git_reference="v77.0.0",
                 target="evaluate",
                 algorithm_override=None,
@@ -304,14 +304,14 @@ class TestCanonicalDataDependencyCommand(unittest.TestCase):
             data_prefix="example_data",
             data_dates={date(2000, 1, 2)},
             data_type="test",
-            additional_properties={"s3_uri": {"production": "s3://example-bucket/example_data/"}},
+            additional_properties={"uri": {"production": "s3://example-bucket/example_data/"}},
         )
 
     def _inspect_args(self, **overrides):
         values = {
             "dependency_command": "inspect",
-            "last_test_time": "2000-01-03",
-            "repo_url": "https://github.com/example-org/example-algorithm.git",
+            "training_cutoff_time": "2000-01-03T00:00:00Z",
+            "repo_url": "https://github.com/company/example-algorithm.git",
             "git_reference": "v77.0.0",
             "scratch_dir": "./scratch",
             "target": "evaluate",
@@ -366,7 +366,7 @@ class TestCanonicalDataDependencyCommand(unittest.TestCase):
 
         payload = json.loads(output.getvalue())
         channel = payload["InputDataConfig"][0]
-        self.assertEqual(channel["ChannelName"], "example_data")
+        self.assertEqual(channel["ChannelName"], "hv-input-0")
         self.assertEqual(channel["DataSource"]["S3DataSource"]["S3Uri"], "s3://example-bucket/example_data/")
         self.assertEqual(channel["InputMode"], "FastFile")
 
@@ -414,8 +414,8 @@ class TestCanonicalDataDependencyCommand(unittest.TestCase):
         with TemporaryDirectory() as tmpdir:
             args = self._download_args(Path(tmpdir) / "local", sample_ratio=0)
             args.dependency_command = "download"
-            args.last_test_time = "2000-01-03"
-            args.repo_url = "https://github.com/example-org/example-algorithm.git"
+            args.training_cutoff_time = "2000-01-03T00:00:00Z"
+            args.repo_url = "https://github.com/company/example-algorithm.git"
             args.git_reference = "v77.0.0"
             args.target = "evaluate"
             args.algorithm_override = None
@@ -424,6 +424,12 @@ class TestCanonicalDataDependencyCommand(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "--sample-ratio must be between 0 and 1"):
                     self.command.execute_canonical(args)
             get.assert_not_called()
+
+    def test_remote_resolution_rejects_v11_key_even_with_a_default_base(self):
+        spec = self.dependency.additional_properties
+        spec["s3_uri"] = spec.pop("uri")
+        with self.assertRaisesRegex(ValueError, "s3_uri is unsupported"):
+            self.command._production_s3_location(self.dependency, "s3://fallback/data/")
 
     def test_remote_resolution_requires_declared_uri_or_fallback(self):
         dependency_without_uri = DataDependency(
@@ -434,7 +440,7 @@ class TestCanonicalDataDependencyCommand(unittest.TestCase):
             data_type="test",
             additional_properties={},
         )
-        with self.assertRaisesRegex(ValueError, "no production s3_uri"):
+        with self.assertRaisesRegex(ValueError, "no production uri"):
             self.command._production_s3_location(dependency_without_uri)
 
     def test_remote_resolution_falls_back_to_s3_base_dir(self):
@@ -499,7 +505,7 @@ class TestCanonicalDataDependencyCommand(unittest.TestCase):
             local_dir = Path(tmpdir) / "local"
             args = self._download_args(local_dir, download_all=True, download_dependencies=None)
 
-            with self.assertRaisesRegex(ValueError, "no production s3_uri"):
+            with self.assertRaisesRegex(ValueError, "no production uri"):
                 self.command._execute_canonical_download(args, [dependency_without_uri])
 
             self.assertFalse(local_dir.exists())
@@ -509,12 +515,12 @@ class TestCanonicalDataDependencyCommand(unittest.TestCase):
             algorithm_name="algo",
             algorithm_version="1.2.3",
             data_prefix="example_data",
-            data_dates={date(2026, 1, 2)},
+            data_dates={date(2000, 1, 2)},
             data_type="test",
-            additional_properties={"s3_uri": {"production": "https://example.invalid/example_data/"}},
+            additional_properties={"uri": {"production": "https://example-bucket/example_data/"}},
         )
 
-        with self.assertRaisesRegex(ValueError, "invalid S3 URI"):
+        with self.assertRaisesRegex(ValueError, "Unsupported input URI"):
             self.command._production_s3_location(dependency_with_https_uri)
 
     def test_rejects_non_s3_fallback_uri(self):
@@ -522,7 +528,7 @@ class TestCanonicalDataDependencyCommand(unittest.TestCase):
             algorithm_name="algo",
             algorithm_version="1.2.3",
             data_prefix="example_data",
-            data_dates={date(2026, 1, 2)},
+            data_dates={date(2000, 1, 2)},
             data_type="test",
             additional_properties={},
         )
@@ -530,7 +536,7 @@ class TestCanonicalDataDependencyCommand(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid S3 URI"):
             self.command._production_s3_location(
                 dependency_without_uri,
-                "https://example.invalid/tables",
+                "https://fallback-bucket/tables",
             )
 
 
@@ -549,7 +555,7 @@ class _FlakyDownloadS3Client:
 class TestDownloadExecution(unittest.TestCase):
     def setUp(self):
         self.command = DataDependencyCommand()
-        self.s3_date_prefix = "tables/data/dt=2025-01-01"
+        self.s3_date_prefix = "tables/data/dt=1999-01-01"
 
     def test_execute_downloads_preserves_relative_paths(self):
         with TemporaryDirectory() as tmpdir:
@@ -559,15 +565,15 @@ class TestDownloadExecution(unittest.TestCase):
                 f"{self.s3_date_prefix}/a/part-00000.parquet",
                 f"{self.s3_date_prefix}/b/part-00000.parquet",
             ]
-            plan = [("bucket", "data", "2025-01-01", self.s3_date_prefix, keys, False)]
+            plan = [("bucket", "data", "dt=1999-01-01", self.s3_date_prefix, keys, False)]
             client = _FlakyDownloadS3Client()
 
             self.command._execute_downloads(
                 plan, client, str(local_data_dir), str(scratch_dir), max_parallel_downloads=1
             )
 
-            a_path = local_data_dir / "data" / "dt=2025-01-01" / "a" / "part-00000.parquet"
-            b_path = local_data_dir / "data" / "dt=2025-01-01" / "b" / "part-00000.parquet"
+            a_path = local_data_dir / "data" / "dt=1999-01-01" / "a" / "part-00000.parquet"
+            b_path = local_data_dir / "data" / "dt=1999-01-01" / "b" / "part-00000.parquet"
             self.assertTrue(a_path.exists())
             self.assertTrue(b_path.exists())
             self.assertNotEqual(a_path.read_text(), b_path.read_text())
@@ -577,7 +583,7 @@ class TestDownloadExecution(unittest.TestCase):
             local_data_dir = Path(tmpdir) / "local"
             scratch_dir = Path(tmpdir) / "scratch"
             key = f"{self.s3_date_prefix}/a/part-00000.parquet"
-            plan = [("bucket", "data", "2025-01-01", self.s3_date_prefix, [key], False)]
+            plan = [("bucket", "data", "dt=1999-01-01", self.s3_date_prefix, [key], False)]
             client = _FlakyDownloadS3Client(failures_before_success=2)
 
             with patch("hotvect.extra.commands.download_data_dependency.time.sleep", return_value=None):
@@ -596,7 +602,7 @@ class TestDownloadExecution(unittest.TestCase):
             local_data_dir = Path(tmpdir) / "local"
             scratch_dir = Path(tmpdir) / "scratch"
             key = f"{self.s3_date_prefix}/a/part-00000.parquet"
-            plan = [("bucket", "data", "2025-01-01", self.s3_date_prefix, [key], False)]
+            plan = [("bucket", "data", "dt=1999-01-01", self.s3_date_prefix, [key], False)]
             client = _FlakyDownloadS3Client(failures_before_success=100)
 
             with patch("hotvect.extra.commands.download_data_dependency.time.sleep", return_value=None):
@@ -615,3 +621,46 @@ class TestDownloadExecution(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_hourly_custom_partitions_download_inspect_and_resume(tmp_path):
+    dependency = DataDependency(
+        "ranker",
+        "12",
+        "events",
+        {datetime(2000, 10, 31, hour, tzinfo=timezone.utc) for hour in (10, 11)},
+        "train",
+        {"uri": "s3://bucket/source/"},
+        partition="year=%Y/month=%m/day=%d/hour=%H",
+    )
+    command = DataDependencyCommand()
+    assert command._select_canonical_dependencies([dependency], ["events"]) == [dependency]
+    prefixes = ["source/year=2000/month=10/day=31/hour=10/", "source/year=2000/month=10/day=31/hour=11/"]
+    keys = {prefix: [prefix + "_SUCCESS", prefix + "data.json"] for prefix in prefixes}
+    command._list_s3_files = lambda client, bucket, prefix: (keys[prefix], 10)
+    client = _FlakyDownloadS3Client()
+    plan, missing, skipped = command._create_download_plan([dependency], tmp_path / "data", client, None, None, True)
+    assert not missing and skipped == 0
+    assert [item[3] for item in plan] == prefixes
+    command._execute_downloads(plan, client, str(tmp_path / "data"), str(tmp_path / "scratch"), 1)
+    for prefix in prefixes:
+        assert (tmp_path / "data/events" / prefix.removeprefix("source/") / "data.json").is_file()
+    status = command._canonical_dependency_metadata(
+        dependency,
+        include_remote=True,
+        local_dir=str(tmp_path / "data"),
+        s3_client=client,
+        default_s3_base=None,
+    )
+    assert status["local_status"] == "complete"
+    assert status["dates_present"] == 2
+    assert len(set(status["data_dates"])) == 2
+    plan, missing, skipped = command._create_download_plan([dependency], tmp_path / "data", client, None, None, True)
+    assert not plan and not missing and skipped == 2
+
+
+def test_sampling_keeps_partition_commit_marker():
+    files = ["source/_SUCCESS", "source/a.json", "source/b.json"]
+    sampled = _deterministic_sample(files, 0.5)
+    assert "source/_SUCCESS" in sampled
+    assert len(sampled) == 2

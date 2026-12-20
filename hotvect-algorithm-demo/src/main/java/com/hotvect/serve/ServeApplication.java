@@ -99,6 +99,10 @@ public class ServeApplication implements AutoCloseable {
                 "spring.application.name", "hotvect-algorithm-demo",
                 "spring.main.banner-mode", "off",
                 "spring.web.resources.add-mappings", Boolean.toString(staticResourcesEnabled),
+                // Bundled resources carry the fixed 1980 jar timestamp, so a cached or revalidated UI would
+                // outlive a server restart onto a newer jar.
+                "spring.web.resources.cache.cachecontrol.no-store", "true",
+                "spring.web.resources.cache.use-last-modified", "false",
                 "spring.threads.virtual.enabled", "true"));
         spring.addInitializers(this::registerRuntimeBeans);
         applicationContext = spring.run();
@@ -149,8 +153,15 @@ public class ServeApplication implements AutoCloseable {
     }
 
     public SelectedRuntime selectRuntime(String algorithmRuntimeIdOrNull) {
-        AlgorithmRuntime runtime = runtimeCatalog
-                .selectOrDefault(JsonFieldSupport.blankToNull(algorithmRuntimeIdOrNull));
+        return selected(runtimeCatalog.selectOrDefault(JsonFieldSupport.blankToNull(algorithmRuntimeIdOrNull)));
+    }
+
+    /** Every loaded runtime, in catalog order. */
+    public List<SelectedRuntime> runtimes() {
+        return runtimeCatalog.runtimes().stream().map(ServeApplication::selected).toList();
+    }
+
+    private static SelectedRuntime selected(AlgorithmRuntime runtime) {
         return new SelectedRuntime(
                 runtime.algorithmInstance(),
                 runtime.identity(),

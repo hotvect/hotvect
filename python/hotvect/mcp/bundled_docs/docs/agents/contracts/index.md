@@ -59,10 +59,10 @@ By design, Hotvect does **not** cache `predict`, `evaluate`, or `performance-tes
 - If you do not set `parameter_version`, Hotvect uses:
 
 ```
-last_test_date_YYYY-MM-DD
+training_cutoff_time_YYYYMMDDTHHMMSSZ
 ```
 
-So a cache created with `--last-test-time 2000-01-07` is not expected to hit for `--last-test-time 2000-01-08`.
+So a cache created with `--training-cutoff-time 2000-01-07T00:00:00Z` is not expected to hit for `--training-cutoff-time 2000-01-08T00:00:00Z`.
 
 ### SageMaker cache contract
 

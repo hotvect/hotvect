@@ -1,11 +1,13 @@
 package com.hotvect.core.transform.ranking;
 
+import com.hotvect.api.data.FeatureStoreResponseContainer;
 import com.hotvect.api.data.Namespace;
 import com.hotvect.api.data.RawValueType;
 import com.hotvect.api.data.ValueType;
 import com.hotvect.api.data.common.NamespacedRecord;
 import com.hotvect.api.data.ranking.RankingRequest;
 import com.hotvect.api.data.ranking.TransformedAction;
+import com.hotvect.api.data.scoring.BulkScoreResponse;
 import com.hotvect.api.data.scoring.ScoringDecision;
 import com.hotvect.core.transform.*;
 import org.junit.jupiter.api.BeforeAll;
@@ -258,6 +260,47 @@ class StandardRankingTransformerBasicTest {
             assertTrue(transformed.transformed().asMap().containsKey(TestNamespace.BULK_SCORER_FEATURE));
             double score = (Double) transformed.transformed().get(TestNamespace.BULK_SCORER_FEATURE);
             assertEquals(42.0, score);
+        }
+    }
+
+    @Test
+    void stackedScorerRunsOnceAndKeepsEachActionsScoreAndMetadata() {
+        var feature = TestNamespace.BULK_SCORER_FEATURE;
+        AtomicInteger calls = new AtomicInteger();
+        ComputingBulkScorer<String, String> scorer = new ComputingBulkScorer<>() {
+            @Override
+            public List<ScoringDecision<String>> bulkScore(ComputingRankingRequest<String, String> request) {
+                throw new AssertionError("transform must call score");
+            }
+
+            @Override
+            public BulkScoreResponse<String> score(ComputingRankingRequest<String, String> request) {
+                calls.incrementAndGet();
+                return BulkScoreResponse.of(List.of(
+                        ScoringDecision.of("action-0", "a", 0.2, Map.of("source", "a")),
+                        ScoringDecision.of("action-1", "b", 0.8, Map.of("source", "b"))),
+                        FeatureStoreResponseContainer.empty());
+            }
+        };
+        var transformer = StandardRankingTransformer.<String, String>builder()
+                .withBulkScorer(feature, scorer).withFeature(feature.getName()).build();
+        var result = transformer.transform(RankingTestData.rankingRequest("test", "shared", List.of("a", "b")));
+        assertEquals(1, calls.get());
+        assertEquals(List.of(0.2, 0.8), result.stream().map(action -> action.transformed().get(feature)).toList());
+        assertEquals(List.of("a", "b"),
+                result.stream().map(action -> action.additionalProperties().get("source")).toList());
+    }
+
+    @Test
+    void stackedScorerRejectsMissingOrMisorderedDecisions() {
+        var feature = TestNamespace.BULK_SCORER_FEATURE;
+        var request = RankingTestData.rankingRequest("test", "shared", List.of("a", "b"));
+        var first = ScoringDecision.of("action-0", "a", 0.2);
+        var second = ScoringDecision.of("action-1", "b", 0.8);
+        for (var invalid : List.of(List.of(first), List.of(second, first))) {
+            var transformer = StandardRankingTransformer.<String, String>builder()
+                    .withBulkScorer(feature, ignored -> invalid).withFeature(feature.getName()).build();
+            assertThrows(IllegalArgumentException.class, () -> transformer.transform(request));
         }
     }
 

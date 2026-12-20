@@ -50,7 +50,7 @@ Read these fields first:
 | `algorithm_factory_classname` | Which class constructs the public algorithm? |
 | `dependencies` | Which child algorithms must be prepared and loaded? |
 | Decoder, transformer/vectorizer, and encoder factory fields | How do raw examples become model inputs? |
-| `training_command` | Does this algorithm train parameters? |
+| `training.command` | Does this algorithm train parameters? |
 | `train_data_spec`, `test_data_spec`, `source_data` | Which offline data does it require? |
 | `hotvect_execution_parameters` | Which stages and runtime controls are configured? |
 
@@ -61,8 +61,8 @@ and stages that can run.
 
 Open the class named by `algorithm_factory_classname`. Determine:
 
-1. Which public shape it returns: ranker, bulk scorer, TopK, or ThemedTopK. A `Scorer` is normally a child capability
-   or custom-host contract. A definition with `generator_factory_classname` owns state generation rather than a public
+1. Which [public decision shape](../../concepts/complete-algorithm/index.md#public-algorithm-shapes) it returns.
+   For example, a discovery page can request several themed lists, while a search view can request filters and suggestions. A definition with `snapshot_generator_factory_classname` owns state generation rather than a public
    decision shape; the current Python lifecycle also requires it to declare `algorithm_factory_classname`.
 2. Whether it is simple or composite.
 3. Which parameters and child `AlgorithmInstance` objects it consumes.
@@ -101,7 +101,7 @@ hv data dependencies inspect --remote --format sagemaker \
   --repo-url /path/to/algorithm-checkout \
   --git-reference <git-reference> \
   --scratch-dir /tmp/hotvect-dependency-plan \
-  --last-test-time <test-date> \
+  --training-cutoff-time <test-date> \
   > /tmp/hotvect-dependencies.json
 ```
 

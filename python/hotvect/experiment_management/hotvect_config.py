@@ -67,13 +67,13 @@ def load_experiment_management_hotvect_config(
     *, config: dict[str, Any] | None = None
 ) -> ExperimentManagementHotvectConfig:
     """
-    Load experiment-management settings from ~/.hotvect/config.json.
+    Load experiment-management settings from the selected shared Hotvect config.
 
     Expected shape:
     {
       "experiment_management": {
         "url": "https://...",
-        "token_provider_command": "ztoken token -n ems",
+        "token_provider_command": "get-ems-token",
         "token_provider_ttl_ms": 3600000,
         "connect_timeout_seconds": 5.0,
         "read_timeout_seconds": 15.0,
@@ -88,7 +88,7 @@ def load_experiment_management_hotvect_config(
     }
     """
 
-    cfg = config or hv_config.load_config()
+    cfg = hv_config.load_config() if config is None else config
 
     section = cfg.get("experiment_management")
     if not isinstance(section, dict):
@@ -140,3 +140,12 @@ def create_client_from_hotvect_config(
         connect_timeout=cfg.connect_timeout_seconds,
         read_timeout=cfg.read_timeout_seconds,
     )
+
+
+def worker_registration_parameters(config: dict[str, Any], *, url_override: str | None = None) -> dict[str, str]:
+    """EMS location and token-secret reference for jobs that register their own outputs."""
+    section = config["experiment_management"]
+    secret_id = section.get("worker_token_secret_id")
+    if not isinstance(secret_id, str) or not secret_id.strip():
+        raise ValueError("experiment_management.worker_token_secret_id is required for SageMaker EMS registration")
+    return {"ems_uri": url_override or section["url"], "ems_token_secret_id": secret_id}

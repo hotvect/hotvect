@@ -20,7 +20,8 @@ builds each revision, prepares its dependency graph, and records quality and sys
 
 Prepare data with the same reference, override, target, and test date as the intended run. See
 [Prepare local development](../local-development-env/index.md) for dependency listing and sampled downloads.
-Dates passed to `--last-test-time` use `YYYY-MM-DD` format.
+Pass an aware ISO-8601 timestamp to `--training-cutoff-time`, such as `2000-01-08T00:00:00Z`.
+Offsets are normalized to UTC; this command rejects date-only values.
 
 ## Configure the local directories once
 
@@ -46,7 +47,7 @@ hv algorithm backtest \
   --data-base-dir /path/to/data \
   --output-base-dir /path/to/output \
   --scratch-dir /path/to/scratch \
-  --last-test-time <test-date> \
+  --training-cutoff-time <timestamp> \
   --number-of-runs 1 \
   --no-performance-test
 ```
@@ -69,7 +70,7 @@ hv algorithm backtest \
   --data-base-dir /path/to/data \
   --output-base-dir /path/to/comparison-output \
   --scratch-dir /path/to/comparison-scratch \
-  --last-test-time <test-date> \
+  --training-cutoff-time <timestamp> \
   --number-of-runs 1 \
   --no-performance-test
 ```

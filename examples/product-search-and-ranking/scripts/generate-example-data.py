@@ -20,7 +20,7 @@ MODULE_DIR = Path(__file__).resolve().parents[1]
 DATA_DIR = MODULE_DIR / "example-data"
 EXAMPLES_DIR = DATA_DIR / "example_product_examples"
 SEARCH_EXAMPLES_DIR = DATA_DIR / "example_product_search_examples"
-CATALOG_PATH = DATA_DIR / "example_product_catalog" / "dt=2000-01-02" / "part-00000.jsonl"
+CATALOG_PATH = DATA_DIR / "example_product_catalog" / "part-00000.jsonl"
 METADATA_PATH = DATA_DIR / "action-metadata" / "products.jsonl"
 MANIFEST_PATH = DATA_DIR / "action-images" / "manifest.json"
 TRAINING_DATES = ("2000-01-01", "2000-01-02")

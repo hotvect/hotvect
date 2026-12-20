@@ -45,7 +45,8 @@ def test_stream_output_to_stage_log_flushes_stdout(monkeypatch, tmp_path):
     stage_dir.mkdir()
     stdout = RecordingStdout()
 
-    def fake_stream_output(cmd, display, env=None):
+    def fake_stream_output(cmd, display, env=None, cwd=None):
+        assert cwd is None
         display("first\n")
         display("second\n")
 

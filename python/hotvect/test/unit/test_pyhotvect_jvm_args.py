@@ -1,6 +1,8 @@
 import atexit
 from pathlib import Path
 
+import pytest
+
 
 # Bundled jars are typically staged into hotvect/hotvectjar/ by build tooling.
 # Unit tests only validate CLI argument composition, so create dummy jars if none are present.
@@ -24,6 +26,10 @@ def _make_pipeline(tmp_path: Path, *, algorithm_definition: dict, jvm_options=No
     from hotvect.pyhotvect import AlgorithmPipeline, AlgorithmPipelineContext
 
     pipeline = AlgorithmPipeline.__new__(AlgorithmPipeline)
+    pipeline._prepared_offline_sources = {}
+    pipeline.metadata_path = lambda: str(tmp_path / "metadata")
+    pipeline.shared_dependencies = set()
+    pipeline.dependency_pipelines = {}
     pipeline.algorithm_definition = algorithm_definition
     pipeline.algorithm_pipeline_context = AlgorithmPipelineContext(
         algorithm_jar_path=tmp_path / "algo.jar",
@@ -111,7 +117,8 @@ def test_base_command_uses_offline_util_subcommand_when_known_task(tmp_path: Pat
     assert "--predict" not in command
 
 
-def test_generate_state_does_not_include_execution_options(tmp_path: Path):
+@pytest.mark.parametrize("task", ["generate-state", "generate-snapshot"])
+def test_generate_state_does_not_include_execution_options(tmp_path: Path, task: str):
     pipeline = _make_pipeline(tmp_path, algorithm_definition={}, jvm_options=None)
     pipeline.algorithm_pipeline_context = pipeline.algorithm_pipeline_context._replace(
         max_threads=3,
@@ -121,10 +128,10 @@ def test_generate_state_does_not_include_execution_options(tmp_path: Path):
         batch_size=11,
     )
 
-    command = pipeline._base_command(task_name="generate-state", metadata_location=str(tmp_path / "meta"))
+    command = pipeline._base_command(task_name=task, metadata_location=str(tmp_path / "meta"))
 
     main_index = command.index("com.hotvect.offlineutils.commandline.Main")
-    assert command[main_index + 1] == "generate-state"
+    assert command[main_index + 1] == task
     assert "--max-threads" not in command
     assert "--queue-length" not in command
     assert "--read-queue-length" not in command
@@ -151,7 +158,8 @@ def test_base_command_includes_split_queue_lengths_for_encode(tmp_path: Path):
     assert command[command.index("--write-queue-length") + 1] == "17"
 
 
-def test_generate_state_uses_hyphenated_task_key_for_jvm_args(tmp_path: Path):
+@pytest.mark.parametrize("task", ["generate-state", "generate-snapshot"])
+def test_generate_state_uses_hyphenated_task_key_for_jvm_args(tmp_path: Path, task: str):
     pipeline = _make_pipeline(
         tmp_path,
         algorithm_definition={
@@ -162,6 +170,35 @@ def test_generate_state_uses_hyphenated_task_key_for_jvm_args(tmp_path: Path):
         jvm_options=None,
     )
 
-    command = pipeline._base_command(task_name="generate-state", metadata_location=str(tmp_path / "meta"))
+    command = pipeline._base_command(task_name=task, metadata_location=str(tmp_path / "meta"))
 
     assert "-Xmx2g" in command
+
+
+@pytest.mark.parametrize("task_name", ["predict", "performance-test"])
+@pytest.mark.parametrize("source_kind", ["fixed", "ems"])
+def test_scoring_binds_current_root_to_existing_source(tmp_path: Path, task_name: str, source_kind: str):
+    from hotvect.offline.task import EmsSnapshotSource, FixedCompositionSource
+
+    domain = tmp_path / "domain.jar"
+    (tmp_path / "composition.json").write_text("{}")
+    source = (
+        FixedCompositionSource(tmp_path / "composition.json", (domain,))
+        if source_kind == "fixed"
+        else EmsSnapshotSource("root-slot", tmp_path / "state.json", "/customer", (domain,))
+    )
+    pipeline = _make_pipeline(tmp_path, algorithm_definition={})
+    pipeline.materialize_predict_parameter_package = lambda: str(tmp_path / "trained.parameters.zip")
+    pipeline.algorithm_pipeline_context = pipeline.algorithm_pipeline_context._replace(algorithm_source=source)
+
+    command = pipeline._base_command(task_name, str(tmp_path / "meta"))
+
+    assert command[command.index("--algorithm-jar") + 1] == str(tmp_path / "algo.jar")
+    assert command[command.index("--algorithm-definition") + 1] == str(tmp_path / "algorithm_definition.json")
+    assert command[command.index("--parameters") + 1] == str(tmp_path / "trained.parameters.zip")
+    assert command[command.index("--domain-model-jar") + 1] == str(domain)
+    if source_kind == "fixed":
+        assert command[command.index("--composition") + 1] == str(source.composition_path)
+    else:
+        assert command[command.index("--ems-state") + 1] == str(source.state_path)
+        assert command[command.index("--assignment-key-json-pointer") + 1] == "/customer"

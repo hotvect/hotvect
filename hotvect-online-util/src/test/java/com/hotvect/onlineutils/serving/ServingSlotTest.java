@@ -160,6 +160,43 @@ class ServingSlotTest {
         assertEquals("touchpoints must not be empty", error.getMessage());
     }
 
+    @Test
+    void supportsOptionalProjectScopingAndSlotKey() {
+        ServingSlot unscoped = ServingSlot.builder("slot", new TypeToken<Ranker<String, String>>() {})
+                .touchpoints(Set.of("search"))
+                .build();
+        ServingSlot baseline = ServingSlot.builder("slot", new TypeToken<Ranker<String, String>>() {})
+                .project("baseline")
+                .touchpoints(Set.of("baseline:search"))
+                .build();
+        ServingSlot proposal = ServingSlot.builder("slot", new TypeToken<Ranker<String, String>>() {})
+                .project("proposal-001")
+                .touchpoints(Set.of("proposal-001:search"))
+                .build();
+
+        assertEquals(null, unscoped.project());
+        assertEquals("slot", unscoped.slotKey());
+        assertEquals("baseline", baseline.project());
+        assertEquals("baseline/slot", baseline.slotKey());
+        assertEquals("proposal-001", proposal.project());
+        assertEquals("proposal-001/slot", proposal.slotKey());
+        assertTrue(baseline.toString().contains("project=baseline"));
+        org.junit.jupiter.api.Assertions.assertNotEquals(baseline, proposal);
+        org.junit.jupiter.api.Assertions.assertNotEquals(unscoped, baseline);
+    }
+
+    @Test
+    void rejectsInvalidProjectNames() {
+        IllegalArgumentException error = assertThrows(
+                IllegalArgumentException.class,
+                () -> ServingSlot.builder("slot", new TypeToken<Ranker<String, String>>() {})
+                        .project("Bad/Project")
+                        .touchpoints(Set.of("search"))
+                        .build());
+
+        assertEquals("project must match ^[a-z0-9][a-z0-9_-]*$", error.getMessage());
+    }
+
     private static Stream<TypeToken<? extends Algorithm>> supportedAlgorithmTypes() {
         return Stream.of(
                 new TypeToken<Ranker<String, String>>() {},

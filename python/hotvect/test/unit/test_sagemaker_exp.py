@@ -4,8 +4,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qsl
 
-import hotvect.sagemaker_exp as sagemaker_exp
-from hotvect.sagemaker_exp import SageMakerScriptExecutor
+import hotvect.sagemaker.scripts as sagemaker_exp
+from hotvect.sagemaker.scripts import SageMakerScriptExecutor
 
 
 def test_runshell_streams_and_flushes_stdout(monkeypatch):
@@ -71,7 +71,7 @@ def test_sagemaker_script_executor_runs_custom_py(monkeypatch):
             calls["shell"] = shell
             return {"command": " ".join(map(str, command)), "return_code": 0, "stderr": "", "stdout": ""}
 
-        monkeypatch.setattr("hotvect.sagemaker_exp.runshell", fake_runshell)
+        monkeypatch.setattr("hotvect.sagemaker.scripts.runshell", fake_runshell)
 
         executor.run()
 
@@ -113,7 +113,7 @@ def test_sagemaker_script_executor_enables_jfr_in_metadata_dir(monkeypatch, tmp_
         recording_path.write_bytes(b"jfr")
         return {"command": " ".join(map(str, command)), "return_code": 0, "stderr": "", "stdout": ""}
 
-    monkeypatch.setattr("hotvect.sagemaker_exp.runshell", fake_runshell)
+    monkeypatch.setattr("hotvect.sagemaker.scripts.runshell", fake_runshell)
 
     executor.run()
 

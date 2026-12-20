@@ -244,6 +244,8 @@ class AlgorithmGraphOwnershipTest {
                         new TestCatalog(provider),
                         provider.readDefinition("root"),
                         AlgorithmDependencies.empty(),
+                        AlgorithmGraphDependencies.empty(),
+                        null,
                         ExecutionContext.realtime(InputSemantic.ONLINE)));
 
         assertEquals("Cannot construct root", failure.getMessage());
@@ -264,6 +266,8 @@ class AlgorithmGraphOwnershipTest {
                         new TestCatalog(provider),
                         provider.readDefinition("root"),
                         AlgorithmDependencies.empty(),
+                        AlgorithmGraphDependencies.empty(),
+                        null,
                         ExecutionContext.realtime(InputSemantic.ONLINE));
 
         assertEquals(List.of(), closeOrder);

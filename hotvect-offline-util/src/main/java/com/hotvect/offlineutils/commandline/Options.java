@@ -5,6 +5,7 @@ import java.util.*;
 
 public class Options {
     OfflineAlgorithmSource algorithmSource;
+    String executionDefaultsAlgorithm;
     public int maxThreads = -1;
 
     public int batchSize = -1;
@@ -34,6 +35,13 @@ public class Options {
     public File schemaDescriptionFile;
 
     public File destinationFile;
+    public File predictions;
+    public File outcomes;
+    public String rewardFunction;
+    public File rewardJar;
+
+    com.hotvect.api.algodefinition.state.SnapshotGenerationRequest generationRequest;
+    com.hotvect.api.algodefinition.state.PatchGenerationRequest patchGenerationRequest;
 
     public File metadataLocation = new File("metadata");
 

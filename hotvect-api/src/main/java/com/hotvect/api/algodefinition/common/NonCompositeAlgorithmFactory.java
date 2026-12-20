@@ -14,7 +14,12 @@ public interface NonCompositeAlgorithmFactory<DEPENDENCY, ALGO extends Algorithm
      * @deprecated Use create(...).
      */
     @Deprecated(forRemoval = true, since = "10.40.0")
-    ALGO apply(DEPENDENCY dependency, Map<String, InputStream> parameters, Optional<JsonNode> hyperparameter);
+    default ALGO apply(
+            DEPENDENCY dependency,
+            Map<String, InputStream> parameters,
+            Optional<JsonNode> hyperparameter) {
+        throw new UnsupportedOperationException("Non-composite factory must implement create(...)");
+    }
 
     default ALGO create(ExecutionContext executionContext, DEPENDENCY dependency, Map<String, InputStream> parameters, Optional<JsonNode> hyperparameter) {
         return apply(dependency, parameters, hyperparameter);

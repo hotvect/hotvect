@@ -1,12 +1,18 @@
 package com.hotvect.onlineutils.hotdeploy;
 
 import com.google.common.reflect.TypeToken;
+import com.google.common.reflect.TypeParameter;
 import com.hotvect.api.algodefinition.AlgorithmTypeContract;
 import com.hotvect.api.algodefinition.common.CompositeAlgorithmFactory;
 import com.hotvect.api.algodefinition.common.NonCompositeAlgorithmFactory;
 import com.hotvect.api.algodefinition.common.SimpleAlgorithmFactory;
-import com.hotvect.api.algodefinition.state.NonCompositeStateFactory;
+import com.hotvect.api.algodefinition.outcome.OutcomeGenerator;
+import com.hotvect.api.algodefinition.outcome.OutcomeGeneratorFactory;
+import com.hotvect.api.algodefinition.state.StateFactory;
+import com.hotvect.api.algodefinition.state.ReplayableFeatureStateFactory;
 import com.hotvect.api.algorithms.Algorithm;
+import com.hotvect.api.algorithms.ReplayableFeatureState;
+import com.hotvect.api.data.OfflineRequest;
 import java.util.Objects;
 
 /** Extracts and caches declared algorithm contracts from factory classes. */
@@ -59,11 +65,31 @@ final class AlgorithmContractResolver {
         if (SimpleAlgorithmFactory.class.isAssignableFrom(factoryClass)) {
             return factoryType.resolveType(SimpleAlgorithmFactory.class.getTypeParameters()[0]);
         }
-        if (NonCompositeStateFactory.class.isAssignableFrom(factoryClass)) {
-            return factoryType.resolveType(NonCompositeStateFactory.class.getTypeParameters()[0]);
+        if (StateFactory.class.isAssignableFrom(factoryClass)) {
+            return factoryType.resolveType(StateFactory.class.getTypeParameters()[0]);
+        }
+        if (ReplayableFeatureStateFactory.class.isAssignableFrom(factoryClass)) {
+            return replayableContract(factoryType.resolveType(ReplayableFeatureStateFactory.class.getTypeParameters()[0]));
+        }
+        if (OutcomeGeneratorFactory.class.isAssignableFrom(factoryClass)) {
+            return outcomeGeneratorContract(
+                    factoryType.resolveType(OutcomeGeneratorFactory.class.getTypeParameters()[0]),
+                    factoryType.resolveType(OutcomeGeneratorFactory.class.getTypeParameters()[1]));
         }
         throw new IllegalArgumentException(
                 "Factory " + factoryClass.getName() + " does not implement a supported Hotvect factory SPI");
     }
 
+    private static <V> TypeToken<ReplayableFeatureState<V>> replayableContract(TypeToken<V> valueType) {
+        return new TypeToken<ReplayableFeatureState<V>>() {}.where(new TypeParameter<V>() {}, valueType);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <REQ extends OfflineRequest, OUTCOME> TypeToken<OutcomeGenerator<REQ, OUTCOME>> outcomeGeneratorContract(
+            TypeToken<?> requestType,
+            TypeToken<?> outcomeType) {
+        return new TypeToken<OutcomeGenerator<REQ, OUTCOME>>() {}
+                .where(new TypeParameter<REQ>() {}, (TypeToken<REQ>) requestType)
+                .where(new TypeParameter<OUTCOME>() {}, (TypeToken<OUTCOME>) outcomeType);
+    }
 }

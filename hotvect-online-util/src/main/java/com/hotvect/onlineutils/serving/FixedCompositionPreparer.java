@@ -18,7 +18,7 @@ import java.util.TreeSet;
 
 /** Prepares the single recursive graph described by one fixed composition. */
 final class FixedCompositionPreparer implements AutoCloseable {
-    private final FixedAlgorithmComposition composition;
+    private FixedAlgorithmComposition composition;
     private final AlgorithmRepository repository;
     private final Map<AlgorithmId, AlgorithmRepository.AlgorithmArtifactInspection> inspections =
             new LinkedHashMap<>();
@@ -36,10 +36,14 @@ final class FixedCompositionPreparer implements AutoCloseable {
         this.repository = Objects.requireNonNull(repository, "repository must not be null");
     }
 
-    AlgorithmDefinition inspect() {
+    AlgorithmDefinition inspect(boolean boundRoot) {
         try {
             discoverAlgorithm(composition.root(), new LinkedHashSet<>(), new LinkedHashSet<>());
-            requireNoUnusedConfiguration();
+            if (boundRoot) {
+                composition = composition.reachable(inspections.keySet(), usedSlots);
+            } else {
+                requireNoUnusedConfiguration();
+            }
             return Objects.requireNonNull(
                     inspections.get(composition.root()),
                     "Composition root was not inspected: " + composition.root()).definition();
@@ -49,11 +53,15 @@ final class FixedCompositionPreparer implements AutoCloseable {
         }
     }
 
+    FixedAlgorithmComposition composition() {
+        return composition;
+    }
+
     AlgorithmRepository.CachedAlgorithmGraph prepareInspected(ExecutionContext executionContext) {
         Objects.requireNonNull(executionContext, "executionContext must not be null");
         AlgorithmRepository.CachedAlgorithmGraph root = null;
         try (AlgorithmRepository.SharedArtifactCatalog sharedArtifacts = repository.sharedArtifactCatalog(
-                inspections.values())) {
+                inspections.values(), executionContext, null, composition.parameterRevisions())) {
             root = prepareAlgorithm(
                     composition.root(),
                     new LinkedHashSet<>(),
@@ -67,6 +75,25 @@ final class FixedCompositionPreparer implements AutoCloseable {
             return root;
         } catch (RuntimeException | Error failure) {
             Closeables.closeAfterFailure(failure, root, this);
+            throw failure;
+        }
+    }
+
+    AlgorithmRepository.ComposedFeatures prepareFeatures(ExecutionContext executionContext) {
+        AlgorithmRepository.ComposedFeatures features = null;
+        try (AlgorithmRepository.SharedArtifactCatalog shared = repository.sharedArtifactCatalog(
+                inspections.values(), executionContext, null, composition.parameterRevisions())) {
+            AlgorithmRepository.AlgorithmArtifactInspection root = inspections.get(composition.root());
+            TreeMap<String, AlgorithmRepository.CachedAlgorithmGraph> slots = new TreeMap<>();
+            for (String slot : new TreeSet<>(root.reachableSlotNames())) {
+                slots.put(slot, prepareSlot(slot, new LinkedHashSet<>(Set.of(composition.root())),
+                        new LinkedHashSet<>(), shared, executionContext));
+            }
+            features = repository.prepareComposedFeatures(root, slots, shared, executionContext);
+            close();
+            return features;
+        } catch (RuntimeException | Error failure) {
+            Closeables.closeAfterFailure(failure, features, this);
             throw failure;
         }
     }
@@ -102,9 +129,14 @@ final class FixedCompositionPreparer implements AutoCloseable {
         resolvingAlgorithms.add(algorithmId);
         try {
             AlgorithmMetadata metadata = composition.algorithm(algorithmId);
-            AlgorithmRepository.AlgorithmArtifactInspection inspection = repository.inspectAlgorithm(metadata);
+            AlgorithmRepository.AlgorithmArtifactInspection inspection = algorithmId.equals(composition.root())
+                    ? repository.inspectEffectiveAlgorithm(metadata, composition.rootDefinition())
+                    : repository.inspectAlgorithm(metadata);
             inspections.put(algorithmId, inspection);
-            for (String slotName : new TreeSet<>(inspection.reachableSlotNames())) {
+            for (AlgorithmId shared : inspection.sharedDependencies()) {
+                discoverAlgorithm(shared, resolvingAlgorithms, resolvingSlots);
+            }
+            for (String slotName : boundSlots(inspection)) {
                 discoverSlot(slotName, resolvingAlgorithms, resolvingSlots);
             }
         } finally {
@@ -148,7 +180,7 @@ final class FixedCompositionPreparer implements AutoCloseable {
                     inspections.get(algorithmId),
                     "Algorithm was not inspected before preparation: " + algorithmId);
             TreeMap<String, AlgorithmRepository.CachedAlgorithmGraph> slotBindings = new TreeMap<>();
-            for (String slotName : new TreeSet<>(inspection.reachableSlotNames())) {
+            for (String slotName : boundSlots(inspection)) {
                 slotBindings.put(
                         slotName,
                         prepareSlot(
@@ -195,6 +227,14 @@ final class FixedCompositionPreparer implements AutoCloseable {
         } finally {
             resolvingSlots.remove(slotName);
         }
+    }
+
+    /** Every reachable slot, except optional slots the composition leaves unbound. */
+    private Set<String> boundSlots(AlgorithmRepository.AlgorithmArtifactInspection inspection) {
+        TreeSet<String> slots = new TreeSet<>(inspection.reachableSlotNames());
+        slots.removeIf(slot -> inspection.optionalSlotNames().contains(slot)
+                && !composition.slotNames().contains(slot));
+        return slots;
     }
 
     private void requireNoUnusedConfiguration() {

@@ -11,10 +11,17 @@ import com.hotvect.api.algodefinition.AlgorithmId;
 import com.hotvect.api.algodefinition.AlgorithmInstance;
 import com.hotvect.api.algorithms.Algorithm;
 import com.hotvect.api.algorithms.BulkScorer;
+import com.hotvect.api.algorithms.InteractiveSearch;
+import com.hotvect.api.algorithms.MultiThemedTopK;
 import com.hotvect.api.algorithms.Ranker;
+import com.hotvect.api.algorithms.Search;
 import com.hotvect.api.algorithms.ThemedTopK;
 import com.hotvect.api.algorithms.TopK;
 import com.hotvect.api.data.ranking.RankingResponse;
+import com.hotvect.api.data.FeatureStoreResponseContainer;
+import com.hotvect.api.data.topk.InteractiveSearchResponse;
+import com.hotvect.api.data.topk.MultiThemedTopKResponse;
+import com.hotvect.api.data.topk.SearchResponse;
 import com.hotvect.api.data.topk.ThemedTopKResponse;
 import com.hotvect.api.data.topk.TopKResponse;
 import java.util.List;
@@ -31,6 +38,15 @@ class OfflineServingRootValidatorTest {
         TopK<String, String> topK = request -> TopKResponse.newResponse(List.of());
         ThemedTopK<String, String> themedTopK = request ->
                 ThemedTopKResponse.newResponse("theme", List.of(), Map.of());
+        MultiThemedTopK<String, String> multiThemedTopK = request ->
+                MultiThemedTopKResponse.newResponse(List.of(ThemedTopKResponse.newResponse("theme", List.of(), Map.of())));
+        Search<String, String> search = request ->
+                SearchResponse.newResponse(List.of(), 0, List.of(), Map.of(), FeatureStoreResponseContainer.empty(),
+                        Map.of());
+        InteractiveSearch<String, String> interactiveSearch = request -> InteractiveSearchResponse.newResponse(
+                List.of(), 0, List.of(), java.util.concurrent.CompletableFuture.completedFuture(
+                        new com.hotvect.api.data.topk.SearchSuggestions(List.of(), Map.of())), Map.of(),
+                FeatureStoreResponseContainer.empty(), Map.of());
 
         assertDoesNotThrow(() -> OfflineServingRootValidator.validate(
                 "root", instance("ranker", ranker, new TypeToken<Ranker<String, String>>() {})));
@@ -40,6 +56,17 @@ class OfflineServingRootValidatorTest {
                 "root", instance("top-k", topK, new TypeToken<TopK<String, String>>() {})));
         assertDoesNotThrow(() -> OfflineServingRootValidator.validate(
                 "root", instance("themed-top-k", themedTopK, new TypeToken<ThemedTopK<String, String>>() {})));
+        assertDoesNotThrow(() -> OfflineServingRootValidator.validate(
+                "root", instance("multi-themed-top-k", multiThemedTopK,
+                        new TypeToken<MultiThemedTopK<String, String>>() {})));
+        assertDoesNotThrow(() -> OfflineServingRootValidator.validate(
+                "root", instance("search", search, new TypeToken<Search<String, String>>() {})));
+        assertDoesNotThrow(() -> OfflineServingRootValidator.validate("root", instance(
+                "interactive-search", interactiveSearch, new TypeToken<InteractiveSearch<String, String>>() {})));
+        assertThrows(IllegalArgumentException.class, () -> OfflineServingRootValidator.validateCompatible("root", List.of(
+                instance("search", search, new TypeToken<Search<String, String>>() {}),
+                instance("interactive-search", interactiveSearch,
+                        new TypeToken<InteractiveSearch<String, String>>() {}))));
     }
 
     @Test
@@ -106,7 +133,7 @@ class OfflineServingRootValidatorTest {
                                 new UnsupportedAlgorithm(),
                                 TypeToken.of(UnsupportedAlgorithm.class))));
 
-        assertTrue(failure.getMessage().contains("must implement Ranker, BulkScorer, TopK, or ThemedTopK"));
+        assertTrue(failure.getMessage().contains("must implement Ranker, BulkScorer, TopK, ThemedTopK, MultiThemedTopK, Search, or InteractiveSearch"));
     }
 
     private static <ALGORITHM extends Algorithm> AlgorithmInstance<ALGORITHM> instance(

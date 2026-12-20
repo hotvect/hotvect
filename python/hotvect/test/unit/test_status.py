@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from hotvect.status import (
+from hotvect.sagemaker.status import (
     STATUS_LOG_PREFIX,
     SageMakerStatusReader,
     load_backtest_submission_job_names,

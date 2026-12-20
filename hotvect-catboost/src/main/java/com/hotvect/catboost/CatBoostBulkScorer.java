@@ -9,6 +9,7 @@ import com.hotvect.core.transform.ranking.ComputingCandidate;
 import com.hotvect.core.transform.ranking.ComputingRankingRequest;
 import com.hotvect.core.transform.ranking.ComputingRankingTransformer;
 import com.hotvect.onlineutils.concurrency.CommonPool;
+import com.hotvect.onlineutils.concurrency.JoinedTasks;
 import com.hotvect.onlineutils.nativelibraries.catboost.HotvectCatBoostModel;
 
 import java.util.ArrayList;
@@ -129,7 +130,6 @@ public class CatBoostBulkScorer<SHARED, ACTION> implements ComputingBulkScorer<S
                                 actions.subList(mid, actions.size())
                         )
                 );
-                var secondResult = secondTask.fork();
                 var firstTask = new RecursiveScoringTask(
                         new ComputingRankingRequest<>(
                                 request.rankingRequest(),
@@ -137,9 +137,7 @@ public class CatBoostBulkScorer<SHARED, ACTION> implements ComputingBulkScorer<S
                                 actions.subList(0, mid)
                         )
                 );
-                var firstResult = firstTask.compute();
-                firstResult.addAll(secondResult.join());
-                return firstResult;
+                return JoinedTasks.invokeBoth(firstTask, secondTask);
             }
 
         }

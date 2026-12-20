@@ -22,6 +22,7 @@ from scipy.stats import t as student_t
 from hotvect.backtest import list_output_dirs
 from hotvect.evaluation.conversion import extract_evaluation, extract_metric_value
 from hotvect.evaluation.data_models import MetricEstimate
+from hotvect.extra.result_paths import result_test_time
 
 from .base import BaseCommand
 
@@ -60,6 +61,7 @@ SECTION_SYSTEM_PERFORMANCE = "system_performance"
 SECTION_PIPELINE_PERFORMANCE = "pipeline_performance"
 
 _SOURCE_METADATA_FIELDS = (
+    "test_data_time",
     "parameter_version",
     "hyperparameter_version",
     "source_parameter_uri",
@@ -72,6 +74,7 @@ _SECTION_SOURCE_METADATA_FIELDS = (
     "algorithm_definition",
     "algorithm_override",
     "evaluation_policy",
+    "python_projects",
     "missing_reward",
     "benchmark_specification",
     *_SOURCE_METADATA_FIELDS,
@@ -81,6 +84,7 @@ _QUALITY_METADATA_FIELDS = (
     "algorithm_definition",
     "algorithm_override",
     "evaluation_policy",
+    "python_projects",
     "missing_reward",
     *_SOURCE_METADATA_FIELDS,
 )
@@ -130,6 +134,7 @@ _NON_METRIC_KEYS = {
     "cache_usage",
     "dependencies",
     "evaluation_policy",
+    "python_projects",
     "missing_reward",
     "source_parameter_uri",
     "source_result_file",
@@ -137,6 +142,7 @@ _NON_METRIC_KEYS = {
     "source_sagemaker_job_name",
     "section_sources",
     "test_date",
+    "test_data_time",
     "timing_info_sec",
     "version",
     "parameter_version",
@@ -263,15 +269,10 @@ class CommonSpecificationResult:
 
 
 def _parse_test_date(value: Any) -> date:
-    if isinstance(value, date) and not isinstance(value, datetime):
-        return value
-    if isinstance(value, datetime):
-        return value.date()
+    if isinstance(value, date):
+        value = value.isoformat()
     if isinstance(value, str):
-        try:
-            return date.fromisoformat(value)
-        except ValueError:
-            return datetime.fromisoformat(value).date()
+        return result_test_time(value).date()
     raise ValueError(f"Unsupported test_date value: {value!r}")
 
 
@@ -370,7 +371,12 @@ def _copy_result_metadata(record: dict[str, Any], result_dict: dict[str, Any]) -
     if isinstance(result_uri, str) and result_uri:
         record["source_result_uri"] = result_uri
 
-    for field in ("sagemaker_job_name", "sagemaker_training_job_name", "training_job_name", "job_name"):
+    for field in (
+        "sagemaker_job_name",
+        "sagemaker_training_job_name",
+        "training_job_name",
+        "job_name",
+    ):
         value = result_dict.get(field)
         if isinstance(value, str) and value:
             record["source_sagemaker_job_name"] = value
@@ -397,6 +403,10 @@ def _copy_result_metadata(record: dict[str, Any], result_dict: dict[str, Any]) -
         evaluation_policy = evaluation.get("evaluation_policy")
         if isinstance(evaluation_policy, dict):
             record["evaluation_policy"] = evaluation_policy
+
+        python_projects = evaluation.get("python_projects")
+        if isinstance(python_projects, dict):
+            record["python_projects"] = python_projects
 
         missing_reward = evaluation.get("missing_reward")
         if isinstance(missing_reward, dict):
@@ -440,8 +450,8 @@ def _all_result_json_paths_from_output_base_dir(output_base_dir: str, *, include
     root_dir, meta_dir = _resolve_output_base_scan_dirs(output_base_dir)
     patterns: list[Path] = []
     if include_all_runs:
-        patterns.append(root_dir / "runs" / "*" / "meta" / "*@*" / "*last_test_date_*" / "result.json")
-    patterns.append(meta_dir / "*@*" / "*last_test_date_*" / "result.json")
+        patterns.append(root_dir / "runs" / "*" / "meta" / "*@*" / "*" / "result.json")
+    patterns.append(meta_dir / "*@*" / "*" / "result.json")
 
     resolved_paths: dict[str, Path] = {}
     for pattern in patterns:
@@ -469,22 +479,14 @@ def _sort_key_for_result_file(path: Path) -> tuple[float, str]:
 
 def _record_identity_from_result(
     result_dict: dict[str, Any], *, extracted: dict[str, Any] | None, file_path: Path
-) -> tuple[str, date]:
-    algorithm_id: Any = None
-    test_date_value: Any = None
-    if extracted is not None:
-        algorithm_id = extracted.get("algorithm_id")
-        test_date_value = extracted.get("test_date")
-    if algorithm_id is None:
-        algorithm_id = result_dict.get("algorithm_id")
-    if test_date_value is None:
-        test_date_value = result_dict.get("test_date") or result_dict.get("test_data_time")
-
+) -> tuple[str, datetime]:
+    algorithm_id = extracted["algorithm_id"] if extracted is not None else result_dict.get("algorithm_id")
+    test_data_time = result_dict.get("test_data_time")
     if not isinstance(algorithm_id, str) or not algorithm_id:
         raise ValueError(f"Missing algorithm_id in {file_path}")
-    if test_date_value is None:
-        raise ValueError(f"Missing test_date/test_data_time in {file_path}")
-    return algorithm_id, _parse_test_date(test_date_value)
+    if not isinstance(test_data_time, str) or not test_data_time:
+        raise ValueError(f"Missing test_data_time in {file_path}")
+    return algorithm_id, result_test_time(test_data_time)
 
 
 def _record_matches_output_filters(
@@ -511,10 +513,11 @@ def _record_matches_output_filters(
 def _base_result_record(
     result_dict: dict[str, Any], *, extracted: dict[str, Any] | None, file_path: Path
 ) -> dict[str, Any]:
-    algorithm_id, test_date = _record_identity_from_result(result_dict, extracted=extracted, file_path=file_path)
+    algorithm_id, test_time = _record_identity_from_result(result_dict, extracted=extracted, file_path=file_path)
     record: dict[str, Any] = {
         "algorithm_id": algorithm_id,
-        "test_date": test_date,
+        "test_date": test_time.date(),
+        "test_data_time": test_time.isoformat(),
     }
     record.update(_extract_run_metadata(result_dict))
     _copy_result_metadata(record, result_dict)
@@ -675,10 +678,10 @@ def _assemble_latest_section_records(
     for result_json_path in _all_result_json_paths_from_output_base_dir(output_base_dir, include_all_runs=True):
         raw = _load_result_json(result_json_path)
         extracted = extract_evaluation(raw)
-        algorithm_id, test_date = _record_identity_from_result(raw, extracted=extracted, file_path=result_json_path)
+        algorithm_id, test_time = _record_identity_from_result(raw, extracted=extracted, file_path=result_json_path)
         if not _record_matches_output_filters(
             algorithm_id=algorithm_id,
-            test_date=test_date,
+            test_date=test_time.date(),
             algorithm_name_pattern=algorithm_name_pattern,
             algorithm_version_pattern=algorithm_version_pattern,
             from_date=from_date,
@@ -686,7 +689,7 @@ def _assemble_latest_section_records(
         ):
             continue
 
-        record_key = (algorithm_id, test_date.isoformat())
+        record_key = (algorithm_id, test_time.isoformat())
         freshness = _sort_key_for_result_file(result_json_path)
 
         quality_record = _quality_record_from_result(raw, extracted=extracted, file_path=result_json_path)
@@ -726,7 +729,7 @@ def _assemble_latest_section_records(
         pipeline_record = selected_pipeline.get((algorithm_id, test_date_s), (None, None))[1]
         combined_record = _combine_section_records(
             algorithm_id=algorithm_id,
-            test_date=date.fromisoformat(test_date_s),
+            test_date=result_test_time(test_date_s).date(),
             quality_record=quality_record,
             system_record=system_record,
             pipeline_record=pipeline_record,
@@ -888,7 +891,7 @@ def _source_sagemaker_job_from_path(path: str) -> str | None:
     if "@" not in segments[-2]:
         return None
     candidate = segments[-3]
-    if candidate == "meta" or candidate.startswith("last_test_date_"):
+    if candidate == "meta" or candidate.startswith(("last_test_date_", "training_cutoff_time_")):
         return None
     return candidate
 
@@ -1083,6 +1086,8 @@ def _extract_metrics_from_nested(obj: Any, prefix: str = "") -> dict[str, Metric
         return metrics
 
     for key, value in obj.items():
+        if key in {"evaluation_policy", "outcome_artifacts", "missing_reward", "python_projects", "skipped"}:
+            continue
         full_key = f"{prefix}.{key}" if prefix else str(key)
         metric_estimate = extract_metric_value(obj, key)
         if metric_estimate is not None:
@@ -1090,6 +1095,26 @@ def _extract_metrics_from_nested(obj: Any, prefix: str = "") -> dict[str, Metric
         else:
             metrics.update(_extract_metrics_from_nested(value, full_key))
     return metrics
+
+
+def _evaluation_metadata(data: dict[str, Any]) -> dict[str, Any]:
+    if "evaluate" in data:
+        return data["evaluate"]
+    if data.get("task") == "evaluate" and isinstance(data.get("task_metadata"), dict):
+        return data["task_metadata"]
+    return data
+
+
+def _validate_evaluation_definitions(records: Sequence[dict[str, Any]]) -> None:
+    outcomes = [record.get("evaluation_policy", {}).get("outcome_generation", {}) for record in records]
+    if len({(outcome.get("generator"), outcome.get("reward_function")) for outcome in outcomes}) > 1:
+        raise ValueError("Outcome generator or reward function differs between evaluations.")
+    fingerprints = {record.get("evaluation_policy", {}).get("definition_sha256") for record in records}
+    if len(fingerprints) > 1:
+        raise ValueError(
+            "Evaluation definitions differ or a definition fingerprint is missing. "
+            "Apply the same evaluation override to all candidates and rerun evaluation before comparing."
+        )
 
 
 def _load_evaluation_file(file_path: str) -> dict[str, MetricEstimate]:
@@ -1105,12 +1130,7 @@ def _load_evaluation_file(file_path: str) -> dict[str, MetricEstimate]:
     if not isinstance(data, dict):
         raise ValueError(f"Evaluation JSON root is not an object: {file_path}")
 
-    # Handle both backtest result.json format and direct evaluation metadata format
-    if "evaluate" in data:
-        return _extract_metrics_from_nested(data["evaluate"])
-    if data.get("task") == "evaluate" and isinstance(data.get("task_metadata"), dict):
-        return _extract_metrics_from_nested(data["task_metadata"])
-    return _extract_metrics_from_nested(data)
+    return _extract_metrics_from_nested(_evaluation_metadata(data))
 
 
 def _extract_performance_block(data: Any) -> dict[str, Any]:
@@ -1247,7 +1267,9 @@ def _records_from_output_base_dir(
         if "algorithm_id" not in extracted or "test_date" not in extracted:
             raise ValueError("Missing algorithm_id/test_date in extracted record")
         normalized = dict(extracted)
-        normalized["test_date"] = _parse_test_date(normalized["test_date"])
+        test_time = result_test_time(raw["test_data_time"])
+        normalized["test_data_time"] = test_time.isoformat()
+        normalized["test_date"] = test_time.date()
         normalized.update(_extract_run_metadata(raw))
         _copy_result_metadata(normalized, raw)
         _copy_source_metadata(normalized, result_json_path)
@@ -1287,7 +1309,9 @@ def _records_from_result_files(result_files: Sequence[str]) -> list[dict[str, An
             raise ValueError(f"No evaluation/performance metrics found in {file_path}")
         if "algorithm_id" not in extracted or "test_date" not in extracted:
             raise ValueError(f"Missing algorithm_id/test_date in {file_path}")
-        extracted["test_date"] = _parse_test_date(extracted["test_date"])
+        test_time = result_test_time(raw["test_data_time"])
+        extracted["test_data_time"] = test_time.isoformat()
+        extracted["test_date"] = test_time.date()
         extracted.update(_extract_run_metadata(raw))
         _copy_result_metadata(extracted, raw)
         _copy_source_metadata(extracted, path)
@@ -1393,6 +1417,31 @@ def _filter_to_common_dates_by_algorithm_id(records: Sequence[dict[str, Any]]) -
         raise ValueError("No common test dates across algorithm_ids.")
     allowed = set(common_dates)
     return [record for record in records if _parse_test_date(record["test_date"]) in allowed]
+
+
+def _pair_records_by_cutoff(
+    control_records: Sequence[dict[str, Any]],
+    treatment_records: Sequence[dict[str, Any]],
+    metric_names: Sequence[str],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    """Pair each metric at the same UTC anchor before reducing to daily means."""
+    control_groups: dict[str, list[dict[str, Any]]] = {}
+    treatment_groups: dict[str, list[dict[str, Any]]] = {}
+    for records, groups in ((control_records, control_groups), (treatment_records, treatment_groups)):
+        for record in records:
+            groups.setdefault(record["test_data_time"], []).append(record)
+    common_cutoffs = sorted(control_groups.keys() & treatment_groups.keys())
+    if not common_cutoffs:
+        raise ValueError("No common test cutoffs between control and treatment.")
+    paired_control, paired_treatment = [], []
+    for cutoff in common_cutoffs:
+        day = result_test_time(cutoff).date()
+        control = _aggregate_by_date(control_groups[cutoff], metric_names)[day]
+        treatment = _aggregate_by_date(treatment_groups[cutoff], metric_names)[day]
+        common_metrics = control.keys() & treatment.keys()
+        paired_control.append({"test_date": day, **{m: control[m] for m in common_metrics}})
+        paired_treatment.append({"test_date": day, **{m: treatment[m] for m in common_metrics}})
+    return paired_control, paired_treatment, common_cutoffs
 
 
 def _aggregate_by_date(
@@ -2284,6 +2333,14 @@ def _benchmark_specification_from_record(record: dict[str, Any]) -> dict[str, An
 
 def _common_evaluation_specification(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
     specs = [_evaluation_specification_from_record(record) for record in records]
+    declarations = {_json_key(spec["evaluation_policy"].get("metrics")) for spec in specs}
+    if len(declarations) > 1:
+        # Different declarations can resolve to the same named metrics (e.g. reordered functions).
+        # Report the common fingerprint in that case. Keep each run's full declaration in its record.
+        for spec in specs:
+            policy = spec["evaluation_policy"]
+            if policy.get("definition_sha256"):
+                spec["evaluation_policy"] = {key: value for key, value in policy.items() if key != "metrics"}
     return _require_consistent(specs, label="evaluation specification") or {}
 
 
@@ -2473,6 +2530,9 @@ def _build_provenance_lines(records: Sequence[dict[str, Any]]) -> list[str]:
     lines.extend(_wrap_labeled_text("Runs:", str(len(records_sorted)), label_width=16))
     lines.extend(_wrap_labeled_values("Algorithms:", algorithm_ids, label_width=16))
     lines.extend(_wrap_labeled_values("Dates:", test_dates, label_width=16))
+    test_times = sorted({record["test_data_time"] for record in records_sorted if record.get("test_data_time")})
+    if test_times:
+        lines.extend(_wrap_labeled_values("UTC Anchors:", test_times, label_width=16))
     if result_root:
         lines.extend(_wrap_labeled_text("Result Root:", result_root, label_width=16))
     if result_patterns:
@@ -2938,16 +2998,45 @@ class MetricsCompareQualityCommand(BaseCommand):
                 if not control_records or not treatment_records:
                     raise ValueError("Missing control or treatment records for the selected ids.")
 
-                control_by_date = _aggregate_by_date(control_records, QUALITY_METRICS)
-                treatment_by_date = _aggregate_by_date(treatment_records, QUALITY_METRICS)
+                quality_metrics = [
+                    metric
+                    for metric in _discover_metrics(control_records + treatment_records, require_all_records=False)
+                    if metric not in SYSTEM_METRIC_SET
+                ]
+                paired_control, paired_treatment, common_cutoffs = _pair_records_by_cutoff(
+                    control_records, treatment_records, quality_metrics
+                )
+                control_by_date = _aggregate_by_date(paired_control, quality_metrics)
+                treatment_by_date = _aggregate_by_date(paired_treatment, quality_metrics)
                 common_dates = sorted(set(control_by_date.keys()) & set(treatment_by_date.keys()))
                 if not common_dates:
                     raise ValueError("No common test dates between control and treatment.")
 
                 metrics = _compare_metrics_across_dates(control_by_date, treatment_by_date, common_dates)
+                contributing_cutoffs = [
+                    {
+                        (record["test_data_time"], metric)
+                        for record in records
+                        for metric in metrics
+                        if record.get(metric) is not None
+                    }
+                    for records in (control_records, treatment_records)
+                ]
+                paired_metrics = contributing_cutoffs[0] & contributing_cutoffs[1]
+                _validate_evaluation_definitions(
+                    [
+                        record
+                        for record in control_records + treatment_records
+                        if any(
+                            record.get(metric) is not None and (record["test_data_time"], metric) in paired_metrics
+                            for metric in metrics
+                        )
+                    ]
+                )
                 payload = {
                     "control": control_id,
                     "treatment": treatment_id,
+                    "cutoffs_used": common_cutoffs,
                     "dates_used": [d.isoformat() for d in common_dates],
                     "n_dates": len(common_dates),
                     "metrics": metrics,
@@ -2958,19 +3047,22 @@ class MetricsCompareQualityCommand(BaseCommand):
             if not args.control_file or not args.treatment_file:
                 raise ValueError("Provide control/treatment files or --output-base-dir.")
 
-            control_metrics = _load_evaluation_file(args.control_file)
-            treatment_metrics = _load_evaluation_file(args.treatment_file)
+            raw_control = _load_result_json(Path(args.control_file))
+            raw_treatment = _load_result_json(Path(args.treatment_file))
+            control_evaluation = _evaluation_metadata(raw_control)
+            treatment_evaluation = _evaluation_metadata(raw_treatment)
+            _validate_evaluation_definitions([control_evaluation, treatment_evaluation])
+            control_metrics = _extract_metrics_from_nested(control_evaluation)
+            treatment_metrics = _extract_metrics_from_nested(treatment_evaluation)
 
-            control_filtered = {k: v for k, v in control_metrics.items() if k in QUALITY_METRICS}
-            treatment_filtered = {k: v for k, v in treatment_metrics.items() if k in QUALITY_METRICS}
-            common_metrics = sorted(set(control_filtered.keys()) & set(treatment_filtered.keys()))
+            common_metrics = sorted(set(control_metrics) & set(treatment_metrics))
             if not common_metrics:
                 raise ValueError("No common quality metrics between control and treatment.")
 
             per_metric: dict[str, dict[str, float | None]] = {}
             for metric in common_metrics:
-                control_mean = _require_numeric(_extract_central_value(control_filtered[metric]), metric)
-                treatment_mean = _require_numeric(_extract_central_value(treatment_filtered[metric]), metric)
+                control_mean = _require_numeric(_extract_central_value(control_metrics[metric]), metric)
+                treatment_mean = _require_numeric(_extract_central_value(treatment_metrics[metric]), metric)
                 absolute_change = treatment_mean - control_mean
                 percent_change = None if control_mean == 0 else (absolute_change / control_mean) * 100
                 per_metric[metric] = {
@@ -2980,13 +3072,11 @@ class MetricsCompareQualityCommand(BaseCommand):
                     "percent_change": percent_change,
                 }
 
-            raw_control = _load_result_json(Path(args.control_file))
-            raw_treatment = _load_result_json(Path(args.treatment_file))
             control_date = raw_control.get("test_data_time")
             treatment_date = raw_treatment.get("test_data_time")
             dates_used: list[str] = []
             if isinstance(control_date, str) and isinstance(treatment_date, str):
-                if control_date != treatment_date:
+                if result_test_time(control_date) != result_test_time(treatment_date):
                     raise ValueError("Control/treatment test_data_time mismatch for single-day compare.")
                 dates_used = [control_date]
 
@@ -3057,6 +3147,9 @@ class MetricsCompareSystemCommand(BaseCommand):
                 if not control_records or not treatment_records:
                     raise ValueError("Missing control or treatment records for the selected ids.")
 
+                control_records, treatment_records, common_cutoffs = _pair_records_by_cutoff(
+                    control_records, treatment_records, SYSTEM_METRICS
+                )
                 control_by_date = _aggregate_by_date(control_records, SYSTEM_METRICS)
                 treatment_by_date = _aggregate_by_date(treatment_records, SYSTEM_METRICS)
                 common_dates = sorted(set(control_by_date.keys()) & set(treatment_by_date.keys()))
@@ -3067,6 +3160,7 @@ class MetricsCompareSystemCommand(BaseCommand):
                 payload = {
                     "control": control_id,
                     "treatment": treatment_id,
+                    "cutoffs_used": common_cutoffs,
                     "dates_used": [d.isoformat() for d in common_dates],
                     "n_dates": len(common_dates),
                     "metrics": metrics,
@@ -3123,7 +3217,7 @@ class MetricsCompareSystemCommand(BaseCommand):
 
             dates_used: list[str] = []
             if isinstance(control_date, str) and isinstance(treatment_date, str):
-                if control_date != treatment_date:
+                if result_test_time(control_date) != result_test_time(treatment_date):
                     raise ValueError("Control/treatment test_data_time mismatch for single-day compare.")
                 dates_used = [control_date]
 
@@ -3222,12 +3316,13 @@ class MetricsExportCommand(BaseCommand):
             row = {
                 "algorithm_id": record["algorithm_id"],
                 "test_date": _parse_test_date(record["test_date"]).isoformat(),
+                "test_data_time": record["test_data_time"],
             }
             for metric in metrics:
                 row[metric] = record.get(metric)
             output_rows.append(row)
 
-        output_rows.sort(key=lambda r: (r["algorithm_id"], r["test_date"]))
+        output_rows.sort(key=lambda r: (r["algorithm_id"], r["test_data_time"]))
         Path(args.out).write_text(json.dumps(output_rows, indent=2, sort_keys=True))
 
 
@@ -3343,15 +3438,13 @@ class MetricsPlotCommand(BaseCommand):
 
         records = _filter_to_common_dates_by_algorithm_id(records)
         if section_assembly is not None:
-            selected_keys = {
-                (str(record["algorithm_id"]), _parse_test_date(record["test_date"]).isoformat()) for record in records
-            }
+            selected_keys = {(str(record["algorithm_id"]), record["test_data_time"]) for record in records}
 
             def selected_section_records(section_records: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
                 return [
                     record
                     for record in section_records
-                    if (str(record["algorithm_id"]), _parse_test_date(record["test_date"]).isoformat()) in selected_keys
+                    if (str(record["algorithm_id"]), record["test_data_time"]) in selected_keys
                 ]
 
             quality_records = selected_section_records(section_assembly.quality_records)

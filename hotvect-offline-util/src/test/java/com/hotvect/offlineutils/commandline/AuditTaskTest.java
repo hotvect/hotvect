@@ -142,13 +142,11 @@ class AuditTaskTest {
         Path tempDir = Files.createTempDirectory("audit-default-ordered");
         options.destinationFile = tempDir.resolve("audit").toFile();
 
-        try {
-            OfflineTaskContext offlineTaskContext = new OfflineTaskContext(
+        try (OfflineTaskContext offlineTaskContext = OfflineTaskContext.forDirect("audit",
                     new URLClassLoader(new URL[0], this.getClass().getClassLoader()),
                     new SimpleMeterRegistry(),
                     options,
-                    algorithmDefinition()
-            );
+                    algorithmDefinition(), null)) {
 
             AuditTask<? extends Example<?, ?>, ?> testSubject = new AuditTask<>(offlineTaskContext) {
                 @Override
@@ -179,13 +177,11 @@ class AuditTaskTest {
         options.destinationFile = destinationPath.toFile();
         options.ordered = true;
 
-        try {
-            OfflineTaskContext offlineTaskContext = new OfflineTaskContext(
+        try (OfflineTaskContext offlineTaskContext = OfflineTaskContext.forDirect("audit",
                     new URLClassLoader(new URL[0], this.getClass().getClassLoader()),
                     new SimpleMeterRegistry(),
                     options,
-                    algorithmDefinition()
-            );
+                    algorithmDefinition(), null)) {
 
             AuditTask<? extends Example<?, ?>, ?> testSubject = new AuditTask<>(offlineTaskContext);
             var result = testSubject.perform();
@@ -217,13 +213,11 @@ class AuditTaskTest {
         options.unordered = true;
         options.writerNumShards = 2;
 
-        try {
-            OfflineTaskContext offlineTaskContext = new OfflineTaskContext(
+        try (OfflineTaskContext offlineTaskContext = OfflineTaskContext.forDirect("audit",
                     new URLClassLoader(new URL[0], this.getClass().getClassLoader()),
                     new SimpleMeterRegistry(),
                     options,
-                    algorithmDefinition()
-            );
+                    algorithmDefinition(), null)) {
 
             AuditTask<? extends Example<?, ?>, ?> testSubject = new AuditTask<>(offlineTaskContext);
             var result = testSubject.perform();
@@ -277,28 +271,28 @@ class AuditTaskTest {
                 .put("ordered", false)
                 .put("writer_num_shards", 2);
 
-        OfflineTaskContext offlineTaskContext = new OfflineTaskContext(
+        try (OfflineTaskContext offlineTaskContext = OfflineTaskContext.forDirect("audit",
                 new URLClassLoader(new URL[0], this.getClass().getClassLoader()),
                 new SimpleMeterRegistry(),
                 options,
-                algorithmDefinition(rawAlgorithmDefinition)
-        );
+                algorithmDefinition(rawAlgorithmDefinition), null)) {
 
-        AuditTask<? extends Example<?, ?>, ?> testSubject = new AuditTask<>(offlineTaskContext) {
-            @Override
-            protected Map<String, Object> callOrderedFileMapper(OrderedFileMapper processor) {
-                throw new AssertionError("Ordered path should not be used");
-            }
+            AuditTask<? extends Example<?, ?>, ?> testSubject = new AuditTask<>(offlineTaskContext) {
+                @Override
+                protected Map<String, Object> callOrderedFileMapper(OrderedFileMapper processor) {
+                    throw new AssertionError("Ordered path should not be used");
+                }
 
-            @Override
-            protected Map<String, Object> callUnorderedFileMapper(UnorderedFileMapper<String> mapper) {
-                return Map.of("lines_written", 1L);
-            }
-        };
+                @Override
+                protected Map<String, Object> callUnorderedFileMapper(UnorderedFileMapper<String> mapper) {
+                    return Map.of("lines_written", 1L);
+                }
+            };
 
-        var result = testSubject.perform();
-        assertEquals("unordered", result.get("audit_output_ordering"));
-        assertEquals(2, result.get("audit_writer_num_shards"));
+            var result = testSubject.perform();
+            assertEquals("unordered", result.get("audit_output_ordering"));
+            assertEquals(2, result.get("audit_writer_num_shards"));
+        }
         deleteRecursively(tempDir);
     }
 
@@ -313,13 +307,11 @@ class AuditTaskTest {
         options.maxThreads = 3;
         options.batchSize = 5;
 
-        try {
-            OfflineTaskContext offlineTaskContext = new OfflineTaskContext(
+        try (OfflineTaskContext offlineTaskContext = OfflineTaskContext.forDirect("audit",
                     new URLClassLoader(new URL[0], this.getClass().getClassLoader()),
                     new SimpleMeterRegistry(),
                     options,
-                    algorithmDefinition()
-            );
+                    algorithmDefinition(), null)) {
 
             final UnorderedFileMapper<String>[] captured = new UnorderedFileMapper[1];
             AuditTask<? extends Example<?, ?>, ?> testSubject = new AuditTask<>(offlineTaskContext) {
@@ -353,13 +345,11 @@ class AuditTaskTest {
         options.maxThreads = 3;
         options.batchSize = 5;
 
-        try {
-            OfflineTaskContext offlineTaskContext = new OfflineTaskContext(
+        try (OfflineTaskContext offlineTaskContext = OfflineTaskContext.forDirect("audit",
                     new URLClassLoader(new URL[0], this.getClass().getClassLoader()),
                     new SimpleMeterRegistry(),
                     options,
-                    algorithmDefinition()
-            );
+                    algorithmDefinition(), null)) {
 
             final UnorderedFileMapper<String>[] captured = new UnorderedFileMapper[1];
             AuditTask<? extends Example<?, ?>, ?> testSubject = new AuditTask<>(offlineTaskContext) {
@@ -389,13 +379,11 @@ class AuditTaskTest {
         options.ordered = true;
         options.unordered = true;
 
-        try {
-            OfflineTaskContext offlineTaskContext = new OfflineTaskContext(
+        try (OfflineTaskContext offlineTaskContext = OfflineTaskContext.forDirect("audit",
                     new URLClassLoader(new URL[0], this.getClass().getClassLoader()),
                     new SimpleMeterRegistry(),
                     options,
-                    algorithmDefinition()
-            );
+                    algorithmDefinition(), null)) {
             AuditTask<? extends Example<?, ?>, ?> testSubject = new AuditTask<>(offlineTaskContext);
 
             IllegalArgumentException exception = assertThrows(IllegalArgumentException.class, testSubject::perform);
@@ -413,13 +401,11 @@ class AuditTaskTest {
         options.destinationFile = tempDir.resolve("audit").toFile();
         options.writerNumShards = 2;
 
-        try {
-            OfflineTaskContext offlineTaskContext = new OfflineTaskContext(
+        try (OfflineTaskContext offlineTaskContext = OfflineTaskContext.forDirect("audit",
                     new URLClassLoader(new URL[0], this.getClass().getClassLoader()),
                     new SimpleMeterRegistry(),
                     options,
-                    algorithmDefinition()
-            );
+                    algorithmDefinition(), null)) {
             AuditTask<? extends Example<?, ?>, ?> testSubject = new AuditTask<>(offlineTaskContext);
 
             IllegalArgumentException exception = assertThrows(IllegalArgumentException.class, testSubject::perform);

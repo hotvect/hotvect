@@ -95,15 +95,15 @@ backends. See [Algorithm JAR loading](../../concepts/jar-loading/index.md) for t
 
 ## Load local artifacts directly
 
-Use `AlgorithmInstanceFactory` when artifact selection and download happen elsewhere. Create one graph, reuse it for
-decisions, and close both the graph and its file-owning factory with the containing component:
+Use `AlgorithmInstanceFactory` when the application already has the artifact files. A JAR-backed factory
+can close as soon as it finishes loading the graph. The graph retains the classloader it needs until the
+application finishes serving and closes the graph.
 
 ```java
 package org.example.application;
 
 import com.hotvect.api.algorithms.Ranker;
 import com.hotvect.api.algodefinition.AlgorithmDependencies;
-import com.hotvect.api.algodefinition.AlgorithmInstance;
 import com.hotvect.api.data.AvailableAction;
 import com.hotvect.api.data.ranking.RankingRequest;
 import com.hotvect.api.data.ranking.RankingResponse;
@@ -113,57 +113,47 @@ import com.hotvect.onlineutils.hotdeploy.AlgorithmInstanceFactory;
 import com.hotvect.onlineutils.hotdeploy.AlgorithmGraph;
 import java.nio.file.Path;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 import org.example.contract.Document;
 import org.example.contract.QueryContext;
 
 public final class DocumentRankingComponent implements AutoCloseable {
-    private final AlgorithmInstanceFactory factory;
     private final AlgorithmGraph<Ranker<QueryContext, Document>> graph;
 
-    public DocumentRankingComponent(Path algorithmJar, Path parameterZip) {
-        this.factory = new AlgorithmInstanceFactory(
+    public DocumentRankingComponent(Path algorithmJar, Path parameterZip) throws Exception {
+        var options = new AlgorithmInstanceFactory.Options(InputSemantic.ONLINE, true, false, Optional.empty());
+        try (var factory = new AlgorithmInstanceFactory(
                 algorithmJar.toFile(),
                 DocumentRankingComponent.class.getClassLoader(),
-                new AlgorithmInstanceFactory.Options(
-                        ExecutionContext.realtime(InputSemantic.ONLINE),
-                        true,
-                        false,
-                        Optional.empty()));
-
-        var definition = factory.readAlgorithmDefinition("example-document-ranker");
-        this.graph = factory.loadGraph(
-                definition,
-                parameterZip.toFile(),
-                AlgorithmDependencies.empty());
+                options)) {
+            var definition = factory.readAlgorithmDefinition("example-document-ranker");
+            this.graph = factory.loadGraph(
+                    definition,
+                    parameterZip.toFile(),
+                    AlgorithmDependencies.empty(),
+                    ExecutionContext.realtime(InputSemantic.ONLINE));
+        }
     }
 
     public RankingResponse<Document> rank(
             String requestId,
             QueryContext context,
-        List<AvailableAction<Document>> candidates) {
+            List<AvailableAction<Document>> candidates) {
         var request = RankingRequest.ofAvailableActions(requestId, context, candidates);
         return graph.algorithm().rank(request);
     }
 
     @Override
     public void close() throws Exception {
-        try {
-            graph.close();
-        } finally {
-            factory.close();
-        }
+        graph.close();
     }
 }
 ```
 
-The constructor arguments have specific meanings:
-
-- The options' `ExecutionContext.realtime(InputSemantic.ONLINE)` tells factories that this is a latency-sensitive call over online
-  input. It does not make an implementation thread-safe or impose a timeout.
+- The factory's `InputSemantic.ONLINE` selects the online definition. Pass a matching input semantic when loading
+  a graph. `ExecutionContext.realtime(InputSemantic.ONLINE)` requests a latency-sensitive workload.
 - `strictAlgorithmVersionCheck = true` checks the embedded definition against parameter metadata.
-- `enableFeatureLogging = false` leaves feature logging disabled, and `Optional.empty()` supplies no local-state root.
+- `enableFeatureLogging = false` leaves feature logging disabled. `Optional.empty()` selects the default local-state root.
 - `AlgorithmDependencies.empty()` means there are no application-provided dependency bindings. A composite host passes
   bindings by the dependency names in its definition. EMS slot bindings are runtime infrastructure and are not a public
   argument of direct loading.
@@ -175,7 +165,8 @@ only when the selected factories do not require parameter streams:
 this.graph = factory.loadGraph(
         factory.readAlgorithmDefinition("example-document-ranker"),
         null,
-        AlgorithmDependencies.empty());
+        AlgorithmDependencies.empty(),
+        ExecutionContext.realtime(InputSemantic.ONLINE));
 ```
 
 ### Set an application state root
@@ -188,7 +179,7 @@ var factory = new AlgorithmInstanceFactory(
         algorithmJar.toFile(),
         DocumentRankingComponent.class.getClassLoader(),
         new AlgorithmInstanceFactory.Options(
-                ExecutionContext.realtime(InputSemantic.ONLINE),
+                InputSemantic.ONLINE,
                 true,
                 false,
                 Optional.of(localStateRoot)));
@@ -206,6 +197,8 @@ Offline example decoders are not part of this request path.
 Do not load a new JAR and construct a new graph for every request. Keep the `AlgorithmGraph` for the intended
 application lifetime or rollout lifetime, subject to the algorithm backend's concurrency contract. Closing the graph
 closes constructed nodes from dependent to dependency, and then releases its artifact classloader lease.
+Closing a JAR-backed factory retires its classloader for new graph loads. Previously acquired graphs keep their
+own leases and remain usable until their owners close them.
 Factories must return newly owned algorithm instances, not a dependency instance. To forward to a dependency,
 return a new wrapper that delegates invocation but does not close the dependency. The graph owns dependency cleanup;
 application-provided bindings are borrowed and never closed by the graph.
@@ -220,7 +213,9 @@ This section shows the smallest API path. Use
 [Connect an online runtime to EMS](../connect-online-runtime-to-ems/index.md) for dependency placement, application-owned
 bindings, startup readiness, refresh health, verification, and shutdown.
 
-Build one lifecycle-owned runtime for the application's deployment-approved, globally named EMS slots.
+Build one lifecycle-owned runtime and declare the EMS roots and application touchpoints it serves.
+This example uses global slots. For isolated assignments under the same slot name, configure a project
+on each root as described in [Choose the EMS slot namespace](../connect-online-runtime-to-ems/index.md#choose-the-ems-slot-namespace).
 
 ```java
 import com.google.common.reflect.TypeToken;
@@ -264,16 +259,57 @@ RankingResponse<Article> response = execution.result();
 AlgorithmSelection selection = execution.selection();
 ```
 
-`invoke(...)` overloads on `RankingRequest` and `TopKRequest`. The `TopKRequest` overload serves both `TopK` and
-`ThemedTopK` slots through their common `TopKResponse` type. Because a `TopKRequest` does not contain the output action
+`invoke(...)` overloads on `RankingRequest` and `TopKRequest`. The `TopKRequest` overload serves `TopK`, `ThemedTopK`,
+`Search` and `InteractiveSearch` slots through their common `TopKResponse` type. Because a `TopKRequest` does not contain the output action
 type, assign its `AlgorithmExecution<TopKResponse<ACTION>>` result to the intended action type explicitly.
 Call `invokeThemedTopK(...)` when the touchpoint is known to serve `ThemedTopK` and the caller needs a statically typed
-`ThemedTopKResponse`; it rejects a plain `TopK` slot. Callers using the general overload can instead pattern-match the
-returned `TopKResponse`.
+`ThemedTopKResponse`; it rejects a plain `TopK` slot. Likewise, `invokeSearch(...)` returns a `SearchResponse` and
+rejects slots that do not serve `Search`, and `invokeInteractiveSearch(...)` returns an `InteractiveSearchResponse` with
+suggestions and rejects slots that do not serve `InteractiveSearch`. Callers using the general overload can instead pattern-match the returned
+`TopKResponse`.
 
 Assignment uses the latest immutable in-memory slot snapshots, so EMS and artifact storage are not called in this
 request path. The runtime owns selection, invocation, and graph lifetime. The application owns typed decoding,
 response mapping, and logging. Close the runtime during application shutdown.
+
+### Invoke a grouped TopK slot
+
+Declare the full `MultiThemedTopK<SHARED, ACTION>` contract for a touchpoint that returns several themed lists.
+For example, register this slot on the runtime builder before calling `build()`.
+
+```java
+import com.hotvect.api.algorithms.MultiThemedTopK;
+import com.hotvect.api.data.topk.MultiThemedTopKResponse;
+
+var directorySlot = ServingSlot.builder("directory",
+                new TypeToken<MultiThemedTopK<CatalogShared, Article>>() {})
+        .touchpoints(Set.of("browse"))
+        .build();
+```
+
+Given a `TopKRequest<CatalogShared>`, call the grouped overload. The request's `k` limits the number of
+themes. Each theme carries its own ordered decisions.
+
+```java
+AlgorithmExecution<MultiThemedTopKResponse<Article>> groups =
+        runtime.invokeMultiThemedTopK("browse", assignmentKey, request);
+```
+
+Use the returned response directly for fully materialized data. If response mapping reads deferred previews
+or calls code that depends on the selected graph, use `consumeMultiThemedTopK`. The runtime retains the
+generation until the callback finishes, including when another refresh activates a replacement. Return
+application-owned data from the callback. This example projects each theme to its list ID.
+
+```java
+AlgorithmExecution<java.util.List<String>> listIds = runtime.consumeMultiThemedTopK(
+        "browse", assignmentKey, request,
+        response -> response.themes().stream().map(theme -> theme.getActionListId()).toList());
+```
+
+Both calls return selection metadata alongside the result. For a targeted call,
+`invokeMultiThemedTopK(touchpoint, assignmentKey, rootVariantId, request)` overrides the active root variant
+for that invocation. Nested slots still assign using `assignmentKey`. See
+[TopK algorithms](../topk-algorithms/index.md) for the algorithm-side response contract.
 
 ## Bind application-owned dependencies
 
@@ -286,8 +322,9 @@ host binding satisfies the declared edge directly, so the bound child artifact i
 [Dependencies and bindings](../../concepts/dependencies-and-bindings/index.md) before using this path.
 
 Bindings registered on `HotvectServingRuntime.Builder` are available to every configured root and canonical shared
-dependency. Each resolved graph uses only matching declared names, so one global registration may be irrelevant to
-some roots without causing validation failure.
+dependency. Factories can request host-only services without declaring a packaged child. Unused bindings are allowed;
+registration does not add them to graph identity. This also lets an OFFLINE factory use request-embedded data without
+resolving an ONLINE service artifact.
 
 Wrap an application-owned implementation with a synthetic identity, then bind it under the exact dependency name:
 
@@ -302,7 +339,8 @@ AlgorithmInstance<ExternalCandidateScorer> binding =
 try (AlgorithmGraph<?> parent = factory.loadGraph(
         factory.readAlgorithmDefinition("example-document-ranker"),
         parameterZip.toFile(),
-        new AlgorithmDependencies(Map.of("candidate-scorer", binding)))) {
+        new AlgorithmDependencies(Map.of("candidate-scorer", binding)),
+        ExecutionContext.realtime(InputSemantic.ONLINE))) {
     // Use parent.algorithm() while the graph remains open.
 }
 ```

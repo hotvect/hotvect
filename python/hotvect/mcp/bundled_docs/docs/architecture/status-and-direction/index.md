@@ -14,19 +14,19 @@ promise that the current release implements it.
 | Capability | Current boundary |
 | --- | --- |
 | Complete algorithm artifacts | Algorithm package (currently a JAR) and optional parameter package (currently a ZIP) |
-| Public decision surfaces | Ranker and TopK in local serving; ranker, bulk scorer, TopK, and ThemedTopK in offline prediction |
-| State-generation workflows | Definitions can generate and package lookup data, aggregates, or other state |
+| Public decision surfaces | Ranking, bulk scoring, top-K retrieval, themed lists, grouped lists, Search and InteractiveSearch. The [prediction contracts](../../reference/ranking-and-prediction-contracts/index.md) describe their output shapes. |
+| State-generation workflows | Complete snapshots and incremental patches, produced by JVM factories or a [Spark generator on Databricks](../../guides/spark-state-generation/index.md) |
 | Composite dependency graphs | Recursive child definitions, preparation, loading, and composite factories |
 | Host-provided dependencies | Named `Algorithm` implementations supplied and owned by the containing application |
 | Offline lifecycle | State, encode, train, predict, evaluate, audit, performance test, and backtest workflows |
 | Online application integration | Dynamic algorithm and optional parameter loading through the online utility module |
 | Configuration provenance | Embedded definitions, explicit overrides, saved effective definitions, and separate parameter identity |
-| Experiment Management Service (EMS) runtime integration | Configured EMS reads, slot snapshots, deterministic variant assignment, periodic refresh, and algorithm loading |
+| Experiment Management Service (EMS) runtime integration | Global or project-scoped live slot resolution, deterministic variant assignment, periodic refresh and shared algorithm loading |
 | EMS control-plane server | A standalone EMS repository provides the Spring Boot persistence, migrations, REST API, and deployment |
 | Experiment operations | `hv exp` inspection, snapshots, online results, and typed mutations subject to EMS dual approval |
 | Python inference workers | Managed local subprocesses over Unix domain sockets |
 | Runtime-local filesystem state | Lazy private-directory allocation; algorithm factories own cleanup |
-| Remote offline work | Whole train/backtest/one-shot jobs submitted to SageMaker |
+| Remote offline work | SageMaker training, backtests, one-shot jobs and [historical slot evaluation](../../guides/slot-evaluation/index.md). Spark state factories run on a configured Databricks job. |
 
 ## Bounded or local surfaces
 
@@ -39,8 +39,8 @@ promise that the current release implements it.
   clients; the EMS deployment owns PostgreSQL, OAuth token introspection, artifact publication, and operations.
   `hv exp` exposes typed mutations through the deployment's server-backed dual-approval workflow.
 - Host-provided external bindings can wrap clients, but Hotvect does not supply a generic remote proxy.
-- A host binding replaces construction of the declared dependency by name; packaged definitions may still be inspected
-  to discover reachable EMS slots.
+- Factories receive host services alongside resolved graph dependencies. A matching host binding satisfies a declared
+  child without loading its artifact; a host-only service needs no packaged dependency declaration.
 - EMS metadata represents a parameterless algorithm by omitting both the parameter ID and parameter path.
 
 ## Direction

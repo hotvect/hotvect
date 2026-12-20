@@ -1,8 +1,11 @@
 package com.hotvect.example.product;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import com.hotvect.api.algodefinition.state.NonCompositeStateFactory;
+import com.hotvect.api.algodefinition.AlgorithmParameterMetadata;
+import com.hotvect.api.algodefinition.state.StateFactory;
+import com.hotvect.api.algodefinition.storage.LocalStateStorage;
 import com.hotvect.api.data.AvailableAction;
+import com.hotvect.api.execution.ExecutionContext;
 
 import java.io.BufferedReader;
 import java.io.InputStream;
@@ -13,16 +16,20 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
-public final class ProductCatalogStateFactory implements NonCompositeStateFactory<ProductCatalogState> {
+public final class ProductCatalogStateFactory implements StateFactory<ProductCatalogState> {
     static final String CATALOG_PARAMETER = "catalog.jsonl";
 
     @Override
-    @SuppressWarnings("removal")
-    public ProductCatalogState apply(Map<String, InputStream> parameters, Optional<JsonNode> configuration) {
-        InputStream catalogStream = parameters.get(CATALOG_PARAMETER);
+    public ProductCatalogState create(
+            AlgorithmParameterMetadata snapshotMetadata,
+            ExecutionContext context,
+            Optional<LocalStateStorage> storage,
+            Map<String, InputStream> snapshotInputs,
+            Optional<JsonNode> hyperparameters) {
+        InputStream catalogStream = snapshotInputs.get(CATALOG_PARAMETER);
         if (catalogStream == null) {
             throw new IllegalArgumentException(
-                    "Missing " + CATALOG_PARAMETER + "; available parameters: " + parameters.keySet()
+                    "Missing " + CATALOG_PARAMETER + "; available parameters: " + snapshotInputs.keySet()
             );
         }
         List<AvailableAction<Product>> products = new ArrayList<>();

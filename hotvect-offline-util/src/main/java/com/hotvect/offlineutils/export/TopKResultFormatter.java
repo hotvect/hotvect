@@ -1,6 +1,5 @@
 package com.hotvect.offlineutils.export;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -11,11 +10,13 @@ import com.hotvect.api.data.topk.TopKExample;
 import com.hotvect.api.data.topk.TopKOutcome;
 import com.hotvect.api.data.topk.TopKResponse;
 
-import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.util.*;
 import java.util.function.BiFunction;
 import java.util.function.Function;
+
+import static com.hotvect.utils.AdditionalProperties.getAdditionalProperties;
+import static com.hotvect.utils.AdditionalProperties.mergeAdditionalProperties;
 
 public class TopKResultFormatter<SHARED, ACTION, OUTCOME> implements BiFunction<RewardFunction<OUTCOME>, TopK<SHARED, ACTION>, Function<TopKExample<SHARED, ACTION, OUTCOME>, ByteBuffer>> {
 
@@ -24,18 +25,16 @@ public class TopKResultFormatter<SHARED, ACTION, OUTCOME> implements BiFunction<
     /** A reward function is required only for examples carrying non-null outcomes. */
     @Override
     public Function<TopKExample<SHARED, ACTION, OUTCOME>, ByteBuffer> apply(RewardFunction<OUTCOME> rewardFunction, TopK<SHARED, ACTION> topK) {
+        return format(rewardFunction, topK).andThen(PredictionResult::toJsonLine);
+    }
+
+    public Function<TopKExample<SHARED, ACTION, OUTCOME>, PredictionResult> format(
+            RewardFunction<OUTCOME> rewardFunction, TopK<SHARED, ACTION> topK) {
+        var writer = objectMapper.writer();
         return ex -> {
             TopKResponse<ACTION> topKResult = topK.apply(ex.request());
             ObjectNode root = createResultNode(ex, topKResult, rewardFunction);
-            try {
-                byte[] jsonBytes = objectMapper.writeValueAsBytes(root);
-                byte[] withNewline = new byte[jsonBytes.length + 1];
-                System.arraycopy(jsonBytes, 0, withNewline, 0, jsonBytes.length);
-                withNewline[jsonBytes.length] = '\n';
-                return ByteBuffer.wrap(withNewline);
-            } catch (JsonProcessingException e) {
-                throw new RuntimeException(e);
-            }
+            return new PredictionResult(root, writer);
         };
     }
 
@@ -85,6 +84,9 @@ public class TopKResultFormatter<SHARED, ACTION, OUTCOME> implements BiFunction<
             }
             if (probability != null) {
                 result.put("probability", probability);
+            }
+            if (!topKDecision.metadata().isEmpty()) {
+                result.set("metadata", objectMapper.valueToTree(topKDecision.metadata()));
             }
             if (outcome != null) {
                 if (rewardFunction == null) {
@@ -146,61 +148,5 @@ public class TopKResultFormatter<SHARED, ACTION, OUTCOME> implements BiFunction<
             TopKExample<SHARED, ACTION, OUTCOME> ex,
             TopKResponse<ACTION> topKResult) {
         // No-op in base class
-    }
-
-    @SafeVarargs
-    protected final Map<String, Object> mergeAdditionalProperties(Map<String, Object>... properties) {
-        Map<String, Object> ret = new HashMap<>();
-        for (Map<String, Object> ps : properties) {
-            if (ps != null) {
-                ret.putAll(ps);
-            }
-        }
-        return ret;
-    }
-
-    private final ThreadLocal<IdentityHashMap<Class<?>, Optional<Method>>> ADDITIONAL_PROPERTIES_GETTER_CACHE = ThreadLocal.withInitial(IdentityHashMap::new);
-
-    protected Map<String, Object> getAdditionalProperties(Object object) {
-        if (object == null) {
-            return Collections.emptyMap();
-        }
-        try {
-            Optional<Method> getter = getGetter(object);
-            if (getter.isPresent()) {
-                Map<String, Object> ret = (Map<String, Object>) getter.get().invoke(object);
-                return ret != null ? ret : Collections.emptyMap();
-            } else {
-                // No additional properties
-                return Collections.emptyMap();
-            }
-        } catch (Exception e) {
-            throw new RuntimeException(e);
-        }
-    }
-
-    private Optional<Method> getGetter(Object object) {
-        Optional<Method> ret = ADDITIONAL_PROPERTIES_GETTER_CACHE.get().get(object.getClass());
-        if (ret != null) {
-            // If we already looked and have the method cached if available, return that
-            return ret;
-        }
-        // We haven't looked yet if the method is available
-        try {
-            Method method;
-            try {
-                method = object.getClass().getMethod("additionalProperties");
-            } catch (NoSuchMethodException e) {
-                // Backwards-compatible getter used by many generated POJOs.
-                method = object.getClass().getMethod("getAdditionalProperties");
-            }
-            method.setAccessible(true);
-            ret = Optional.of(method);
-        } catch (NoSuchMethodException e) {
-            // Additional properties do not exist
-            ret = Optional.empty();
-        }
-        ADDITIONAL_PROPERTIES_GETTER_CACHE.get().put(object.getClass(), ret);
-        return ret;
     }
 }

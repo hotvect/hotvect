@@ -1,11 +1,11 @@
 [project]
 name = "hotvect"
-version = "11.2.4"
+version = "12.11.0"
 description = "Hotvect python interface"
 readme = "README.rst"
 license = "Apache-2.0"
 authors = [
-    { name = "Hotvect Team", email = "team@example.com" },
+    { name = "Hotvect contributors" },
 ]
 requires-python = ">=3.11,<3.14"
 dependencies = [
@@ -14,8 +14,10 @@ dependencies = [
     "botocore-stubs>=1.42",
     "catboost~=1.2",
     "deltalake>=1.2.1",
+    "hotvect-sdk==12.11.0",
     "isal>=1.8.0",
     "jinja2",
+    "jsonpointer>=3.6",
     "litserve>=0.2.0",
     "mcp>=1.26,<2",
     "numpy~=1.26; python_version < '3.13'",
@@ -29,7 +31,7 @@ dependencies = [
     "pebble",
     "polars>=1.34.0",
     "psutil",
-    "pyarrow>=22.0.0",
+    "pydantic>=2,<3",
     "requests",
     "scikit-learn~=1.8",
     "scipy~=1.16",
@@ -39,6 +41,9 @@ dependencies = [
 Homepage = "https://github.com/zalando/hotvect"
 
 [project.optional-dependencies]
+databricks = [
+    "databricks-sdk>=0.146,<1",
+]
 # "Marker" extras to make install intent clearer. These may be empty today, but keep them
 # stable so docs/examples can recommend `pip install 'hotvect[ext]'` etc.
 ext = []
@@ -54,13 +59,13 @@ stats = [
     "scipy>=1.10",
 ]
 
-# Optional: PyTorch + OpenCLIP runtime for text embedding workers.
+# Optional: PyTorch runtime for algorithm-owned models.
 pytorch = [
-    "open-clip-torch>=2.0,<3",
     "sentencepiece",
     "tensorboard~=2.20.0",
     "torch>=2.9,<3",
     "torchmetrics>=1.8,<2",
+    "torchvision>=0.24,<1",
     "transformers>=4.40,<5",
 ]
 
@@ -88,10 +93,11 @@ dev = [
 ]
 
 [tool.uv]
-# native-tls is optional, instructs to use host cert store
-native-tls = true
+# Use the host certificate store for the configured package indexes.
+system-certs = true
 
-[[tool.uv.index]]
-name = "pypi"
-url = "https://pypi.org/simple"
-default = true
+[tool.uv.workspace]
+members = ["sdk"]
+
+[tool.uv.sources]
+hotvect-sdk = { workspace = true }

@@ -7,12 +7,16 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.reflect.Proxy;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3AsyncClient;
 import software.amazon.awssdk.services.s3.S3Utilities;
+import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
+import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
+import software.amazon.awssdk.services.s3.model.S3Object;
 
 class S3AlgorithmDownloadClientTest {
 
@@ -87,6 +91,47 @@ class S3AlgorithmDownloadClientTest {
             assertTrue(Thread.currentThread().isInterrupted());
         } finally {
             Thread.interrupted();
+        }
+    }
+
+    @Test
+    void listsEveryPage() {
+        AtomicInteger calls = new AtomicInteger();
+        S3Utilities utilities = S3Utilities.builder()
+                .region(Region.EU_CENTRAL_1)
+                .fipsEnabled(false)
+                .dualstackEnabled(false)
+                .build();
+        S3AsyncClient s3 = (S3AsyncClient) Proxy.newProxyInstance(
+                S3AsyncClient.class.getClassLoader(),
+                new Class<?>[] {S3AsyncClient.class},
+                (proxy, method, arguments) -> switch (method.getName()) {
+                    case "utilities" -> utilities;
+                    case "listObjectsV2" -> {
+                        ListObjectsV2Request request = (ListObjectsV2Request) arguments[0];
+                        calls.incrementAndGet();
+                        yield CompletableFuture.completedFuture(request.continuationToken() == null
+                                ? ListObjectsV2Response.builder()
+                                        .contents(S3Object.builder().key("prefix/a.zip").build())
+                                        .nextContinuationToken("page-2")
+                                        .build()
+                                : ListObjectsV2Response.builder()
+                                        .contents(S3Object.builder().key("prefix/z.zip").build())
+                                        .build());
+                    }
+                    case "close" -> null;
+                    case "serviceName" -> "s3";
+                    case "toString" -> "listing-s3-client";
+                    case "hashCode" -> System.identityHashCode(proxy);
+                    case "equals" -> proxy == arguments[0];
+                    default -> throw new UnsupportedOperationException("Unexpected method: " + method.getName());
+                });
+
+        try (var client = new S3AlgorithmDownloadClient(s3)) {
+            assertEquals(
+                    List.of("s3://bucket/prefix/a.zip", "s3://bucket/prefix/z.zip"),
+                    client.listFiles("s3://bucket/prefix/"));
+            assertEquals(2, calls.get());
         }
     }
 

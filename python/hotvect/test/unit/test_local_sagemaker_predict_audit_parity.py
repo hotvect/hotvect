@@ -409,7 +409,7 @@ def _run_sagemaker(
     parameter_zip: Path,
     tmp_path: Path,
 ) -> RunResult:
-    import hotvect.sagemaker_tasks as st
+    import hotvect.sagemaker.tasks as st
 
     input_root = tmp_path / "sagemaker" / task / ("ordered" if ordered else "unordered") / "input"
     output_data_dir = tmp_path / "sagemaker" / task / ("ordered" if ordered else "unordered") / "output_data"

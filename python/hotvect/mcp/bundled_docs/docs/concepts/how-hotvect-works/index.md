@@ -43,7 +43,8 @@ The request carries one shared context and a list of candidate actions with stab
 decisions. The `Shared` and `Action` payloads are application types; Hotvect supplies the envelope and lifecycle
 contract.
 
-Other shapes include bulk scoring, TopK selection, and themed TopK selection. Single-record `Scorer` is normally a
+A caller can also request scores, a single list of selected actions, several themed lists for a discovery page, or
+search results with filters and optional suggestions. Single-record `Scorer` is normally a
 child capability or a custom-host contract because the built-in task and local-server surfaces do not dispatch it
 directly. State generation is an offline workflow role rather than a current public decision shape. Read
 [Requests, decisions, and examples](../data-model/index.md) before choosing a shape.

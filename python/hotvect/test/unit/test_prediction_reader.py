@@ -1,14 +1,12 @@
 import gzip
 import json
 import logging
-from operator import attrgetter
 from pathlib import Path
 
 import pytest
 
 from hotvect.prediction_reader import MissingRewardPolicy, PredictionReader, PredictionRow, ReadStats
 
-TEST_FILES_DIR = Path(__file__).parent / "testfiles"
 EXAMPLE_PREDICTION_1 = PredictionRow(
     example_id="example-1",
     rewards=[1.0],
@@ -54,6 +52,28 @@ def test_read_single_prediction_file(tmp_path: Path) -> None:
         EXAMPLE_PREDICTION_1,
         EXAMPLE_PREDICTION_2,
     ]
+
+
+def test_sdk_streams_complete_records_and_empty_results(tmp_path: Path) -> None:
+    from hotvect_sdk.predictions import PredictionReader as SdkReader
+
+    rows = [
+        {"example_id": "empty", "result": [], "action_list_metadata": {"theme": "summer"}},
+        {"example_id": "one", "result": [{"action_id": "sku", "additional_properties": {"gmv": 12.5}}]},
+    ]
+    _write_prediction_rows(tmp_path / "part-00001.jsonl.gz", rows[1:])
+    _write_prediction_rows(tmp_path / "part-00000.jsonl", rows[:1])
+    (tmp_path / "_SUCCESS").touch()
+
+    assert SdkReader is PredictionReader
+    assert list(SdkReader(tmp_path).iter_records()) == rows
+
+
+def test_sdk_rejects_non_object_records(tmp_path: Path) -> None:
+    path = tmp_path / "predictions.jsonl"
+    path.write_text('{"result": []}\n[]\n')
+    with pytest.raises(ValueError, match=r"Expected a prediction object .* at line 2"):
+        list(PredictionReader(path).iter_records())
 
 
 def test_readsdirectory_with_single_non_part_prediction_file(tmp_path: Path) -> None:
@@ -125,7 +145,7 @@ def test_reject_empty_part_files_in_directory(tmp_path: Path) -> None:
     (tmp_path / "part-00001.jsonl").write_text("", encoding="utf-8")
 
     with pytest.raises(ValueError, match="Prediction file is empty"):
-        list(PredictionReader(tmp_path)._iter_rows())
+        list(PredictionReader(tmp_path).iter_records())
 
 
 def test_reject_empty_prediction_file(tmp_path: Path) -> None:
@@ -143,151 +163,84 @@ def test_reject_directories_without_supported_prediction_files(tmp_path: Path) -
         list(PredictionReader(tmp_path).iter_rows())
 
 
-def test_read_realistic_predictions() -> None:
-    reader = PredictionReader(TEST_FILES_DIR / "prediction.jsonl")
+def test_read_synthetic_predictions(tmp_path: Path) -> None:
+    prediction_file = tmp_path / "prediction.jsonl"
+    _write_prediction_rows(
+        prediction_file,
+        [
+            {
+                "example_id": "example-1",
+                "result": [
+                    {
+                        "action_id": "item-a",
+                        "reward": 1.5,
+                        "rank": 0,
+                        "score": 0.8,
+                        "additional_properties": {
+                            "action_category": "category-a",
+                            "online": {"algorithm": {"rank": 1, "score": 0.4}, "impression": {"rank": 0}},
+                        },
+                    },
+                    {
+                        "action_id": "item-b",
+                        "reward": 0.0,
+                        "rank": 1,
+                        "score": 0.5,
+                        "additional_properties": {
+                            "action_category": "category-b",
+                            "online": {"algorithm": {"rank": 0, "score": 0.7}, "impression": {"rank": 1}},
+                        },
+                    },
+                ],
+            },
+            {
+                "example_id": "example-2",
+                "result": [
+                    {
+                        "action_id": "item-c",
+                        "reward": 0.0,
+                        "rank": 0,
+                        "score": 0.2,
+                        "additional_properties": {
+                            "action_category": "category-a",
+                            "online": {"algorithm": {"rank": 0, "score": 0.3}, "impression": {"rank": 0}},
+                        },
+                    },
+                ],
+            },
+        ],
+    )
+    reader = PredictionReader(prediction_file)
 
     predictions = list(reader.iter_rows())
 
-    expected_rewards = [
-        [1.18, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-    ]
-    expected_binary_rewards = [
-        [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-    ]
-    expected_ranks = [
-        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
-        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
-        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
-    ]
-    expected_scores = [
-        pytest.approx(
-            [
-                0.74622701,
-                0.2986824,
-                0.03820074,
-                0.03763735,
-                0.03516864,
-                0.03500169,
-                0.03368857,
-                0.03201348,
-                0.03103863,
-                0.01497738,
-                0.01255696,
-            ]
+    assert predictions == [
+        PredictionRow(
+            example_id="example-1",
+            rewards=[1.5, 0.0],
+            ranks=[0, 1],
+            scores=[0.8, 0.5],
+            online_ranks={"algorithm": [1, 0]},
+            online_scores={"algorithm": [0.4, 0.7]},
+            categories=["category-a", "category-b"],
         ),
-        pytest.approx(
-            [
-                0.4988013,
-                0.07937842,
-                0.06769503,
-                0.05736812,
-                0.03462971,
-                0.03193682,
-                0.03069153,
-                0.03066427,
-                0.02196615,
-                0.01609506,
-                0.01272679,
-            ]
-        ),
-        pytest.approx(
-            [
-                0.09749082,
-                0.07198991,
-                0.07191197,
-                0.0451667,
-                0.0443118,
-                0.04185321,
-                0.03976128,
-                0.02228146,
-                0.02206082,
-                0.01902447,
-                0.01685245,
-            ]
+        PredictionRow(
+            example_id="example-2",
+            rewards=[0.0],
+            ranks=[0],
+            scores=[0.2],
+            online_ranks={"algorithm": [0]},
+            online_scores={"algorithm": [0.3]},
+            categories=["category-a"],
         ),
     ]
-    expected_categories = [
-        ["21C", "11A", "11A", "21C", "31K", "21S", "81H", "21C", "11A", "3J1", "21N"],
-        ["11A", "3ES", "11A", "11A", "21D", "43A", "320", "3X8", "15O", "3J1", "11B"],
-        ["41E", "11A", "11A", "21C", "21E", "15O", "41E", "21U", "41E", "41I", "41E"],
-    ]
-    expected_online_ranks = [
-        {"algorithm": [0, 1, 5, 2, 7, 3, 6, 4, 9, 8, 10]},
-        {"algorithm": [0, 2, 1, 3, 9, 4, 8, 7, 5, 6, 10]},
-        {"algorithm": [6, 3, 1, 4, 2, 9, 0, 8, 7, 10, 5]},
-    ]
-    expected_online_scores = [
-        {
-            "algorithm": pytest.approx(
-                [
-                    0.72076638,
-                    0.17468651,
-                    0.03066843,
-                    0.04939424,
-                    0.02840742,
-                    0.0365695,
-                    0.03004375,
-                    0.03221694,
-                    0.02591061,
-                    0.0276242,
-                    0.02574239,
-                ]
-            )
-        },
-        {
-            "algorithm": pytest.approx(
-                [
-                    0.15859621,
-                    0.04802561,
-                    0.09161196,
-                    0.03330885,
-                    0.0196179,
-                    0.02653464,
-                    0.02186459,
-                    0.02247656,
-                    0.02262845,
-                    0.02247841,
-                    0.01954294,
-                ]
-            )
-        },
-        {
-            "algorithm": pytest.approx(
-                [
-                    0.03620478,
-                    0.05092265,
-                    0.08878261,
-                    0.04351145,
-                    0.05628039,
-                    0.03401866,
-                    0.10883825,
-                    0.03484593,
-                    0.03498806,
-                    0.03382683,
-                    0.04244453,
-                ]
-            )
-        },
-    ]
-    expected_missing_reward_stats = ReadStats(
-        total_examples=3,
+    assert [row.binary_rewards for row in predictions] == [[1.0, 0.0], [0.0]]
+    assert reader.get_stats() == ReadStats(
+        total_examples=2,
         examples_with_missing_reward=0,
-        total_results=33,
+        total_results=3,
         missing_reward_count=0,
     )
-
-    assert list(map(attrgetter("rewards"), predictions)) == expected_rewards
-    assert list(map(attrgetter("binary_rewards"), predictions)) == expected_binary_rewards
-    assert list(map(attrgetter("ranks"), predictions)) == expected_ranks
-    assert list(map(attrgetter("scores"), predictions)) == expected_scores
-    assert list(map(attrgetter("categories"), predictions)) == expected_categories
-    assert list(map(attrgetter("online_ranks"), predictions)) == expected_online_ranks
-    assert list(map(attrgetter("online_scores"), predictions)) == expected_online_scores
-    assert reader.get_stats() == expected_missing_reward_stats
 
 
 def test_missing_reward_error(tmp_path: Path) -> None:

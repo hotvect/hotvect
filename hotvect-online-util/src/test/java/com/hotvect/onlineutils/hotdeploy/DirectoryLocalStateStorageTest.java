@@ -30,8 +30,8 @@ class DirectoryLocalStateStorageTest {
         assertNotEquals(first, second);
         assertEquals(root.toAbsolutePath(), first.getParent());
         assertEquals(root.toAbsolutePath(), second.getParent());
-        assertTrue(first.getFileName().toString().startsWith("article-topk-42.3-state-"));
-        assertTrue(second.getFileName().toString().startsWith("article-topk-42.3-state-"));
+        assertTrue(first.getFileName().toString().startsWith("example-topk-42.3-state-"));
+        assertTrue(second.getFileName().toString().startsWith("example-topk-42.3-state-"));
         assertTrue(Files.isDirectory(first));
         assertTrue(Files.isDirectory(second));
         try (var children = Files.list(first)) {
@@ -84,6 +84,6 @@ class DirectoryLocalStateStorageTest {
     }
 
     private static DirectoryLocalStateStorage storage(Path root) {
-        return new DirectoryLocalStateStorage(root, new AlgorithmId("article-topk", "42.3"));
+        return new DirectoryLocalStateStorage(root, new AlgorithmId("example-topk", "42.3"));
     }
 }

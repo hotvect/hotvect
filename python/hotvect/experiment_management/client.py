@@ -11,6 +11,8 @@ from ._generated_operations import _GeneratedEmsOperations
 from .models import (
     AlgorithmCreate,
     AlgorithmParameter,
+    AlgorithmParameterCreate,
+    AlgorithmParameterRegistrationResponse,
     AlgorithmPatch,
     AlgorithmStateLog,
     AlgorithmsWithVariantsDTO,
@@ -21,6 +23,8 @@ from .models import (
     ExperimentCreate,
     ExperimentRampUpLog,
     ExperimentWithVariantDetails,
+    HistoryParameter,
+    LatestAlgorithmParameter,
     Shard,
     ShardLog,
     Slot,
@@ -121,39 +125,62 @@ class ExperimentManagementClient:
     ) -> Experiment:
         return self._operations.operation_change_ramp_up_percentage(slot_name, experiment_id, change)
 
+    def get_slot_history(self, slot_name: str, *, start: datetime, through: datetime):
+        return self._operations.operation_get_slot_history(slot_name, from_=start, through=through)
+
     def get_experiments(self, slot_name: str) -> list[ExperimentWithVariantDetails]:
         response: SlotAllExperimentsWithVariantDetailsResponse = self._operations.operation_get_all(slot_name)
         return response.experiments
 
     def get_algorithms(self) -> list[AlgorithmWithLatestParameter]:
-        return self._operations.operation_list_1()
+        return self._operations.operation_list_1().algorithms
 
     def get_algorithm(self, algorithm_name: str, algorithm_version: str) -> AlgorithmWithLatestParameter:
         return self._operations.operation_get_one(algorithm_name, algorithm_version)
 
-    def get_latest_algorithm_parameter(self, algorithm_name: str, algorithm_version: str) -> AlgorithmParameter | None:
+    def get_latest_algorithm_parameter(
+        self, algorithm_name: str, algorithm_version: str
+    ) -> LatestAlgorithmParameter | None:
         return self._operations.operation_get_latest_algorithm_parameter(algorithm_name, algorithm_version)
 
+    def get_latest_snapshot(
+        self, algorithm_name: str, algorithm_version: str, *, through: datetime
+    ) -> AlgorithmParameter | None:
+        return self._operations.operation_get_latest_snapshot(algorithm_name, algorithm_version, through=through)
+
+    def get_parameter_revisions(
+        self, algorithm_name: str, algorithm_version: str, *, start: datetime, through: datetime
+    ) -> list[AlgorithmParameter]:
+        return self._operations.operation_get_parameter_revisions(
+            algorithm_name, algorithm_version, from_=start, through=through
+        ).algorithm_parameters
+
     def get_active_algorithms(self) -> list[AlgorithmWithLatestParameter]:
-        return self._operations.operation_list_active_1()
+        return self._operations.operation_list_active_1().algorithms
 
     def create_algorithm(self, algorithm: AlgorithmCreate) -> AlgorithmWithLatestParameter:
-        return self._operations.operation_add_2(algorithm)
+        self._operations.operation_add_2(algorithm)
+        return self.get_algorithm(algorithm.algorithm_name, algorithm.algorithm_version)
+
+    def get_algorithm_definitions(
+        self, algorithm_name: str, algorithm_version: str
+    ) -> dict[str, dict[str, Any]] | None:
+        return self._operations.operation_get_definitions(algorithm_name, algorithm_version).definitions
 
     def update_algorithm(self, algorithm_name: str, algorithm_version: str, patch: AlgorithmPatch) -> None:
         self._operations.operation_patch(algorithm_name, algorithm_version, patch)
 
     def get_shards(self, slot_name: str) -> list[Shard]:
-        return self._operations.operation_list_3(slot_name)
+        return self._operations.operation_list_3(slot_name).shards
 
     def get_shard(self, slot_name: str, shard_id: int) -> Shard:
         return self._operations.operation_get_one_1(slot_name, shard_id)
 
     def get_shard_logs(self, slot_name: str) -> list[ShardLog]:
-        return self._operations.operation_list_4(slot_name)
+        return self._operations.operation_list_4(slot_name).shard_logs
 
     def get_algorithm_parameters(self) -> list[AlgorithmParameter]:
-        return self._operations.operation_list_2()
+        return self._operations.operation_list_2().algorithm_parameters
 
     def get_algorithm_parameter(self, algorithm_parameter_id: str) -> AlgorithmParameter:
         return self._operations.operation_get_one_3(algorithm_parameter_id)
@@ -171,13 +198,20 @@ class ExperimentManagementClient:
             algorithm_version,
             top=top,
             min_created_at=min_created_at,
+        ).algorithm_parameters
+
+    def get_parameter_history(
+        self, algorithm_name: str, algorithm_version: str, *, start: datetime, through: datetime
+    ) -> list[HistoryParameter]:
+        return self._operations.operation_get_parameter_history(
+            algorithm_name, algorithm_version, from_=start, through=through
         )
 
-    def create_algorithm_parameter(self, parameter: AlgorithmParameter) -> AlgorithmParameter:
+    def create_algorithm_parameter(self, parameter: AlgorithmParameterCreate) -> AlgorithmParameterRegistrationResponse:
         return self._operations.operation_add_3(parameter)
 
     def get_algorithm_state_logs(self) -> list[AlgorithmStateLog]:
-        return self._operations.operation_list_5()
+        return self._operations.operation_list_5().algorithm_state_logs
 
     def get_algorithms_with_active_variants(self) -> list[AlgorithmsWithVariantsDTO]:
         response: AlgorithmWithActiveVariantsResponse = self._operations.operation_list_active_with_variants()
@@ -186,10 +220,10 @@ class ExperimentManagementClient:
         return response.algorithms
 
     def get_variants(self, slot_name: str) -> list[Variant]:
-        return self._operations.operation_list_all(slot_name)
+        return self._operations.operation_list_all(slot_name).variants
 
     def get_active_variants(self, slot_name: str) -> list[Variant]:
-        return self._operations.operation_list_active(slot_name)
+        return self._operations.operation_list_active(slot_name).variants
 
     def get_slots(self) -> list[Slot]:
         return self._operations.operation_list()
@@ -201,7 +235,7 @@ class ExperimentManagementClient:
         return self._operations.operation_add(slot)
 
     def get_slot_salts(self, slot_name: str) -> list[SlotSalt]:
-        return self._operations.operation_list_salts(slot_name)
+        return self._operations.operation_list_salts(slot_name).slot_salts
 
     def refresh_slot_salt(self, slot_name: str) -> Slot:
         return self._operations.operation_refresh_salt(slot_name)
@@ -228,7 +262,7 @@ class ExperimentManagementClient:
         self._operations.operation_delete(slot_name, user_id)
 
     def get_variant_algorithm_logs(self, slot_name: str) -> list[VariantAlgorithmLog]:
-        return self._operations.operation_list_all_by_slot(slot_name)
+        return self._operations.operation_list_all_by_slot(slot_name).variant_algorithm_logs
 
     def get_variant(self, slot_name: str, variant_id: int) -> Variant:
         return self._operations.operation_get_variant(slot_name, variant_id)
@@ -245,4 +279,4 @@ class ExperimentManagementClient:
         self._operations.operation_promote(algorithm_name, algorithm_version, slot)
 
     def get_experiment_ramp_up_logs(self, slot_name: str) -> list[ExperimentRampUpLog]:
-        return self._operations.operation_list_all_by_experiment(slot_name)
+        return self._operations.operation_list_all_by_experiment(slot_name).experiment_ramp_up_log

@@ -45,7 +45,7 @@ live traffic.
 
 See [Execution contexts](../../concepts/execution-contexts/index.md).
 
-## Local and SageMaker execution
+## Local and managed execution
 
 Local and SageMaker paths operate the same logical algorithm and workflow contract, but they do not share a process or
 filesystem:
@@ -54,6 +54,11 @@ filesystem:
 - SageMaker runs package the operation into a remote training job with S3 input/output channels;
 - local submission manifests record the intended remote jobs and result locations;
 - a submitted SageMaker job continues independently if the local process exits.
+
+For snapshot or patch generation, a definition with `"generator_runtime": "spark"` sends the
+resolved sources and cutoffs to a configured Databricks JAR job. The standalone CLI retrieves the payload.
+The periodic training tick can package and register it for consumers.
+[Generate state with Spark on Databricks](../../guides/spark-state-generation/index.md)
 
 Remote SageMaker execution means the whole offline job runs remotely. It is not a remote binding for one child in the
 request-time algorithm graph.

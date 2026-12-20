@@ -13,3 +13,16 @@ python/.ruff_cache
 
 **/target
 site
+
+**/.env
+**/.env.*
+**/.DS_Store
+**/*.audit.metadata.json
+**/*.audit.output.schema
+**/*.egg-info
+**/.hypothesis
+python/build
+python/dist
+python/sdk/build
+python/sdk/dist
+python/hotvect/sagemaker_payloads

@@ -16,5 +16,37 @@
     "performance-test": {
       "enabled": false
     }
+  },
+  "demo": {
+    "request_controls": [
+      {
+        "id": "query",
+        "label": "Query",
+        "type": "text",
+        "json_pointer": "/shared/query",
+        "placement": "primary"
+      },
+      {
+        "id": "k",
+        "label": "Results",
+        "type": "integer",
+        "json_pointer": "/k",
+        "placement": "primary"
+      },
+      {
+        "id": "preferred_category",
+        "label": "Preferred category",
+        "type": "text",
+        "json_pointer": "/shared/preferred_category",
+        "placement": "advanced"
+      },
+      {
+        "id": "budget",
+        "label": "Budget",
+        "type": "number",
+        "json_pointer": "/shared/budget",
+        "placement": "advanced"
+      }
+    ]
   }
 }

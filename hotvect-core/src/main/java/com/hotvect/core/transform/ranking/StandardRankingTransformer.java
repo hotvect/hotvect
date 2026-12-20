@@ -454,6 +454,7 @@ public class StandardRankingTransformer<SHARED, ACTION> implements ComputingRank
 
     @Override
     public List<TransformedAction<ACTION>> transform(ComputingRankingRequest<SHARED, ACTION> input) {
+        var stackedScores = scoreStackedFeatures(input);
         List<TransformedAction<ACTION>> ret = new ArrayList<>(input.candidates().size());
         for (ComputingCandidate<SHARED, ACTION> candidate : input.candidates()) {
             NamespacedRecord<Namespace, Object> transformed = new NamespacedRecordImpl<>();
@@ -486,20 +487,18 @@ public class StandardRankingTransformer<SHARED, ACTION> implements ComputingRank
                 }
             }
 
-            if(this.algorithmFeatures != null){
-                for (Namespace Namespace : this.algorithmFeatures) {
-                    ComputingBulkScorer<SHARED, ACTION> bulkScorer = this.bulkScorers.get(Namespace);
-                    List<ScoringDecision<ACTION>> scores = bulkScorer.bulkScore(input);
-                    for (ScoringDecision<ACTION> decision : scores) {
-                        double score = decision.score();
-                        if (!decision.additionalProperties().isEmpty()) {
-                            if (additionalProperties == null) {
-                                additionalProperties = new HashMap<>();
-                            }
-                            additionalProperties.putAll(decision.additionalProperties());
-                        }
-                        transformed.put(Namespace, score);
+            for (var stack : stackedScores) {
+                ScoringDecision<ACTION> decision = stack.decisions().next();
+                checkArgument(decision.actionId() == null || decision.actionId().equals(candidate.actionId()),
+                        "Stacked scorer %s returned action %s; expected %s",
+                        stack.feature(), decision.actionId(), candidate.actionId());
+                transformed.put(stack.feature(),
+                        Objects.requireNonNull(decision.score(), "Stacked scorer returned a null score"));
+                if (!decision.additionalProperties().isEmpty()) {
+                    if (additionalProperties == null) {
+                        additionalProperties = new HashMap<>();
                     }
+                    additionalProperties.putAll(decision.additionalProperties());
                 }
             }
 
@@ -539,6 +538,23 @@ public class StandardRankingTransformer<SHARED, ACTION> implements ComputingRank
             ));
         }
         return ret;
+    }
+
+    private record StackedFeature<A>(Namespace feature, Iterator<ScoringDecision<A>> decisions) {}
+
+    private List<StackedFeature<ACTION>> scoreStackedFeatures(ComputingRankingRequest<SHARED, ACTION> input) {
+        if (algorithmFeatures.length == 0 || input.candidates().isEmpty()) {
+            return List.of();
+        }
+        List<StackedFeature<ACTION>> scores = new ArrayList<>(algorithmFeatures.length);
+        for (Namespace feature : algorithmFeatures) {
+            var decisions = bulkScorers.get(feature).score(input).decisions();
+            checkArgument(decisions.size() == input.candidates().size(),
+                    "Stacked scorer %s returned %s scores for %s candidates",
+                    feature, decisions.size(), input.candidates().size());
+            scores.add(new StackedFeature<>(feature, decisions.iterator()));
+        }
+        return scores;
     }
 
     @Override

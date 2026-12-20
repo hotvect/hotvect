@@ -33,41 +33,36 @@ next_steps:
 
 # Release QA validation with `hv qa`
 
-`hv qa` is the automated release evaluator in an agentic Hotvect engineering loop. After an engineer or coding agent
-produces a candidate revision, `hv qa`:
+`hv qa` compares candidate revisions through focused checks or a complete release-validation sequence. It:
 
 1. freezes the control, candidate, data window, and release objective;
 2. derives the required validation stages from that objective;
 3. executes the applicable parity, quality, and system-performance checks; and
-4. returns a machine-readable release-readiness verdict.
+4. returns a machine-readable judgment for the stages that ran.
 
-A failed verdict feeds the next implementation iteration. A passing verdict is the handoff to release review and
-rollout. The engineer or agent chooses the objective, not an ad hoc list of low-level tests.
-
-The frozen plan and evidence make the verdict reproducible and auditable. That provenance supports the engineering
-loop; it is not the purpose of the tool.
+A failed check feeds the next implementation iteration. A passing focused check establishes that stage's result;
+release review requires the complete validation sequence. The frozen plan and evidence record what was compared.
 
 `hv qa` stops at the release-evidence boundary. It can read the current production default with
 `--prod-default-of-slot-as-control`, but it never publishes an artifact or changes experiment-management state. After
 the QA decision passes, use [Take a change to a live experiment](../change-to-live-experiment/index.md) for the
 separate publication, registration, and rollout workflow.
 
-## Objective determines the validation flow
+## Choose the scope and criterion
 
-With `hv qa`, you do not assemble a workflow by choosing individual tests. You declare the release objective with a
-criteria policy, provide the control and treatment sources, and `hv qa` derives and runs the stages required to support
-that decision. The resulting run records the inputs, stages, evidence, and criteria judgment together.
+Choose a criterion for judging the comparison and use `--stage` for a focused check or `--until` to run a sequence
+through a particular stage. The resulting run records the inputs, stages, evidence, and criteria judgment together.
+The complete flows are:
 
 - `exact` adds fixed-parameter audit, encode, and prediction parity before the quality and system gates.
 - `noninferiority` runs the safety-oriented quality and system-performance gates; it is the default.
 - `superiority` runs the same safety gates and additionally requires statistically supported quality improvement.
 
-The `--until` and `--stage` options control how far an eligible run proceeds; they do not define a different validation
-model. Use them to stage or resume work when needed.
+Only requested stages' prerequisites are resolved. A later resume resolves inputs for newly requested stages and
+retains the evidence already collected.
 
 The standalone [score equivalence](../score-equivalence/index.md), [local backtest](../local-backtest/index.md), and
-[performance benchmarking](../performance-benchmarking/index.md) commands remain useful for focused investigation or
-diagnosis outside a release decision. They are not alternative paths through an `hv qa` run.
+[performance benchmarking](../performance-benchmarking/index.md) commands are also available for direct investigation.
 
 ## Command surface
 
@@ -85,11 +80,21 @@ hv qa <command> ...
 
 For the complete flag reference, use [Command-line interfaces](../../reference/cli/index.md#hv-qa-release-qa).
 
+For experiment-specific execution settings, select a task-local configuration before starting the run:
+
+```bash
+export HOTVECT_CONFIG="$PWD/qa-config.json"
+```
+
+For example, `{"qa":{"run":{"system_performance":{"runner":"local","trials":3,"max_threads":2}}}}`
+sets a bounded local benchmark. The file replaces `~/.hotvect/config.json` for this process and its child commands.
+Run options are frozen at start; changing the config does not redefine a recorded run on resume.
+
 ## Pick a criterion
 
 | Criterion | Use when | Decision contract |
 | --- | --- | --- |
-| `exact` | A runtime, storage, or dependency change must preserve behavior. | Requires fixed-parameter audit, encode, and predict parity before the quality and system gates. `exact` rejects manual or configured parameter sources; when a parameter-backed stage runs, it derives the latest control parameter from experiment management. |
+| `exact` | A runtime, storage, or dependency change must preserve behavior. | Requires fixed-parameter audit, encode, and predict parity before the quality and system gates. Use one shared parameter archive through `--parameter-source` or `qa.run.execution.parameter_source`. When omitted, a parameter-backed stage derives the control parameter from experiment management. |
 | `noninferiority` | A candidate must not be materially worse than control. This is the default. | Uses paired multi-day quality and paired system-performance checks. |
 | `superiority` | A candidate is expected to improve quality. | Reuses noninferiority safety gates and requires statistically supported quality improvement on the authoritative multi-day stage. |
 
@@ -122,6 +127,51 @@ cat stage-payload.json | hv-qa criteria evaluate noninferiority --pretty
 `--until <stage>` runs the eligible sequence through that stage. `--stage <stage>` runs exactly one eligible stage.
 If the stage needs context that the scenario cannot supply, `hv-qa` fails before launching work.
 
+For a focused check with known parameters and input, provide them directly:
+
+```bash
+hv qa candidate start \
+  --control baseline-ref \
+  --treatment candidate-ref \
+  --repo /path/to/example-algorithm \
+  --criteria exact \
+  --stage predict_parity \
+  --parameter-source /path/to/control.parameters.zip \
+  --source-path /path/to/sample.jsonl
+```
+
+Only the requested stages' prerequisites are resolved. This prediction check does not need an encoding target,
+backtest date, S3 partition discovery, or an EMS parameter lookup. `--encode-algorithm-name` selects the audit or
+encoding target when the dependency graph is ambiguous. `--source-path` supplies shared input for these checks;
+`--performance-source-path` selects a separate
+benchmark input. A passing focused check establishes that stage's result; the complete sequence supplies the full
+release evidence.
+
+For a root with independently prepared shared dependencies, supply the normal fixed-composition document:
+
+```bash
+hv qa candidate start \
+  --control baseline-ref --treatment candidate-ref \
+  --repo /path/to/algorithm-repository \
+  --criteria exact --stage predict_parity \
+  --parameter-source /path/to/control.parameters.zip \
+  --source-path /path/to/sample.jsonl \
+  --composition /path/to/composition.json \
+  --domain-model-jar /path/to/shared-domain.jar
+```
+
+QA saves the composition contents in `plan.json`. Every arm keeps its shared artifacts and slot bindings, while
+replacing the document's root entry and `root_definition` with the selected revision's JAR, definition and QA
+parameter source. Prediction and performance comparisons also apply their common execution settings to that root.
+The original document is not reread on resume; keep the referenced artifacts available and unchanged.
+`--domain-model-jar` is repeatable and supplies common application classes. Remote performance runs stage these
+artifacts through the ordinary composition manifest.
+
+`--composition` supports `audit_parity`, `encode_parity`, `predict_parity` and `system_performance`.
+Select one with `--stage`, or stop within them using `--until`. Training backtests resolve their own dependencies
+and reject a fixed QA composition. Domain-model JARs can also be supplied without a composition, including for
+training backtests; the CLI values override `qa.run.backtest.domain_model_jars` there.
+
 ## Prepare the performance contract
 
 For `noninferiority`, and for every `multi_day_backtest`, each compared algorithm definition must declare the same
@@ -141,6 +191,10 @@ enabled.
 Use `qa.run.system_performance` for execution mechanics such as the runner, SageMaker settings, and number of trials.
 The [performance guide](../performance-benchmarking/index.md) explains why matching specs and independent trials are
 necessary before making a performance claim.
+
+Performance judgments report `p99_ms` in milliseconds, `throughput_rps` in requests per second, and `peak_heap_gib`
+as the mean of the trials' sampled peak JVM heap measurements in GiB. Heap usage does not measure process RSS.
+The underlying `system` comparisons retain native nanoseconds and bytes for their statistical calculations.
 
 ## Start a same-repository run
 
@@ -164,6 +218,40 @@ contiguous window. The window is seven days by default; use `--days` to override
 fails before execution rather than selecting a shorter, gapped, or older range: when a complete window exists only
 behind a gap, the error names both the newer partitions it would have had to skip and the missing dates, so you can
 either repair the data or pass `--last-test-date` to choose a window deliberately.
+
+### Daily partitions and automatic input paths
+
+Automatic discovery and inferred predict, encode and performance inputs use `test_data_spec.partition` from the
+relevant algorithm definition. For example:
+
+```json
+{
+  "test_data_spec": {
+    "data_prefix": "requests",
+    "uri": "s3://example-bucket/requests/",
+    "window": "P1D",
+    "lag": "PT0S",
+    "partition_duration": "P1D",
+    "partition": "year=%Y/month=%m/day=%d"
+  }
+}
+```
+
+With `--last-test-date 2000-01-08`, inferred input is
+`s3://example-bucket/requests/year=2000/month=01/day=08/`. A two-day discovery window needs January 7 and 8; QA lists
+directory prefixes through the declared layout rather than scanning all payload objects. A URI already ending in a
+matching partition is used as-is. Omit `partition` for the default `dt=%Y-%m-%d` layout.
+
+This inference is daily: a declared `partition_duration` must be `P1D`. For hourly or other non-daily data, set
+`--last-test-date` and explicit stage source paths in `qa.run.execution` (`predict_source_path`, `encode_source_path`,
+`performance_source_path`, or shared `source_path`). Hotvect rejects non-daily inference instead of silently choosing
+only the midnight partition. Explicit sources do not change QA's daily pairing contract. General backtests use their
+own declared input windows; see [Data dependencies](../patterns/data-dependencies/index.md).
+
+Partition listing alone does not check `_SUCCESS` or prove that a day's data is complete. The dataset producer must
+make the selected QA input complete; scheduled training separately enforces committed-partition readiness.
+
+### Use a production control
 
 `--control` accepts a fixed Git reference. Alternatively, use a read-only experiment-management lookup:
 
@@ -214,7 +302,8 @@ hv qa candidate start \
 ```
 
 Do not combine the shared `--parameter-source` or `--performance-source-path` form with the per-reference form.
-`exact` does not accept either parameter-source form because it owns the shared-parameter derivation contract.
+`exact` accepts the shared parameter-source form and rejects per-reference parameters: both sides must use the
+same fixed archive for parity checks.
 
 ## Read the multi-day quality decision
 
@@ -274,6 +363,11 @@ multi-day proof also needs comparable quality estimates, system metrics, and a m
 specification in each result. `evaluate --criteria exact` cannot establish the audit, encode, or predict parity
 required for a complete `exact` migration proof.
 
+Historical date-only `test_data_time` anchors compare as UTC midnight. A v12 timestamp such as
+`2000-01-08T00:00:00Z` is equivalent to `2000-01-08`; an intraday cutoff such as `2000-01-08T12:00:00Z` is not a daily
+QA anchor. Preserve the original result metadata when assembling proofs. General result reports can retain several
+intraday cutoffs, but a daily proof cannot silently relabel one as midnight.
+
 ## Resume and inspect durable runs
 
 By default, `hv-qa` stores state under:
@@ -300,10 +394,18 @@ hv qa candidate resume <run-id> --stage system_performance
 
 Without `--work-dir`, the run root is `<output-base-dir>/meta/hv-qa/runs/<run-id>/`, using
 `directories.output_base_dir`. With `--work-dir /path/to/qa-work`, it is
-`/path/to/qa-work/hv-qa/runs/<run-id>/`. `resume` reads only the frozen plan; it does not reload configuration or
-accept new control, treatment, date, criteria, execution-context, or stage-option values.
+`/path/to/qa-work/hv-qa/runs/<run-id>/`. `resume` reads the recorded plan; it does not reload configuration or
+accept new control, treatment, date, criteria, execution-context, or stage-option values. Inputs that a previous
+stage did not need are resolved when first requested, recorded in `decisions.jsonl`, and saved with an updated plan
+digest. Once resolved, they are reused on retries. For example, a local performance check can start without a
+backtest date; if a later stage needs automatic test-data discovery, its date window is selected and recorded then.
 
 ## Troubleshooting
+
+**Daily QA input inference requires `partition_duration P1D`**
+
+The definition declares non-daily partitions. Supply the intended stage sources and `--last-test-date` explicitly;
+do not change the duration to `P1D` unless the underlying dataset is actually partitioned by UTC day.
 
 **The multi-day stage says the performance test must be enabled**
 
@@ -315,10 +417,10 @@ enabled committed performance-test specifications.
 Remove the conflicting load, sample, pool, or workload value from QA config. The definitions, not the execution
 configuration, define the A/B comparison contract.
 
-**`exact` rejects a parameter source**
+**`exact` rejects per-reference parameters**
 
-Remove manual and `qa.run.execution.parameter_source` settings. `exact` derives the latest control parameter through
-experiment management when a parameter-backed stage needs one.
+Use `--parameter-source` or `qa.run.execution.parameter_source` for the shared archive. When neither is set,
+`exact` derives the control parameter through experiment management when a parameter-backed stage needs one.
 
 **A production parameter cannot be resolved for a date**
 
@@ -329,3 +431,11 @@ date. Choose a window beginning on or after the first parameter registration, or
 
 For every repeated `--treatment`, provide exactly one corresponding per-treatment flag in the same order, or use the
 shared form when the resource is truly common.
+
+### Production-control parameter availability
+
+Production-control QA selects the greatest `training_cutoff_time`, then bytewise parameter ID, among parameters
+registered by the evaluation bound. A late backfill of an older cutoff does not replace a newer eligible parameter.
+`--last-test-date D` retains the historical daily policy: registrations before the end of that UTC date are eligible.
+`--training-cutoff-time D/T` admits registrations at or before that exact instant; a date means UTC midnight.
+Consequently these two options intentionally differ even when the cutoff is midnight on D.

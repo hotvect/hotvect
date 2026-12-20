@@ -33,6 +33,7 @@ class UnorderedMultiFileReader<X> {
     private long startTime;
     private final ReadState<X> state;
     private final FileFormat fileFormat;
+    private final Function<File, RecordReader<X>> open;
 
     public ReadState<X> getReadState() {
         return this.state;
@@ -82,6 +83,11 @@ class UnorderedMultiFileReader<X> {
     }
 
     public UnorderedMultiFileReader(int readQueueSize, List<File> files, int inputThreadNum){
+        this(readQueueSize, files, inputThreadNum, RecordReader::create);
+    }
+
+    UnorderedMultiFileReader(int readQueueSize, List<File> files, int inputThreadNum, Function<File, RecordReader<X>> open) {
+        this.open = open;
         this.state = new ReadState<>(new LinkedBlockingQueue<>(readQueueSize));
         this.lineCounter = new LongAdder();
 
@@ -116,7 +122,7 @@ class UnorderedMultiFileReader<X> {
             handles.add(service.submit(new VerboseRunnable() {
                 @Override
                 protected void doRun() throws Exception {
-                    try(RecordReader<X> reader = RecordReader.create(file)){
+                    try(RecordReader<X> reader = open.apply(file)){
                         while (reader.hasNext()) {
                             X record = reader.next();
                             lineCounter.increment();

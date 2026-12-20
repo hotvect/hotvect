@@ -38,7 +38,8 @@ public class OrderedFileMapper extends VerboseCallable<Map<String, Object>> {
     private final int batchSize;
     private final List<File> source;
     private final File dest;
-    private final Function<String, List<ByteBuffer>> flatmapTransformation;
+    private record Input<T>(Function<File, RecordReader<T>> open, Function<T, List<ByteBuffer>> transform) {}
+    private final Input<?> input;
 
     private final int sample;
 
@@ -50,7 +51,7 @@ public class OrderedFileMapper extends VerboseCallable<Map<String, Object>> {
                                            int nThreads,
                                            int queueLength,
                                            int batchSize) {
-        return new OrderedFileMapper(meterRegistry,
+        return new OrderedFileMapper(RecordReader::create, meterRegistry,
                 source,
                 dest,
                 flatmapFunction,
@@ -68,7 +69,7 @@ public class OrderedFileMapper extends VerboseCallable<Map<String, Object>> {
                                            int queueLength,
                                            int batchSize,
                                            int sample) {
-        return new OrderedFileMapper(meterRegistry,
+        return new OrderedFileMapper(RecordReader::create, meterRegistry,
                 source,
                 dest,
                 flatmapFunction,
@@ -89,7 +90,7 @@ public class OrderedFileMapper extends VerboseCallable<Map<String, Object>> {
         return mapper(meterRegistry, source, dest, flatmapFunction, -1, -1, -1, sample);
     }
 
-    private OrderedFileMapper(MeterRegistry meterRegistry, List<File> source, File dest, Function<String, List<ByteBuffer>> flatMapFunction, int numThreads, int queueSize, int batchSize, int sample) {
+    public <T> OrderedFileMapper(Function<File, RecordReader<T>> open, MeterRegistry meterRegistry, List<File> source, File dest, Function<T, List<ByteBuffer>> flatMapFunction, int numThreads, int queueSize, int batchSize, int sample) {
         this.meterRegistry = meterRegistry;
         this.recordCounter = new LongAdder();
         this.recordTimer = Timer.builder("ordered.file.mapper.records")
@@ -98,21 +99,25 @@ public class OrderedFileMapper extends VerboseCallable<Map<String, Object>> {
         this.nThreads = ConcurrentUtils.getThreadNumForCpuBoundTasks(Optional.of(numThreads));
         this.batchSize = ConcurrentUtils.getBatchSize(Optional.of(batchSize));
         this.queueSize = ConcurrentUtils.getQueueLength(numThreads, Optional.of(queueSize));
+        this.input = new Input<>(open, flatMapFunction);
         this.source = source;
         this.dest = dest;
-        this.flatmapTransformation = flatMapFunction;
         this.sample = sample;
     }
 
     @Override
     protected Map<String, Object> doCall() throws Exception {
+        return run(input);
+    }
+
+    private <T> Map<String, Object> run(Input<T> input) throws Exception {
         long startTime = System.nanoTime();
 
         AtomicInteger sampleCount =  this.sample <= 0 ? null : new AtomicInteger(sample);
-        CpuIntensiveMapper<String, List<ByteBuffer>> processor = new CpuIntensiveMapper<>(meterRegistry, flatmapTransformation, nThreads, queueSize, batchSize);
+        CpuIntensiveMapper<T, List<ByteBuffer>> processor = new CpuIntensiveMapper<>(meterRegistry, input.transform(), nThreads, queueSize, batchSize);
 
 
-        try (Stream<String> source = readData(this.source)) {
+        try (Stream<T> source = readData(this.source, input.open())) {
             Throwable failure = null;
             try {
                 // Render %d pattern to 0 for ordered single-file mode
@@ -163,7 +168,7 @@ public class OrderedFileMapper extends VerboseCallable<Map<String, Object>> {
         return metadata;
     }
 
-    private void process(Stream<String> source, CpuIntensiveMapper<String, List<ByteBuffer>> processor, OutputStream out, AtomicInteger sampleCount) throws InterruptedException, ExecutionException, IOException {
+    private <T> void process(Stream<T> source, CpuIntensiveMapper<T, List<ByteBuffer>> processor, OutputStream out, AtomicInteger sampleCount) throws InterruptedException, ExecutionException, IOException {
         BlockingQueue<Future<Collection<List<ByteBuffer>>>> queue = processor.start(source);
         Gauge.builder("ordered.file.mapper.queue.size", queue, q -> (double) q.size())
                 .description("Queue size for ordered file mapper")

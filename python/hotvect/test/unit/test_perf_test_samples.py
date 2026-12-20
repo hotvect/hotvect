@@ -1,5 +1,5 @@
 import json
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import psutil
@@ -11,7 +11,7 @@ def test_pipeline_perf_test_passes_samples(tmp_path, monkeypatch):
     # Arrange minimal filesystem layout so test_data_paths() works.
     data_base = tmp_path / "data"
     test_prefix = "test_data"
-    (data_base / test_prefix / f"dt={date(2026, 2, 21).isoformat()}").mkdir(parents=True)
+    (data_base / test_prefix / f"dt={date(2000, 2, 21).isoformat()}").mkdir(parents=True)
 
     algo_jar = tmp_path / "algo.jar"
     algo_jar.write_bytes(b"dummy")
@@ -34,19 +34,23 @@ def test_pipeline_perf_test_passes_samples(tmp_path, monkeypatch):
         jvm_options=[],
     )
 
-    monkeypatch.setattr("hotvect.pyhotvect.read_algorithm_definition_from_jar", lambda **kwargs: algo_def)
+    monkeypatch.setattr(
+        "hotvect.pyhotvect.read_algorithm_definition_from_jar",
+        lambda **kwargs: algo_def,
+    )
 
     pipeline = AlgorithmPipeline(
         algorithm_pipeline_context=ctx,
         algorithm_definition="a",
-        last_test_time=date(2026, 2, 21),
+        training_cutoff_time=datetime(2000, 2, 21, tzinfo=timezone.utc),
         evaluation_func=None,
-        parameter_version="p",
+        parameter_version="training_cutoff_time_20000221T000000Z-perf",
     )
 
     captured = {}
 
-    def fake_stream_output(cmd, display, env=None):
+    def fake_stream_output(cmd, display, env=None, cwd=None):
+        assert cwd is None
         captured["cmd"] = cmd
         idx = cmd.index("--metadata-path") + 1
         meta_dir = Path(cmd[idx])
@@ -69,7 +73,7 @@ def test_pipeline_perf_test_passes_samples(tmp_path, monkeypatch):
 def test_pipeline_perf_test_passes_sample_pool_size_separately_from_samples(tmp_path, monkeypatch):
     data_base = tmp_path / "data"
     test_prefix = "test_data"
-    (data_base / test_prefix / f"dt={date(2026, 2, 21).isoformat()}").mkdir(parents=True)
+    (data_base / test_prefix / f"dt={date(2000, 2, 21).isoformat()}").mkdir(parents=True)
 
     algo_jar = tmp_path / "algo.jar"
     algo_jar.write_bytes(b"dummy")
@@ -98,19 +102,23 @@ def test_pipeline_perf_test_passes_sample_pool_size_separately_from_samples(tmp_
         jvm_options=[],
     )
 
-    monkeypatch.setattr("hotvect.pyhotvect.read_algorithm_definition_from_jar", lambda **kwargs: algo_def)
+    monkeypatch.setattr(
+        "hotvect.pyhotvect.read_algorithm_definition_from_jar",
+        lambda **kwargs: algo_def,
+    )
 
     pipeline = AlgorithmPipeline(
         algorithm_pipeline_context=ctx,
         algorithm_definition="a",
-        last_test_time=date(2026, 2, 21),
+        training_cutoff_time=datetime(2000, 2, 21, tzinfo=timezone.utc),
         evaluation_func=None,
-        parameter_version="p",
+        parameter_version="training_cutoff_time_20000221T000000Z-perf",
     )
 
     captured = {}
 
-    def fake_stream_output(cmd, display, env=None):
+    def fake_stream_output(cmd, display, env=None, cwd=None):
+        assert cwd is None
         captured["cmd"] = cmd
         idx = cmd.index("--metadata-path") + 1
         meta_dir = Path(cmd[idx])
@@ -133,7 +141,7 @@ def test_pipeline_perf_test_passes_sample_pool_size_separately_from_samples(tmp_
 def test_pipeline_perf_test_passes_target_rps_and_fraction(tmp_path, monkeypatch):
     data_base = tmp_path / "data"
     test_prefix = "test_data"
-    (data_base / test_prefix / f"dt={date(2026, 2, 21).isoformat()}").mkdir(parents=True)
+    (data_base / test_prefix / f"dt={date(2000, 2, 21).isoformat()}").mkdir(parents=True)
 
     algo_jar = tmp_path / "algo.jar"
     algo_jar.write_bytes(b"dummy")
@@ -163,20 +171,24 @@ def test_pipeline_perf_test_passes_target_rps_and_fraction(tmp_path, monkeypatch
         jvm_options=[],
     )
 
-    monkeypatch.setattr("hotvect.pyhotvect.read_algorithm_definition_from_jar", lambda **kwargs: algo_def)
+    monkeypatch.setattr(
+        "hotvect.pyhotvect.read_algorithm_definition_from_jar",
+        lambda **kwargs: algo_def,
+    )
     monkeypatch.setattr(psutil, "cpu_count", lambda logical=False: 8 if logical is False else 16)
 
     pipeline = AlgorithmPipeline(
         algorithm_pipeline_context=ctx,
         algorithm_definition="a",
-        last_test_time=date(2026, 2, 21),
+        training_cutoff_time=datetime(2000, 2, 21, tzinfo=timezone.utc),
         evaluation_func=None,
-        parameter_version="p",
+        parameter_version="training_cutoff_time_20000221T000000Z-perf",
     )
 
     captured = {}
 
-    def fake_stream_output(cmd, display, env=None):
+    def fake_stream_output(cmd, display, env=None, cwd=None):
+        assert cwd is None
         captured["cmd"] = cmd
         idx = cmd.index("--metadata-path") + 1
         meta_dir = Path(cmd[idx])
@@ -201,7 +213,7 @@ def test_pipeline_perf_test_passes_target_rps_and_fraction(tmp_path, monkeypatch
 def test_pipeline_perf_test_passes_workload_mode(tmp_path, monkeypatch):
     data_base = tmp_path / "data"
     test_prefix = "test_data"
-    (data_base / test_prefix / f"dt={date(2026, 2, 21).isoformat()}").mkdir(parents=True)
+    (data_base / test_prefix / f"dt={date(2000, 2, 21).isoformat()}").mkdir(parents=True)
 
     algo_jar = tmp_path / "algo.jar"
     algo_jar.write_bytes(b"dummy")
@@ -224,19 +236,23 @@ def test_pipeline_perf_test_passes_workload_mode(tmp_path, monkeypatch):
         jvm_options=[],
     )
 
-    monkeypatch.setattr("hotvect.pyhotvect.read_algorithm_definition_from_jar", lambda **kwargs: algo_def)
+    monkeypatch.setattr(
+        "hotvect.pyhotvect.read_algorithm_definition_from_jar",
+        lambda **kwargs: algo_def,
+    )
 
     pipeline = AlgorithmPipeline(
         algorithm_pipeline_context=ctx,
         algorithm_definition="a",
-        last_test_time=date(2026, 2, 21),
+        training_cutoff_time=datetime(2000, 2, 21, tzinfo=timezone.utc),
         evaluation_func=None,
-        parameter_version="p",
+        parameter_version="training_cutoff_time_20000221T000000Z-perf",
     )
 
     captured = {}
 
-    def fake_stream_output(cmd, display, env=None):
+    def fake_stream_output(cmd, display, env=None, cwd=None):
+        assert cwd is None
         captured["cmd"] = cmd
         idx = cmd.index("--metadata-path") + 1
         meta_dir = Path(cmd[idx])
@@ -258,7 +274,7 @@ def test_pipeline_perf_test_passes_workload_mode(tmp_path, monkeypatch):
 def test_pipeline_perf_test_handles_missing_physical_core_count(tmp_path, monkeypatch):
     data_base = tmp_path / "data"
     test_prefix = "test_data"
-    (data_base / test_prefix / f"dt={date(2026, 2, 21).isoformat()}").mkdir(parents=True)
+    (data_base / test_prefix / f"dt={date(2000, 2, 21).isoformat()}").mkdir(parents=True)
 
     algo_jar = tmp_path / "algo.jar"
     algo_jar.write_bytes(b"dummy")
@@ -281,7 +297,10 @@ def test_pipeline_perf_test_handles_missing_physical_core_count(tmp_path, monkey
         jvm_options=[],
     )
 
-    monkeypatch.setattr("hotvect.pyhotvect.read_algorithm_definition_from_jar", lambda **kwargs: algo_def)
+    monkeypatch.setattr(
+        "hotvect.pyhotvect.read_algorithm_definition_from_jar",
+        lambda **kwargs: algo_def,
+    )
 
     def fake_cpu_count(*, logical=False):
         if logical is False:
@@ -293,14 +312,15 @@ def test_pipeline_perf_test_handles_missing_physical_core_count(tmp_path, monkey
     pipeline = AlgorithmPipeline(
         algorithm_pipeline_context=ctx,
         algorithm_definition="a",
-        last_test_time=date(2026, 2, 21),
+        training_cutoff_time=datetime(2000, 2, 21, tzinfo=timezone.utc),
         evaluation_func=None,
-        parameter_version="p",
+        parameter_version="training_cutoff_time_20000221T000000Z-perf",
     )
 
     captured = {}
 
-    def fake_stream_output(cmd, display, env=None):
+    def fake_stream_output(cmd, display, env=None, cwd=None):
+        assert cwd is None
         captured["cmd"] = cmd
         idx = cmd.index("--metadata-path") + 1
         meta_dir = Path(cmd[idx])

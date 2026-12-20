@@ -21,7 +21,7 @@ class JsonFeatureSchemaGeneratorTest {
         RankingTransformer<?, ?> transformer = createTransformerWithFeatures(
             createNamespace("request_cos_hour", "CATEGORICAL"),
             createNamespace("candidate_price", "NUMERICAL"),
-            createNamespace("history_config_sku_list", "CATEGORICAL_SEQUENCE"),
+            createNamespace("feature_categorical_sequence_01", "CATEGORICAL_SEQUENCE"),
             createNamespace("history_time_deltas", "NUMERICAL_SEQUENCE")
         );
 
@@ -46,7 +46,7 @@ class JsonFeatureSchemaGeneratorTest {
         // Verify types are transparently passed through
         assertEquals("CATEGORICAL", featureMap.get("request_cos_hour"));
         assertEquals("NUMERICAL", featureMap.get("candidate_price"));
-        assertEquals("CATEGORICAL_SEQUENCE", featureMap.get("history_config_sku_list"));
+        assertEquals("CATEGORICAL_SEQUENCE", featureMap.get("feature_categorical_sequence_01"));
         assertEquals("NUMERICAL_SEQUENCE", featureMap.get("history_time_deltas"));
     }
 
@@ -225,8 +225,8 @@ class JsonFeatureSchemaGeneratorTest {
     void testGenerateSchemaWithComplexFeatureNames() throws Exception {
         RankingTransformer<?, ?> transformer = createTransformerWithFeatures(
             createNamespace("request_cos_hour", "CATEGORICAL"),
-            createNamespace("contact_brand_name_match_count", "NUMERICAL"),
-            createNamespace("example_add2cart_brand_name_time_since_last_match", "NUMERICAL")
+            createNamespace("feature_numeric_01", "NUMERICAL"),
+            createNamespace("feature_numeric_with_a_deliberately_long_name_02", "NUMERICAL")
         );
 
         String schemaJson = generator.apply(transformer);
@@ -242,8 +242,8 @@ class JsonFeatureSchemaGeneratorTest {
         }
 
         assertTrue(names.contains("request_cos_hour"));
-        assertTrue(names.contains("contact_brand_name_match_count"));
-        assertTrue(names.contains("example_add2cart_brand_name_time_since_last_match"));
+        assertTrue(names.contains("feature_numeric_01"));
+        assertTrue(names.contains("feature_numeric_with_a_deliberately_long_name_02"));
     }
 
     // Helper methods

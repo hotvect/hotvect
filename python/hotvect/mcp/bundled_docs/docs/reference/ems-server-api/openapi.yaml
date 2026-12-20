@@ -1,10 +1,10 @@
 openapi: 3.1.0
 info:
   title: Experiment Management Service
-  description: Backend service to manage experiment slots, variants, algorithms, and algorithm parameters.
+  description: Backend service to manage experiments.
   version: 2.0.0
 servers:
-- url: https://ems.example
+- url: https://ems.example.com
   description: Example EMS deployment
 - url: http://localhost:8080
   description: Local instance
@@ -22,14 +22,14 @@ paths:
         required: true
         schema:
           type: string
-        example: catalog
+        example: example-slot
       - name: userId
         in: path
         description: User Id
         required: true
         schema:
           type: string
-        example: 12345678912345
+        example: example-user
       responses:
         "200":
           description: User forced assignment retrieved for specified slot
@@ -58,14 +58,14 @@ paths:
         required: true
         schema:
           type: string
-        example: catalog
+        example: example-slot
       - name: userId
         in: path
         description: User Id
         required: true
         schema:
           type: string
-        example: 12345678912345
+        example: example-user
       requestBody:
         content:
           application/json:
@@ -113,14 +113,14 @@ paths:
         required: true
         schema:
           type: string
-        example: catalog
+        example: example-slot
       - name: userId
         in: path
         description: User Id
         required: true
         schema:
           type: string
-        example: 12345678912345
+        example: example-user
       responses:
         "204":
           description: User force assignment successfully deleted for the specified
@@ -151,7 +151,7 @@ paths:
         required: true
         schema:
           type: string
-        example: catalog
+        example: example-slot
       - name: experimentId
         in: path
         description: Experiment Id
@@ -219,6 +219,88 @@ paths:
       security:
       - OAuth2:
         - uid
+  /algorithms/{algorithmName}/{algorithmVersion}/definitions:
+    get:
+      tags:
+      - Algorithms
+      description: Retrieve the algorithm definitions registered for an algorithm.
+        definitions is null when none were registered.
+      operationId: getDefinitions
+      parameters:
+      - name: algorithmName
+        in: path
+        description: Algorithm Name
+        required: true
+        schema:
+          type: string
+        example: sort-algorithm
+      - name: algorithmVersion
+        in: path
+        description: Algorithm Version
+        required: true
+        schema:
+          type: string
+        example: v1
+      responses:
+        "200":
+          description: Algorithm definitions retrieved
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AlgorithmDefinitions"
+        "404":
+          description: Algorithm not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+      security:
+      - OAuth2:
+        - uid
+    put:
+      tags:
+      - Algorithms
+      description: Replace the algorithm definitions of an algorithm
+      operationId: putDefinitions
+      parameters:
+      - name: algorithmName
+        in: path
+        description: Algorithm Name
+        required: true
+        schema:
+          type: string
+        example: sort-algorithm
+      - name: algorithmVersion
+        in: path
+        description: Algorithm Version
+        required: true
+        schema:
+          type: string
+        example: v1
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AlgorithmDefinitions"
+        required: true
+      responses:
+        "204":
+          description: Algorithm definitions stored
+        "400":
+          description: definitions is missing or not an object of objects
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Algorithm not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+      security:
+      - OAuth2:
+        - uid
   /slots:
     get:
       tags:
@@ -271,7 +353,7 @@ paths:
         required: true
         schema:
           type: string
-        example: catalog
+        example: example-slot
       responses:
         "200":
           description: Experiment list for the given slot.
@@ -298,7 +380,7 @@ paths:
         required: true
         schema:
           type: string
-        example: catalog
+        example: example-slot
       requestBody:
         content:
           application/json:
@@ -327,9 +409,7 @@ paths:
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: "#/components/schemas/AlgorithmWithLatestParameter"
+                $ref: "#/components/schemas/AlgorithmResponse"
       security:
       - OAuth2:
         - uid
@@ -346,11 +426,7 @@ paths:
         required: true
       responses:
         "201":
-          description: Algorithm created
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/AlgorithmWithLatestParameter"
+          description: Algorithm created; Location identifies the new algorithm
       security:
       - OAuth2:
         - uid
@@ -366,22 +442,24 @@ paths:
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: "#/components/schemas/AlgorithmParameter"
+                $ref: "#/components/schemas/AlgorithmParameterResponse"
       security:
       - OAuth2:
         - uid
     post:
       tags:
       - Algorithm Parameters
-      description: Add one single algorithm parameter
+      description: Register an immutable parameter. V12 writers supply training_cutoff_time;
+        legacy writers may omit it. EMS then infers the following midnight UTC for
+        YYYY-MM-DD-<8 lowercase hex characters> IDs and uses the registration time
+        for other IDs. An identical retry returns the saved parameter; a conflicting
+        ID returns 409.
       operationId: add_3
       requestBody:
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/AlgorithmParameter"
+              $ref: "#/components/schemas/AlgorithmParameterCreate"
         required: true
       responses:
         "201":
@@ -389,7 +467,20 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/AlgorithmParameter"
+                $ref: "#/components/schemas/AlgorithmParameterRegistrationResponse"
+        "400":
+          description: Invalid registration fields
+          content:
+            '*/*':
+              schema:
+                type: object
+        "409":
+          description: "Parameter ID conflicts with an existing artifact, or the algorithm\
+            \ does not accept parameters"
+          content:
+            '*/*':
+              schema:
+                type: object
       security:
       - OAuth2:
         - uid
@@ -406,7 +497,7 @@ paths:
         required: true
         schema:
           type: string
-        example: catalog
+        example: example-slot
       - name: variantId
         in: path
         description: Variant Id
@@ -456,7 +547,7 @@ paths:
         required: true
         schema:
           type: string
-        example: catalog
+        example: example-slot
       responses:
         "200":
           description: Slot's salt refreshed
@@ -492,7 +583,7 @@ paths:
         required: true
         schema:
           type: string
-        example: catalog
+        example: example-slot
       - name: experimentId
         in: path
         description: Experiment Id
@@ -621,7 +712,7 @@ paths:
         required: true
         schema:
           type: string
-        example: catalog
+        example: example-slot
       responses:
         "200":
           description: Slot retrieved
@@ -651,16 +742,14 @@ paths:
         required: true
         schema:
           type: string
-        example: catalog
+        example: example-slot
       responses:
         "200":
           description: All variants for specified slot retrieved
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: "#/components/schemas/Variant"
+                $ref: "#/components/schemas/VariantResponse"
       security:
       - OAuth2:
         - uid
@@ -677,7 +766,7 @@ paths:
         required: true
         schema:
           type: string
-        example: catalog
+        example: example-slot
       - name: variantId
         in: path
         description: Variant Id
@@ -709,16 +798,14 @@ paths:
         required: true
         schema:
           type: string
-        example: catalog
+        example: example-slot
       responses:
         "200":
           description: All non-terminated variants for specified slot retrieved
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: "#/components/schemas/Variant"
+                $ref: "#/components/schemas/VariantResponse"
       security:
       - OAuth2:
         - uid
@@ -735,16 +822,14 @@ paths:
         required: true
         schema:
           type: string
-        example: catalog
+        example: example-slot
       responses:
         "200":
           description: All variant algorithm logs for the specified slot retrieved
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: "#/components/schemas/VariantAlgorithmLog"
+                $ref: "#/components/schemas/VariantAlgorithmLogResponse"
       security:
       - OAuth2:
         - uid
@@ -762,7 +847,7 @@ paths:
         required: true
         schema:
           type: string
-        example: catalog
+        example: example-slot
       responses:
         "200":
           description: All user-based forced assignments for specified slot retrieved
@@ -786,16 +871,14 @@ paths:
         required: true
         schema:
           type: string
-        example: catalog
+        example: example-slot
       responses:
         "200":
           description: All shards retrieved for the specified slot
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: "#/components/schemas/Shard"
+                $ref: "#/components/schemas/ShardResponse"
       security:
       - OAuth2:
         - uid
@@ -812,7 +895,7 @@ paths:
         required: true
         schema:
           type: string
-        example: catalog
+        example: example-slot
       - name: shardId
         in: path
         description: Shard Id
@@ -850,16 +933,14 @@ paths:
         required: true
         schema:
           type: string
-        example: catalog
+        example: example-slot
       responses:
         "200":
           description: All shard logs for the specified slot retrieved
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: "#/components/schemas/ShardLog"
+                $ref: "#/components/schemas/ShardLogResponse"
       security:
       - OAuth2:
         - uid
@@ -876,22 +957,57 @@ paths:
         required: true
         schema:
           type: string
-        example: catalog
+        example: example-slot
       responses:
         "200":
           description: All salts retrieved for specified slot
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: "#/components/schemas/SlotSalt"
+                $ref: "#/components/schemas/SlotSaltResponse"
         "404":
           description: Specified slot not found
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Problem"
+      security:
+      - OAuth2:
+        - uid
+  /slots/{slotName}/history:
+    get:
+      tags:
+      - Slots
+      description: "Recorded configuration for [from, through), including the entries\
+        \ effective at from. Parameter registration time determines availability;\
+        \ cutoff and ID determine latest among available parameters. Historical forced\
+        \ user assignments are not retained."
+      operationId: getSlotHistory
+      parameters:
+      - name: slotName
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: from
+        in: query
+        required: true
+        schema:
+          type: string
+          format: date-time
+      - name: through
+        in: query
+        required: true
+        schema:
+          type: string
+          format: date-time
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SlotHistory"
       security:
       - OAuth2:
         - uid
@@ -908,7 +1024,7 @@ paths:
         required: true
         schema:
           type: string
-        example: catalog
+        example: example-slot
       - name: experimentId
         in: path
         description: Experiment Id
@@ -947,16 +1063,14 @@ paths:
         required: true
         schema:
           type: string
-        example: my-slot
+        example: example-slot
       responses:
         "200":
           description: All experiment ramp up logs for the specified experiment retrieved
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: "#/components/schemas/ExperimentRampUpLog"
+                $ref: "#/components/schemas/ExperimentRampUpLogResponse"
       security:
       - OAuth2:
         - uid
@@ -973,7 +1087,7 @@ paths:
         required: true
         schema:
           type: string
-        example: my-slot
+        example: example-slot
       - name: experimentId
         in: path
         description: experiment id
@@ -988,9 +1102,7 @@ paths:
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: "#/components/schemas/ExperimentRampUpLog"
+                $ref: "#/components/schemas/ExperimentRampUpLogResponse"
       security:
       - OAuth2:
         - uid
@@ -1008,7 +1120,7 @@ paths:
         required: true
         schema:
           type: string
-        example: catalog
+        example: example-slot
       responses:
         "200":
           description: Active experiments and default variant retrieved for specified
@@ -1026,12 +1138,152 @@ paths:
       security:
       - OAuth2:
         - uid
+  /algorithms/{algorithmName}/{algorithmVersion}/parameter-revisions:
+    get:
+      tags:
+      - Algorithms
+      description: "Retrieve all published revisions with from < training_cutoff_time\
+        \ <= through, ordered by cutoff then bytewise parameter ID ascending. Includes\
+        \ snapshots and patches, duplicate productions and gaps; Hotvect selects a\
+        \ reconstruction chain. Bounds are logical cutoffs, not registration times."
+      operationId: getParameterRevisions
+      parameters:
+      - name: algorithmName
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: algorithmVersion
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: from
+        in: query
+        description: Exclusive lower UTC cutoff bound; an ISO-8601 timestamp with
+          an offset
+        required: true
+        schema:
+          type: string
+          format: date-time
+      - name: through
+        in: query
+        description: Inclusive upper UTC cutoff bound; an ISO-8601 timestamp with
+          an offset
+        required: true
+        schema:
+          type: string
+          format: date-time
+      responses:
+        "200":
+          description: Bounded revision inventory; may be empty
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AlgorithmParameterResponse"
+        "400":
+          description: Invalid or missing cutoff bounds
+        "404":
+          description: Algorithm not found
+      security:
+      - OAuth2:
+        - uid
+  /algorithms/{algorithmName}/{algorithmVersion}/parameter-history:
+    get:
+      tags:
+      - Algorithms
+      description: "Compact parameter registration history for [from, through): the\
+        \ logical latest registered by from, plus registrations after from and before\
+        \ through. Registration time determines availability; cutoff then bytewise\
+        \ parameter ID selects latest. Evaluation results are omitted."
+      operationId: getParameterHistory
+      parameters:
+      - name: algorithmName
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: algorithmVersion
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: from
+        in: query
+        required: true
+        schema:
+          type: string
+          format: date-time
+      - name: through
+        in: query
+        required: true
+        schema:
+          type: string
+          format: date-time
+      responses:
+        "200":
+          description: Initial parameter and subsequent registrations; may be empty
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/HistoryParameter"
+        "400":
+          description: Invalid or missing time bounds
+        "404":
+          description: Algorithm not found
+      security:
+      - OAuth2:
+        - uid
+  /algorithms/{algorithmName}/{algorithmVersion}/latest-snapshot:
+    get:
+      tags:
+      - Algorithms
+      description: "Retrieve the snapshot with the greatest training_cutoff_time at\
+        \ or before through, breaking ties by bytewise parameter ID. This supplies\
+        \ a bootstrap candidate; Hotvect resolves the chain to its pinned target."
+      operationId: getLatestSnapshot
+      parameters:
+      - name: algorithmName
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: algorithmVersion
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: through
+        in: query
+        description: Inclusive UTC cutoff bound; an ISO-8601 timestamp with an offset
+        required: true
+        schema:
+          type: string
+          format: date-time
+      responses:
+        "200":
+          description: Complete snapshot retrieved
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AlgorithmParameter"
+        "204":
+          description: "No eligible snapshot, including parameter_mode=NONE"
+        "404":
+          description: Algorithm not found
+      security:
+      - OAuth2:
+        - uid
   /algorithms/{algorithmName}/{algorithmVersion}/latest-algorithm-parameter:
     get:
       tags:
       - Algorithms
-      description: Retrieve the latest algorithm parameter. Algorithms with parameter_mode=NONE
-        return no content.
+      description: "Retrieve the published snapshot or patch with the greatest training_cutoff_time,\
+        \ breaking ties by bytewise parameter ID. Includes available bootstrap and\
+        \ revisions; registration does not establish chain completeness. Algorithms\
+        \ with parameter_mode=NONE return no content."
       operationId: getLatestAlgorithmParameter
       parameters:
       - name: algorithmName
@@ -1054,7 +1306,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/AlgorithmParameter"
+                $ref: "#/components/schemas/LatestAlgorithmParameter"
         "204":
           description: The algorithm has parameter_mode=NONE; no parameter applies
         "404":
@@ -1078,9 +1330,7 @@ paths:
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: "#/components/schemas/AlgorithmWithActiveVariantsResponse"
+                $ref: "#/components/schemas/AlgorithmWithActiveVariantsResponse"
       security:
       - OAuth2:
         - uid
@@ -1096,9 +1346,7 @@ paths:
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: "#/components/schemas/AlgorithmWithLatestParameter"
+                $ref: "#/components/schemas/AlgorithmResponse"
       security:
       - OAuth2:
         - uid
@@ -1114,9 +1362,7 @@ paths:
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: "#/components/schemas/AlgorithmStateLog"
+                $ref: "#/components/schemas/AlgorithmStateLogResponse"
       security:
       - OAuth2:
         - uid
@@ -1133,7 +1379,7 @@ paths:
         required: true
         schema:
           type: string
-        example: 2000-01-01
+        example: "2000-01-01"
       responses:
         "200":
           description: Algorithm parameter retrieved
@@ -1154,7 +1400,9 @@ paths:
     get:
       tags:
       - Algorithm Parameters
-      description: Retrieve algorithm parameters for a specific algorithm
+      description: "Retrieve registration history, newest registration first. minCreatedAt\
+        \ filters registration time, not logical data cutoff. Use the algorithm's\
+        \ latest-algorithm-parameter endpoint for serving selection."
       operationId: getByAlgorithm
       parameters:
       - name: algorithmName
@@ -1190,9 +1438,7 @@ paths:
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: "#/components/schemas/AlgorithmParameter"
+                $ref: "#/components/schemas/AlgorithmParameterResponse"
       security:
       - OAuth2:
         - uid
@@ -1219,12 +1465,12 @@ components:
         parameters:
           type: object
           additionalProperties: {}
+        status:
+          $ref: "#/components/schemas/StatusType"
         title:
           type: string
         detail:
           type: string
-        status:
-          $ref: "#/components/schemas/StatusType"
     StatusType:
       type: object
       properties:
@@ -1257,6 +1503,20 @@ components:
       - algorithm_version
       - num_shards
       - slot_name
+    AlgorithmDefinitions:
+      type: object
+      properties:
+        definitions:
+          type:
+          - object
+          - "null"
+          additionalProperties:
+            type: object
+          description: Parsed <name>-algorithm-definition.json files keyed by algorithm
+            name. Null in responses for algorithms registered without definitions;
+            required in requests.
+      required:
+      - definitions
     Slot:
       type: object
       properties:
@@ -1414,51 +1674,6 @@ components:
       - algorithm_version
       - is_control
       - shard_allocation_ratio
-    AlgorithmParameterSummary:
-      type: object
-      properties:
-        algorithm_parameter_id:
-          type: string
-        absolute_s3_algorithm_parameter_path:
-          type: string
-      required:
-      - absolute_s3_algorithm_parameter_path
-      - algorithm_parameter_id
-    AlgorithmWithLatestParameter:
-      type: object
-      properties:
-        algorithm_name:
-          type: string
-          minLength: 1
-        algorithm_version:
-          type: string
-          minLength: 1
-        state:
-          type: string
-        absolute_s3_jar_path:
-          type: string
-          minLength: 1
-        created_at:
-          type: string
-          format: date-time
-        algorithm_training_image_name:
-          type: string
-        parameter_mode:
-          type: string
-          enum:
-          - REQUIRED
-          - NONE
-        latest_algorithm_parameter:
-          anyOf:
-          - $ref: "#/components/schemas/AlgorithmParameterSummary"
-          - type: "null"
-      required:
-      - absolute_s3_jar_path
-      - algorithm_name
-      - algorithm_training_image_name
-      - algorithm_version
-      - latest_algorithm_parameter
-      - parameter_mode
     AlgorithmCreate:
       type: object
       description: Algorithm to be added
@@ -1476,6 +1691,10 @@ components:
           minLength: 1
         algorithm_training_image_name:
           type: string
+          default: ""
+          deprecated: true
+          description: "Deprecated: the algorithm JAR definition is the source of\
+            \ truth for the training container. Defaults to an empty string when omitted."
           maxLength: 255
           minLength: 0
         parameter_mode:
@@ -1485,12 +1704,19 @@ components:
           enum:
           - REQUIRED
           - NONE
+        definitions:
+          type:
+          - object
+          - "null"
+          additionalProperties:
+            type: object
+          description: Parsed <name>-algorithm-definition.json files keyed by algorithm
+            name. Stored as null when omitted.
       required:
       - absolute_s3_jar_path
       - algorithm_name
-      - algorithm_training_image_name
       - algorithm_version
-    AlgorithmParameter:
+    AlgorithmParameterRegistrationResponse:
       type: object
       properties:
         algorithm_parameter_id:
@@ -1504,11 +1730,79 @@ components:
           format: date-time
         absolute_s3_path:
           type: string
-          minLength: 1
+        training_cutoff_time:
+          type: string
+          format: date-time
+          description: "Stored UTC training-generation cutoff. Omitted when the registration\
+            \ omitted training_cutoff_time, preserving the legacy POST response."
+        artifact_type:
+          type: string
+          description: Stored artifact kind when the writer supplied a training cutoff.
+          enum:
+          - snapshot
+          - patch
+        base_training_cutoff_time:
+          type: string
+          format: date-time
+          description: Logical predecessor cutoff for a patch.
       required:
       - absolute_s3_path
       - algorithm
       - algorithm_parameter_id
+      - created_at
+      - evaluation_results
+    AlgorithmParameterCreate:
+      type: object
+      description: Algorithm parameter to be added
+      properties:
+        algorithm_parameter_id:
+          type: string
+          minLength: 1
+        algorithm:
+          $ref: "#/components/schemas/AlgorithmReference"
+        absolute_s3_path:
+          type: string
+          minLength: 1
+        training_cutoff_time:
+          type:
+          - string
+          - "null"
+          format: date-time
+          description: "UTC training-generation cutoff from v12 artifacts. Patches\
+            \ require it. If a snapshot omits it, EMS infers the following midnight\
+            \ UTC for YYYY-MM-DD-<8 lowercase hex characters> IDs and uses the registration\
+            \ time for other IDs."
+        artifact_type:
+          type: string
+          default: snapshot
+          description: Artifact kind. Existing complete-parameter writers may omit
+            this field; patch writers must send patch explicitly.
+          enum:
+          - snapshot
+          - patch
+        base_training_cutoff_time:
+          type:
+          - string
+          - "null"
+          format: date-time
+          description: "Logical predecessor cutoff, required only for patches and\
+            \ strictly before training_cutoff_time."
+      required:
+      - absolute_s3_path
+      - algorithm
+      - algorithm_parameter_id
+    AlgorithmReference:
+      type: object
+      properties:
+        algorithm_name:
+          type: string
+          minLength: 1
+        algorithm_version:
+          type: string
+          minLength: 1
+      required:
+      - algorithm_name
+      - algorithm_version
     VariantUpdateAlgorithmInput:
       type: object
       description: New algorithm name and version
@@ -1541,6 +1835,13 @@ components:
           pattern: ACTIVE|INACTIVE
       required:
       - state
+    VariantResponse:
+      type: object
+      properties:
+        variants:
+          type: array
+          items:
+            $ref: "#/components/schemas/Variant"
     VariantAlgorithmLog:
       type: object
       properties:
@@ -1557,6 +1858,13 @@ components:
       required:
       - algorithm
       - variant
+    VariantAlgorithmLogResponse:
+      type: object
+      properties:
+        variant_algorithm_logs:
+          type: array
+          items:
+            $ref: "#/components/schemas/VariantAlgorithmLog"
     UserForcedAssignment:
       type: object
       properties:
@@ -1597,6 +1905,13 @@ components:
           format: date-time
       required:
       - shard_id
+    ShardResponse:
+      type: object
+      properties:
+        shards:
+          type: array
+          items:
+            $ref: "#/components/schemas/Shard"
     ShardLog:
       type: object
       properties:
@@ -1612,6 +1927,244 @@ components:
           format: date-time
       required:
       - shard
+    ShardLogResponse:
+      type: object
+      properties:
+        shard_logs:
+          type: array
+          items:
+            $ref: "#/components/schemas/ShardLog"
+    SlotSaltResponse:
+      type: object
+      properties:
+        slot_salts:
+          type: array
+          items:
+            $ref: "#/components/schemas/SlotSalt"
+    HistoryAlgorithm:
+      type: object
+      properties:
+        algorithm_name:
+          type: string
+        algorithm_version:
+          type: string
+        absolute_s3_jar_path:
+          type: string
+        parameter_mode:
+          type: string
+          enum:
+          - REQUIRED
+          - NONE
+      required:
+      - absolute_s3_jar_path
+      - algorithm_name
+      - algorithm_version
+      - parameter_mode
+    HistoryAlgorithmChange:
+      type: object
+      properties:
+        variant_id:
+          type: integer
+          format: int32
+        algorithm_name:
+          type: string
+        algorithm_version:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+      required:
+      - algorithm_name
+      - algorithm_version
+      - created_at
+    HistoryExperiment:
+      type: object
+      properties:
+        experiment_id:
+          type: integer
+          format: int32
+        experiment_name:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        terminated_at:
+          type:
+          - string
+          - "null"
+          format: date-time
+      required:
+      - created_at
+      - experiment_name
+    HistoryParameter:
+      type: object
+      properties:
+        algorithm_parameter_id:
+          type: string
+        algorithm_name:
+          type: string
+        algorithm_version:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        training_cutoff_time:
+          type: string
+          format: date-time
+        artifact_type:
+          type: string
+          enum:
+          - snapshot
+          - patch
+        base_training_cutoff_time:
+          type:
+          - string
+          - "null"
+          format: date-time
+        absolute_s3_path:
+          type: string
+      required:
+      - absolute_s3_path
+      - algorithm_name
+      - algorithm_parameter_id
+      - algorithm_version
+      - artifact_type
+      - created_at
+      - training_cutoff_time
+    HistoryRampUp:
+      type: object
+      properties:
+        experiment_id:
+          type: integer
+          format: int32
+        ramp_up_percentage:
+          type: integer
+          format: int32
+        created_at:
+          type: string
+          format: date-time
+      required:
+      - created_at
+    HistorySalt:
+      type: object
+      properties:
+        salt:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        terminated_at:
+          type:
+          - string
+          - "null"
+          format: date-time
+      required:
+      - created_at
+      - salt
+    HistoryShardChange:
+      type: object
+      properties:
+        shard_id:
+          type: integer
+          format: int32
+        experiment_id:
+          type:
+          - integer
+          - "null"
+          format: int32
+        created_at:
+          type: string
+          format: date-time
+      required:
+      - created_at
+    HistoryVariant:
+      type: object
+      properties:
+        variant_id:
+          type: integer
+          format: int32
+        experiment_id:
+          type:
+          - integer
+          - "null"
+          format: int32
+        created_at:
+          type: string
+          format: date-time
+        terminated_at:
+          type:
+          - string
+          - "null"
+          format: date-time
+        is_default:
+          type: boolean
+        is_control:
+          type: boolean
+        shard_allocation_ratio:
+          type:
+          - integer
+          - "null"
+          format: int32
+      required:
+      - created_at
+    SlotHistory:
+      type: object
+      properties:
+        slot_name:
+          type: string
+        from:
+          type: string
+          format: date-time
+        through:
+          type: string
+          format: date-time
+        total_number_of_shards:
+          type: integer
+          format: int32
+        salts:
+          type: array
+          items:
+            $ref: "#/components/schemas/HistorySalt"
+        variants:
+          type: array
+          items:
+            $ref: "#/components/schemas/HistoryVariant"
+        experiments:
+          type: array
+          items:
+            $ref: "#/components/schemas/HistoryExperiment"
+        algorithm_changes:
+          type: array
+          items:
+            $ref: "#/components/schemas/HistoryAlgorithmChange"
+        shard_changes:
+          type: array
+          items:
+            $ref: "#/components/schemas/HistoryShardChange"
+        ramp_ups:
+          type: array
+          items:
+            $ref: "#/components/schemas/HistoryRampUp"
+        algorithms:
+          type: array
+          items:
+            $ref: "#/components/schemas/HistoryAlgorithm"
+        parameters:
+          type: array
+          items:
+            $ref: "#/components/schemas/HistoryParameter"
+      required:
+      - algorithm_changes
+      - algorithms
+      - experiments
+      - from
+      - parameters
+      - ramp_ups
+      - salts
+      - shard_changes
+      - slot_name
+      - through
+      - variants
     ExperimentWithVariantDetails:
       type: object
       properties:
@@ -1688,6 +2241,13 @@ components:
       required:
       - experiment
       - ramp_up_percentage
+    ExperimentRampUpLogResponse:
+      type: object
+      properties:
+        experiment_ramp_up_log:
+          type: array
+          items:
+            $ref: "#/components/schemas/ExperimentRampUpLog"
     SlotActiveInfo:
       type: object
       properties:
@@ -1809,6 +2369,144 @@ components:
       - algorithm
       - created_at
       - variant_id
+    AlgorithmParameterSummary:
+      type: object
+      properties:
+        algorithm_parameter_id:
+          type: string
+        absolute_s3_algorithm_parameter_path:
+          type: string
+      required:
+      - absolute_s3_algorithm_parameter_path
+      - algorithm_parameter_id
+    AlgorithmResponse:
+      type: object
+      properties:
+        algorithms:
+          type: array
+          items:
+            $ref: "#/components/schemas/AlgorithmWithLatestParameter"
+    AlgorithmWithLatestParameter:
+      type: object
+      properties:
+        algorithm_name:
+          type: string
+          minLength: 1
+        algorithm_version:
+          type: string
+          minLength: 1
+        state:
+          type: string
+        absolute_s3_jar_path:
+          type: string
+          minLength: 1
+        created_at:
+          type: string
+          format: date-time
+        algorithm_training_image_name:
+          type: string
+        parameter_mode:
+          type: string
+          enum:
+          - REQUIRED
+          - NONE
+        latest_algorithm_parameter:
+          anyOf:
+          - $ref: "#/components/schemas/AlgorithmParameterSummary"
+          - type: "null"
+      required:
+      - absolute_s3_jar_path
+      - algorithm_name
+      - algorithm_training_image_name
+      - algorithm_version
+      - latest_algorithm_parameter
+      - parameter_mode
+    AlgorithmParameter:
+      type: object
+      properties:
+        algorithm_parameter_id:
+          type: string
+        algorithm:
+          $ref: "#/components/schemas/Algorithm"
+        evaluation_results:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        training_cutoff_time:
+          type: string
+          format: date-time
+          description: "UTC training-generation cutoff, supplied explicitly or inferred\
+            \ for legacy registrations. Always stored and returned on reads."
+        artifact_type:
+          type: string
+          description: Whether this artifact is a complete snapshot or a patch requiring
+            a predecessor.
+          enum:
+          - snapshot
+          - patch
+        base_training_cutoff_time:
+          type:
+          - string
+          - "null"
+          format: date-time
+          description: Logical predecessor cutoff for a patch; omitted for a snapshot.
+        absolute_s3_path:
+          type: string
+          minLength: 1
+      required:
+      - absolute_s3_path
+      - algorithm
+      - algorithm_parameter_id
+      - artifact_type
+      - training_cutoff_time
+    AlgorithmParameterResponse:
+      type: object
+      properties:
+        algorithm_parameters:
+          type: array
+          items:
+            $ref: "#/components/schemas/AlgorithmParameter"
+    LatestAlgorithmParameter:
+      type: object
+      properties:
+        algorithm_parameter_id:
+          type: string
+        algorithm:
+          $ref: "#/components/schemas/Algorithm"
+        evaluation_results:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        training_cutoff_time:
+          type: string
+          format: date-time
+        artifact_type:
+          type: string
+          enum:
+          - snapshot
+          - patch
+        base_training_cutoff_time:
+          type:
+          - string
+          - "null"
+          format: date-time
+          description: Logical predecessor cutoff for a patch; null for a snapshot.
+        absolute_s3_path:
+          type: string
+          minLength: 1
+        parameter_revisions:
+          type: array
+          items:
+            $ref: "#/components/schemas/AlgorithmParameter"
+      required:
+      - absolute_s3_path
+      - algorithm
+      - algorithm_parameter_id
+      - artifact_type
+      - parameter_revisions
+      - training_cutoff_time
     AlgorithmWithActiveVariantsResponse:
       type: object
       properties:
@@ -1868,6 +2566,13 @@ components:
       required:
       - algorithm
       - state
+    AlgorithmStateLogResponse:
+      type: object
+      properties:
+        algorithm_state_logs:
+          type: array
+          items:
+            $ref: "#/components/schemas/AlgorithmStateLog"
   securitySchemes:
     OAuth2:
       type: oauth2
@@ -1875,6 +2580,6 @@ components:
         clientCredentials:
           tokenUrl: https://auth.example.com/oauth2/token
           scopes:
-            ems.read_all: Grants read access for the Experiment Management Service
-            ems.write_all: Grants write access for the Experiment Management Service
+            ems.read_all: Grants read access
+            ems.write_all: Grants write access
             uid: Provides the caller's user identity

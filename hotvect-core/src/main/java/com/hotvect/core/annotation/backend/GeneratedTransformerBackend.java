@@ -4,7 +4,7 @@ package com.hotvect.core.annotation.backend;
  * Backend-specific strategy used by the {@code @GenerateSimpleRankingTransformer} annotation processor to
  * resolve the {@code ValueType} of a generated feature namespace.
  *
- * <p>Implementations live in backend modules (e.g. {@code hotvect-catboost}, {@code hotvect-tensorflow}) and
+ * <p>Implementations live in backend modules (e.g. {@code hotvect-catboost}, {@code hotvect-onnx}, {@code hotvect-tensorflow}) and
  * are selected with {@code @GenerateSimpleRankingTransformer(backend = ...)}. The processor loads the selected
  * backend reflectively from the annotation processor path and calls {@link #resolve} once per output feature, so
  * the processor itself stays backend-agnostic.</p>

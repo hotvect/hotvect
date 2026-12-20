@@ -74,7 +74,7 @@ class DownloadResultsCommand(BaseCommand):
                 to_date = date.fromisoformat(args.to_date)
             except ValueError as e:
                 print(f"Error: Invalid date format - {e}", file=sys.stderr)
-                print("Please use YYYY-MM-DD format (e.g., '2025-06-01')", file=sys.stderr)
+                print("Please use YYYY-MM-DD format (e.g., '2000-01-01')", file=sys.stderr)
                 sys.exit(1)
 
             # Validate date range

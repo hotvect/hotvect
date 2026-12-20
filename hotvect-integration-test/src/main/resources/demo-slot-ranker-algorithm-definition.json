@@ -1,0 +1,10 @@
+{
+  "algorithm_name": "demo-slot-ranker",
+  "algorithm_version": "1.0.0",
+  "dependencies": {
+    "primary": {"scope": "slot"},
+    "secondary": {"scope": "slot"}
+  },
+  "decoder_factory_classname": "com.hotvect.integrationtest.demoui.DemoUiRankingDecoderFactory",
+  "algorithm_factory_classname": "com.hotvect.integrationtest.demoui.DemoUiSlotRankerFactory"
+}

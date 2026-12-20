@@ -23,7 +23,11 @@ next_steps:
 
 # How to: Reuse existing outputs (parameters, encoded data, state)
 
-Hotvect supports two related mechanisms:
+For reuse across training runs, including scheduled ones, see
+[Schedule training from committed inputs](../training-preparation/index.md). Workers select compatible published
+parameters themselves; callers do not pass ZIP paths or IDs.
+
+For direct runs and iteration, Hotvect also supports:
 
 1. **Pin an exact parameter zip** with `hotvect_execution_parameters.with_parameter` (strict: must exist).
 2. **Enable caching** via `cache_base_dir` / `--cache` (best-effort: use if present, otherwise recompute and write).
@@ -38,7 +42,7 @@ Example override (recommended on a dependency):
   "dependencies": {
     "my-model": {
       "hotvect_execution_parameters": {
-        "with_parameter": "s3://example-bucket/hotvect-cache/my-model@1.2.3/runs/last_test_date_2000-06-01/train/predict-parameters.zip"
+        "with_parameter": "s3://example-bucket/hotvect-cache/my-model@1.2.3/runs/training_cutoff_time_20000601T000000Z/train/predict-parameters.zip"
       }
     }
   }
@@ -104,7 +108,7 @@ hv algorithm backtest \
   --algo-repo-url https://github.com/example-org/example-algorithm.git \
   --output-base-dir /tmp/out \
   --scratch-dir /tmp/scratch \
-  --last-test-time 2000-01-07 \
+  --training-cutoff-time 2000-01-07T00:00:00Z \
   --sagemaker-config sagemaker-config.json \
   --auto-attach-data-default-s3-base s3://example-bucket/tables/ \
   --cache s3://example-bucket/hotvect-cache/ \
@@ -149,10 +153,10 @@ By design, `predict`, `evaluate`, and `performance-test` are not cached (they co
 Cache keys always include `parameter_version`. If you do not explicitly set `parameter_version`, Hotvect defaults it to:
 
 ```
-last_test_date_YYYY-MM-DD
+training_cutoff_time_YYYYMMDDTHHMMSSZ
 ```
 
-So a cache built for one `--last-test-time` does not automatically apply to a different `--last-test-time`.
+So a cache built for one `--training-cutoff-time` does not automatically apply to a different `--training-cutoff-time`.
 
 The exception is the encode partition cache: root `cache="partition"` or `encode.cache="partition"` enables reusable
 per-date encoded partitions outside the `parameter_version` run directory so adjacent moving training windows can reuse

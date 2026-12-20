@@ -33,6 +33,7 @@ import com.hotvect.api.data.topk.TopKResponse;
 import com.hotvect.api.execution.ExecutionContext;
 import com.hotvect.api.execution.InputSemantic;
 import com.hotvect.api.execution.WorkloadMode;
+import com.hotvect.utils.AlgorithmDefinitionReader;
 import com.hotvect.onlineutils.experimentmanagement.ExperimentManagementStateSource;
 import com.hotvect.onlineutils.experimentmanagement.algodownload.AlgorithmDownloadClient;
 import com.hotvect.onlineutils.experimentmanagement.generated.SlotActiveInfo;
@@ -41,6 +42,7 @@ import com.hotvect.onlineutils.experimentmanagement.generated.SlotActiveInfoVari
 import com.hotvect.onlineutils.experimentmanagement.httpclient.EmsStateSnapshotDocument;
 import com.hotvect.onlineutils.experimentmanagement.httpclient.FileExperimentManagementStateSource;
 import com.hotvect.onlineutils.experimentmanagement.models.AlgorithmMetadata;
+import com.hotvect.onlineutils.experimentmanagement.models.AlgorithmWithRevisions;
 import com.hotvect.onlineutils.experimentmanagement.models.Experiment;
 import com.hotvect.onlineutils.experimentmanagement.models.Shard;
 import com.hotvect.onlineutils.experimentmanagement.models.Slot;
@@ -83,6 +85,40 @@ class EmsPredictionRuntimeTest {
         ParameterizedRootFactory.observedParameterEntries.clear();
         CompositeRootFactory.observedContexts.clear();
         CompositeRootFactory.observedDependencyNames.clear();
+    }
+
+    @Test
+    void bindsTrainingRootAndKeepsDependencyVariantAssignment() throws Exception {
+        AlgorithmMetadata oldRoot = parameterlessArtifact("old", "1", RootFactory.class, null);
+        AlgorithmMetadata trained = parameterizedArtifact("trained", "2", "fresh", CompositeRootFactory.class, null);
+        AlgorithmMetadata policyA = parameterlessArtifact("policy-a", "1", LeafFactory.class, null);
+        AlgorithmMetadata policyB = parameterlessArtifact("policy-b", "1", LeafFactory.class, null);
+        Slot policySlot = slotWithExperiment("policy-salt", variant(10, policyA), variant(11, policyB), 100,
+                List.of(new UserForcedAssignment("forced-a", 10)));
+        TestStateSource state = new TestStateSource(Map.of(
+                "root-slot", defaultOnlySlot("root-salt", variant(1, oldRoot)), "policy-slot", policySlot));
+        var effective = new AlgorithmDefinitionReader(InputSemantic.OFFLINE).parse(
+                new com.fasterxml.jackson.databind.ObjectMapper().readTree("""
+                    {"algorithm_name":"trained","algorithm_version":"2","hyperparameter_version":"trial",
+                     "algorithm_factory_classname":"%s",
+                     "dependencies":{"policy-slot":{"scope":"slot"}}}
+                    """.formatted(CompositeRootFactory.class.getName())));
+        CopyingDownloadClient downloads = new CopyingDownloadClient();
+        try (EmsPredictionRuntime runtime = EmsPredictionRuntime.builder()
+                .rootSlot("root-slot").stateSource(state).downloadClient(downloads)
+                .root(new OfflineRoot(effective, Path.of(java.net.URI.create(trained.absoluteS3AlgorithmJarPath())),
+                        Path.of(java.net.URI.create(trained.absoluteS3AlgorithmParameterPath()))))
+                .scratchDirectory(tempDir.resolve("bound-root"))
+                .algorithmParentClassLoader(getClass().getClassLoader()).build()) {
+            var first = invokeTag(runtime, "forced-a");
+            var second = invokeTag(runtime, "ordinary-customer");
+            assertEquals("fresh", first.selection().runtimeId().algorithm().parameterId());
+            assertEquals("trial", first.selection().runtimeId().algorithm().hyperparameterizedAlgorithmId().hyperparameterVersion());
+            assertEquals("policy-a", first.result().additionalProperties().get("tag"));
+            assertEquals("policy-b", second.result().additionalProperties().get("tag"));
+            assertEquals(effective.rawAlgorithmDefinition(), runtime.rootDefinitions().get(0).rawAlgorithmDefinition());
+            assertEquals(3, downloads.jarDownloads.get());
+        }
     }
 
     @Test
@@ -189,6 +225,88 @@ class EmsPredictionRuntimeTest {
             assertEquals(1, stateSource.requests.get("product-ranking").get());
             assertEquals(1, stateSource.requests.get("policy-slot").get());
             assertEquals(3, downloadClient.jarDownloads.get());
+        }
+    }
+
+    @Test
+    void candidateRoutingOnlyRequiresSlotsReachableFromTheSelectedVariant() throws Exception {
+        var root = parameterlessArtifact("root", "1", NestedFactory.class,
+                "\"dependencies\":{\"choice\":{\"scope\":\"slot\"}}");
+        var leaf = parameterlessArtifact("leaf", "1", LeafFactory.class, null);
+        var nested = parameterlessArtifact("nested", "1", NestedFactory.class,
+                "\"dependencies\":{\"extra\":{\"scope\":\"slot\"}}");
+        var other = parameterlessArtifact("other", "1", LeafFactory.class, null);
+        var state = new TestStateSource(Map.of(
+                "root", defaultOnlySlot("root", variant(1, root)),
+                "choice", slotWithExperiment("choice", variant(10, leaf), variant(11, nested), 100, List.of()),
+                "extra", slotWithExperiment("extra", variant(20, leaf), variant(21, other), 100, List.of())));
+        try (var runtime = runtime("root", state, new CopyingDownloadClient())) {
+            var shortPath = runtime.preparedCompositions().stream()
+                    .filter(selected -> !selected.selection().assignments().containsKey("extra")).findFirst().orElseThrow();
+            assertSame(shortPath, runtime.selectCandidate(shortPath.selection(), null));
+            assertSame(shortPath, runtime.selectCandidate(shortPath.selection(), "would-assign-nested"));
+            var nestedPath = runtime.selectCandidate(null, "customer");
+            assertEquals(Map.of("root", "1", "choice", "11", "extra", "21"), variantIds(nestedPath.selection()));
+            var withoutExtra = new AlgorithmSelection("root", nestedPath.selection().runtimeId(), Map.of(
+                    "root", nestedPath.selection().assignments().get("root"),
+                    "choice", nestedPath.selection().assignments().get("choice")));
+            org.junit.jupiter.api.Assertions.assertNull(runtime.selectCandidate(withoutExtra, null));
+            assertSame(nestedPath, runtime.selectCandidate(withoutExtra, "customer"));
+        }
+    }
+
+    @Test
+    void periodsReuseArtifactsAndGraphsButKeepDistinctModelSelections() throws Exception {
+        var a = parameterlessArtifact("a", "1", CloseTrackingRankerFactory.class, null);
+        var b = parameterlessArtifact("b", "1", CloseTrackingRankerFactory.class, null);
+        var first = new TestStateSource(Map.of("root", defaultOnlySlot("salt", variant(1, a))));
+        var second = new TestStateSource(Map.of("root", defaultOnlySlot("salt", variant(1, b))));
+        var third = new TestStateSource(Map.of("root", defaultOnlySlot("salt", variant(1, a))));
+        var downloads = new CopyingDownloadClient();
+        var periods = EmsPredictionRuntime.builder().rootSlot("root").downloadClient(downloads)
+                .scratchDirectory(tempDir.resolve("periods")).algorithmParentClassLoader(getClass().getClassLoader())
+                .buildPeriods(List.of(first, second, third));
+        var firstRuntime = periods.runtimes().getFirst();
+        var aInstance = firstRuntime.select("customer").context().algorithmInstance();
+        var bInstance = periods.runtimes().get(1).select("customer").context().algorithmInstance();
+        try (periods) {
+            assertSame(aInstance, periods.runtimes().getLast().select("customer").context().algorithmInstance());
+            assertEquals("a", aInstance.algorithmDefinition().algorithmId().algorithmName());
+            assertEquals("b", bInstance.algorithmDefinition().algorithmId().algorithmName());
+            assertEquals(2, downloads.jarDownloads.get());
+            assertSame(firstRuntime.preparedCompositions(), firstRuntime.preparedCompositions());
+            assertSame(firstRuntime.select("one"), firstRuntime.select("two"));
+            firstRuntime.close();
+            assertEquals(0, ((CloseTrackingRanker) aInstance.algorithm()).closeCalls);
+            invokeTag(periods.runtimes().getLast(), "still-open");
+        }
+        periods.close();
+        assertEquals(1, ((CloseTrackingRanker) aInstance.algorithm()).closeCalls);
+        assertEquals(1, ((CloseTrackingRanker) bInstance.algorithm()).closeCalls);
+        assertEquals(1, downloads.closeCalls);
+        for (var source : List.of(first, second, third)) assertEquals(1, source.closeCalls);
+    }
+
+    @Test
+    void failedPeriodClosesPreparedAndUnvisitedResources() throws Exception {
+        var root = parameterlessArtifact("root", "1", CloseTrackingRankerFactory.class, null);
+        var sources = java.util.stream.IntStream.range(0, 3).mapToObj(i ->
+                new TestStateSource(Map.of("root", defaultOnlySlot("salt", variant(1, root))))).toList();
+        var downloads = new CopyingDownloadClient();
+        var inspected = new AtomicInteger();
+        Path scratch = tempDir.resolve("failed-period");
+        var expected = new IllegalArgumentException("Bad second period");
+        assertSame(expected, assertThrows(IllegalArgumentException.class, () -> EmsPredictionRuntime.builder()
+                .rootSlot("root").downloadClient(downloads).scratchDirectory(scratch)
+                .algorithmParentClassLoader(getClass().getClassLoader()).resolveExecutionContext(definitions -> {
+                    if (inspected.incrementAndGet() == 2) throw expected;
+                    return ExecutionContext.batch(InputSemantic.OFFLINE);
+                }).buildPeriods(sources)));
+        assertEquals(1, downloads.jarDownloads.get());
+        assertEquals(1, downloads.closeCalls);
+        for (var source : sources) assertEquals(1, source.closeCalls);
+        try (var files = Files.walk(scratch)) {
+            assertFalse(files.anyMatch(path -> path.toString().endsWith(".jar")));
         }
     }
 
@@ -435,7 +553,6 @@ class EmsPredictionRuntimeTest {
         EmsStateSnapshotDocument.CaptureProvenance provenance = requestedRootSlot == null
                 ? null
                 : new EmsStateSnapshotDocument.CaptureProvenance(
-                        1,
                         "https://ems.example",
                         requestedRootSlot,
                         CREATED_AT,
@@ -446,7 +563,7 @@ class EmsPredictionRuntimeTest {
         Path statePath = tempDir.resolve("ems-state-" + algorithmsBySlot.size() + "-" + requestedRootSlot + ".json");
         EmsStateSnapshotDocument.writeAtomically(
                 statePath,
-                new EmsStateSnapshotDocument(slots, provenance));
+                new EmsStateSnapshotDocument(slots, Map.of(), Map.of(), provenance, java.util.Set.of()));
         return statePath;
     }
 
@@ -580,6 +697,7 @@ class EmsPredictionRuntimeTest {
         private final Map<String, Slot> slots;
         private final Map<String, AtomicInteger> requests = new LinkedHashMap<>();
         private final AtomicBoolean closed = new AtomicBoolean();
+        private int closeCalls;
 
         private TestStateSource(Map<String, Slot> slots) {
             this.slots = Map.copyOf(slots);
@@ -593,8 +711,14 @@ class EmsPredictionRuntimeTest {
         }
 
         @Override
+        public AlgorithmWithRevisions getAlgorithm(com.hotvect.api.algodefinition.AlgorithmId id) {
+            throw new IllegalArgumentException("No shared algorithm configured: " + id);
+        }
+
+        @Override
         public void close() {
             closed.set(true);
+            closeCalls++;
         }
     }
 
@@ -602,6 +726,7 @@ class EmsPredictionRuntimeTest {
         private final AtomicInteger jarDownloads = new AtomicInteger();
         private final AtomicInteger parameterDownloads = new AtomicInteger();
         private final AtomicBoolean closed = new AtomicBoolean();
+        private int closeCalls;
 
         @Override
         public void downloadAlgorithmJar(AlgorithmMetadata algorithm, Path destination) {
@@ -626,6 +751,7 @@ class EmsPredictionRuntimeTest {
         @Override
         public void close() {
             closed.set(true);
+            closeCalls++;
         }
     }
 
@@ -684,6 +810,15 @@ class EmsPredictionRuntimeTest {
                     .algorithmName();
             observedDependencyNames.add(Set.of(name));
             return new TaggedRanker(name);
+        }
+    }
+
+    public static final class NestedFactory implements CompositeAlgorithmFactory<Ranker<String, String>> {
+        @Override
+        public Ranker<String, String> create(ExecutionContext context, Optional<LocalStateStorage> storage,
+                Optional<JsonNode> hyperparameters, Map<String, InputStream> parameters,
+                AlgorithmDependencies dependencies) {
+            return new TaggedRanker("nested");
         }
     }
 

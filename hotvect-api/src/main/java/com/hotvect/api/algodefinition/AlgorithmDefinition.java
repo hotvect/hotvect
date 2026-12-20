@@ -3,6 +3,7 @@ package com.hotvect.api.algodefinition;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -14,6 +15,9 @@ import java.util.TreeMap;
  * <p>A definition describes the artifact and its requested dependency policies. It never contains
  * constructed children. Resolved child values are passed through {@link AlgorithmDependencies}
  * during construction; topology, classloaders, and lifecycle belong to the runtime graph.</p>
+ *
+ * @param generateStateFactoryName the {@code snapshot_generator_factory_classname}; the accessor name is
+ *                                 retained for compatibility with existing Java callers
  */
 public record AlgorithmDefinition(
         JsonNode rawAlgorithmDefinition,
@@ -92,6 +96,72 @@ public record AlgorithmDefinition(
         }
         String version = value.asText();
         return version.isBlank() ? null : version;
+    }
+
+    /** Returns the optional {@code outcome_generator_factory_classname}. */
+    public String outcomeGeneratorFactoryName() {
+        JsonNode value = rawAlgorithmDefinition.get("outcome_generator_factory_classname");
+        if (value == null || value.isNull()) {
+            return null;
+        }
+        if (!value.isTextual() || value.asText().isBlank()) {
+            throw new IllegalArgumentException("outcome_generator_factory_classname must be a non-blank string");
+        }
+        return value.asText();
+    }
+
+    /** Returns {@code outcome_generator_parameters} as an unmodifiable Jackson-free map. */
+    public Map<String, Object> outcomeGeneratorParameters() {
+        return jsonObjectToPlainMap(rawAlgorithmDefinition.get("outcome_generator_parameters"),
+                "outcome_generator_parameters");
+    }
+
+    /** Returns {@code test_decoder_parameters} as an unmodifiable Jackson-free map. */
+    public Map<String, Object> testDecoderParametersMap() {
+        return jsonObjectToPlainMap(testDecoderParameter.orElse(null), "test_decoder_parameters");
+    }
+
+    private static Map<String, Object> jsonObjectToPlainMap(JsonNode node, String fieldName) {
+        if (node == null || node.isNull()) {
+            return Map.of();
+        }
+        if (!node.isObject()) {
+            throw new IllegalArgumentException(fieldName + " must be a JSON object");
+        }
+        java.util.LinkedHashMap<String, Object> result = new java.util.LinkedHashMap<>();
+        node.fields().forEachRemaining(entry -> result.put(entry.getKey(), toPlainJavaValue(entry.getValue())));
+        return Collections.unmodifiableMap(result);
+    }
+
+    private static Object toPlainJavaValue(JsonNode node) {
+        if (node == null || node.isNull()) {
+            return null;
+        }
+        if (node.isTextual()) {
+            return node.asText();
+        }
+        if (node.isBoolean()) {
+            return node.booleanValue();
+        }
+        if (node.isIntegralNumber()) {
+            return node.canConvertToInt() ? node.intValue() : node.longValue();
+        }
+        if (node.isNumber()) {
+            return node.doubleValue();
+        }
+        if (node.isArray()) {
+            java.util.ArrayList<Object> list = new java.util.ArrayList<>(node.size());
+            for (JsonNode element : node) {
+                list.add(toPlainJavaValue(element));
+            }
+            return Collections.unmodifiableList(list);
+        }
+        if (node.isObject()) {
+            java.util.LinkedHashMap<String, Object> map = new java.util.LinkedHashMap<>();
+            node.fields().forEachRemaining(entry -> map.put(entry.getKey(), toPlainJavaValue(entry.getValue())));
+            return Collections.unmodifiableMap(map);
+        }
+        return node.asText();
     }
 
     /** Returns this effective definition's code and hyperparameter identity. */

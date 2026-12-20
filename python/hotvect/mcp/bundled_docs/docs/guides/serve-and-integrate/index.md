@@ -35,7 +35,7 @@ services.
 
 -   **Connect a serving application to EMS**
 
-    Refresh released runtimes from a separately deployed control plane and assign requests locally.
+    Refresh a global or project-scoped root slot and its dependency slots, then assign requests locally.
 
     [Open the runtime integration guide](../connect-online-runtime-to-ems/index.md){ .hv-btn }
     [Understand the EMS runtime client](../../components/ems-runtime-client/index.md){ .hv-btn }
@@ -50,7 +50,7 @@ services.
 
 -   **Run a full algorithm locally**
 
-    Exercise a complete algorithm against recorded examples and inspect its HTTP result or browser debugger.
+    Compare two examples or runtimes in the browser and reproduce an edited comparison with `hv demo run`.
 
     [Open browser debugging](../local-algorithm-debugging/index.md){ .hv-btn }
     [Understand the local algorithm server](../../components/local-algorithm-server/index.md){ .hv-btn }

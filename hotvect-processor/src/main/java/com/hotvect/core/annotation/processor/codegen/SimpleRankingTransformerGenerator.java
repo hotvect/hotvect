@@ -379,7 +379,7 @@ public final class SimpleRankingTransformerGenerator {
             context.messager().printMessage(Diagnostic.Kind.ERROR,
                     "Generated transformer backend '" + backendClassName
                             + "' was not found on the annotation processor path. Add the backend module"
-                            + " (e.g. hotvect-catboost or hotvect-tensorflow) as an annotation processor dependency.",
+                            + " (e.g. hotvect-catboost, hotvect-onnx or hotvect-tensorflow) as an annotation processor dependency.",
                     specElement);
             return null;
         } catch (ReflectiveOperationException e) {
@@ -442,7 +442,7 @@ public final class SimpleRankingTransformerGenerator {
                 .returns(streamType)
                 .addParameter(requestType, "request");
         method.addStatement("$T featureStoreResponses = featureStoreRetriever.fetch(request)", responseMap);
-        method.addStatement("$T context = new $T<>(request.shared(), featureStoreResponses)", contextType, sharedContext);
+        method.addStatement("$T context = new $T<>(request.shared(), featureStoreResponses, request)", contextType, sharedContext);
         method.addStatement("$T actions = request.actions()", actionList);
         method.beginControlFlow("if (actions.isEmpty())");
         method.addStatement("return $T.empty()", ClassName.get("java.util.stream", "Stream"));
@@ -478,7 +478,7 @@ public final class SimpleRankingTransformerGenerator {
                 .returns(returnType)
                 .addParameter(requestType, "request");
         method.addStatement("$T featureStoreResponses = featureStoreRetriever.fetch(request)", responseMap);
-        method.addStatement("$T context = new $T<>(request.shared(), featureStoreResponses)", contextType, sharedContext);
+        method.addStatement("$T context = new $T<>(request.shared(), featureStoreResponses, request)", contextType, sharedContext);
         method.addStatement("$T actions = request.actions()", actionList);
         method.beginControlFlow("if (actions.isEmpty())");
         method.addStatement("return new $T<>($T.empty(), featureStoreResponses)",

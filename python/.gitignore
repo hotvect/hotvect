@@ -3,3 +3,5 @@
 
 # Temporary files from hypothesis test package
 .hypothesis
+sdk/src/*.egg-info/
+sdk/build/

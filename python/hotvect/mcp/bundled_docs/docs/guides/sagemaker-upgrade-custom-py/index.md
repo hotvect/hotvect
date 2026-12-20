@@ -95,7 +95,7 @@ If the payload's goal is to run the ordinary Hotvect pipeline after installing a
 rebuilder from that runtime itself:
 
 ```python
-from hotvect.sagemaker import SagemakerAlgorithmPipelineRebuilder
+from hotvect.sagemaker.execution import SagemakerAlgorithmPipelineRebuilder
 
 SagemakerAlgorithmPipelineRebuilder().rebuild_pipeline_and_run()
 ```

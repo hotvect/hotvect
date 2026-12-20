@@ -55,11 +55,12 @@ class TestResultsDownloadCommand(unittest.TestCase):
         s3_client.download_file.side_effect = _download_file
 
         component = SimpleNamespace(
-            backtest_test_date="2000-02-15",
+            test_data_time=datetime(2000, 2, 15, tzinfo=timezone.utc),
+            result_directory="last_test_date_2000-02-15",
             algorithm_name="algo",
             algorithm_version="74.4.0",
             hyperparameter="ordered",
-            training_job="ml-exp-x",
+            training_job="ml-exp-x-2000-02-15",
             execution_date=datetime(2000, 2, 25, 0, 0, 1, tzinfo=timezone.utc),
             key="prefix/ml-exp-x-2000-02-15/algo@74.4.0-ordered/result.json",
         )
@@ -96,7 +97,7 @@ class TestResultsDownloadCommand(unittest.TestCase):
             canonical = (
                 dest
                 / "runs"
-                / "ml-exp-x"
+                / "ml-exp-x-2000-02-15"
                 / "meta"
                 / "algo@74.4.0-ordered"
                 / "last_test_date_2000-02-15"
@@ -122,11 +123,12 @@ class TestResultsDownloadCommand(unittest.TestCase):
         s3_client.download_file.side_effect = _download_file
 
         component = SimpleNamespace(
-            backtest_test_date="2000-02-15",
+            test_data_time=datetime(2000, 2, 15, tzinfo=timezone.utc),
+            result_directory="last_test_date_2000-02-15",
             algorithm_name="algo",
             algorithm_version="74.4.0",
             hyperparameter="ordered",
-            training_job="ml-exp-x",
+            training_job="ml-exp-x-2000-02-15",
             execution_date=datetime(2000, 2, 25, 0, 0, 1, tzinfo=timezone.utc),
             key="prefix/ml-exp-x-2000-02-15/algo@74.4.0-ordered/result.json",
         )
@@ -142,7 +144,7 @@ class TestResultsDownloadCommand(unittest.TestCase):
             existing = (
                 dest
                 / "runs"
-                / "ml-exp-x"
+                / "ml-exp-x-2000-02-15"
                 / "meta"
                 / "algo@74.4.0-ordered"
                 / "last_test_date_2000-02-15"
@@ -150,6 +152,11 @@ class TestResultsDownloadCommand(unittest.TestCase):
             )
             existing.parent.mkdir(parents=True, exist_ok=True)
             existing.write_text("existing")
+            (existing.parent / ".hvext-run.json").write_text(
+                json.dumps(
+                    {"result_json": {"s3": f"s3://bucket/{component.key}", "last_modified": "2000-02-25T00:00:01Z"}}
+                )
+            )
 
             args = SimpleNamespace(
                 results_command="download",
@@ -214,13 +221,14 @@ class TestResultsDownloadCommand(unittest.TestCase):
         downloader._s3_client = MagicMock()
         downloader._find_relevant_executions.return_value = {
             ("k",): SimpleNamespace(
-                backtest_test_date="2026-02-15",
+                test_data_time=datetime(2000, 2, 15, tzinfo=timezone.utc),
+                result_directory="last_test_date_2000-02-15",
                 algorithm_name="../../evil",
                 algorithm_version="74.4.0",
                 hyperparameter=None,
-                training_job="ml-exp-x",
-                execution_date=datetime(2026, 2, 25, 0, 0, 1, tzinfo=timezone.utc),
-                key="prefix/ml-exp-x-2026-02-15/../../evil@74.4.0/result.json",
+                training_job="ml-exp-x-2000-02-15",
+                execution_date=datetime(2000, 2, 25, 0, 0, 1, tzinfo=timezone.utc),
+                key="prefix/ml-exp-x-2000-02-15/../../evil@74.4.0/result.json",
             )
         }
         mock_downloader_cls.return_value = downloader
@@ -230,8 +238,8 @@ class TestResultsDownloadCommand(unittest.TestCase):
                 results_command="download",
                 s3_prefix="s3://bucket/prefix/",
                 dest_base_dir=td,
-                from_date="2026-02-15",
-                to_date="2026-02-15",
+                from_date="2000-02-15",
+                to_date="2000-02-15",
                 algorithm_name_regex=".*",
                 algorithm_version_regex=".*",
                 job_name_regex="",

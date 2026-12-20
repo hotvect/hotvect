@@ -1,27 +1,10 @@
-import importlib.util
 import sys
-from importlib.machinery import SourceFileLoader
 from pathlib import Path
-from types import ModuleType
 
 import pytest
 
-
-def _load_hv_module(monkeypatch):
-    fake_hotvectjar = ModuleType("hotvect.hotvectjar")
-    fake_hotvectjar.HOTVECT_JAR_PATH = Path("/tmp/offline.jar")
-    fake_hotvectjar.HOTVECT_ALGORITHM_DEMO_JAR_PATH = Path("/tmp/demo.jar")
-    monkeypatch.setitem(sys.modules, "hotvect.hotvectjar", fake_hotvectjar)
-    for parent in Path(__file__).resolve().parents:
-        candidate = parent / "bin" / "hv"
-        if candidate.exists():
-            loader = SourceFileLoader("hv_cli_ems_predict", str(candidate))
-            spec = importlib.util.spec_from_loader(loader.name, loader)
-            assert spec is not None
-            module = importlib.util.module_from_spec(spec)
-            loader.exec_module(module)
-            return module
-    raise FileNotFoundError("Could not locate bin/hv relative to test file")
+from hotvect.cli import common as cli_common
+from hotvect.cli import main as cli_main
 
 
 def _base_args(tmp_path: Path) -> list[str]:
@@ -43,14 +26,13 @@ def _base_args(tmp_path: Path) -> list[str]:
 
 @pytest.mark.parametrize("task", ["predict", "performance-test"])
 def test_direct_source_passes_domain_model_jars(monkeypatch, tmp_path: Path, task: str) -> None:
-    hv = _load_hv_module(monkeypatch)
     captured = {}
 
     def capture(cmd, metadata_dir, env=None):
         captured.update(cmd=cmd, metadata_dir=metadata_dir, env=env)
 
-    monkeypatch.setattr(hv, "_tee_subprocess_output_to_metadata_dir", capture)
-    monkeypatch.setattr(hv, "_enable_file_logging", lambda _path: None)
+    monkeypatch.setattr(cli_common, "_tee_subprocess_output_to_metadata_dir", capture)
+    monkeypatch.setattr(cli_common, "_enable_file_logging", lambda _path: None)
     args = [
         "hv",
         task,
@@ -71,7 +53,7 @@ def test_direct_source_passes_domain_model_jars(monkeypatch, tmp_path: Path, tas
         args.extend(["--dest-path", "predictions"])
     monkeypatch.setattr(sys, "argv", args)
 
-    hv.main()
+    cli_main.main()
 
     cmd = captured["cmd"]
     assert cmd[cmd.index("--algorithm-jar") : cmd.index("--metadata-path")] == [
@@ -87,14 +69,13 @@ def test_direct_source_passes_domain_model_jars(monkeypatch, tmp_path: Path, tas
 
 
 def test_synthetic_ems_predict_passes_only_snapshot_arguments(monkeypatch, tmp_path: Path) -> None:
-    hv = _load_hv_module(monkeypatch)
     captured = {}
 
     def capture(cmd, metadata_dir, env=None):
         captured.update(cmd=cmd, metadata_dir=metadata_dir, env=env)
 
-    monkeypatch.setattr(hv, "_tee_subprocess_output_to_metadata_dir", capture)
-    monkeypatch.setattr(hv, "_enable_file_logging", lambda _path: None)
+    monkeypatch.setattr(cli_common, "_tee_subprocess_output_to_metadata_dir", capture)
+    monkeypatch.setattr(cli_common, "_enable_file_logging", lambda _path: None)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -110,7 +91,7 @@ def test_synthetic_ems_predict_passes_only_snapshot_arguments(monkeypatch, tmp_p
         ],
     )
 
-    hv.main()
+    cli_main.main()
 
     cmd = captured["cmd"]
     assert cmd[cmd.index("--ems-slot") : cmd.index("--ems-slot") + 8] == [
@@ -131,7 +112,6 @@ def test_synthetic_ems_predict_passes_only_snapshot_arguments(monkeypatch, tmp_p
 
 
 def test_pinned_ems_predict_does_not_load_ems_config_or_token(monkeypatch, tmp_path: Path) -> None:
-    hv = _load_hv_module(monkeypatch)
     captured = {}
     from hotvect.experiment_management import auth, hotvect_config
 
@@ -145,15 +125,15 @@ def test_pinned_ems_predict_does_not_load_ems_config_or_token(monkeypatch, tmp_p
         "CommandTokenProvider",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("prediction must not obtain an EMS token")),
     )
-    monkeypatch.setattr(hv, "_enable_file_logging", lambda _path: None)
+    monkeypatch.setattr(cli_common, "_enable_file_logging", lambda _path: None)
 
     def capture(cmd, metadata_dir, env=None):
         captured.update(cmd=cmd, metadata_dir=metadata_dir, env=env)
 
-    monkeypatch.setattr(hv, "_tee_subprocess_output_to_metadata_dir", capture)
+    monkeypatch.setattr(cli_common, "_tee_subprocess_output_to_metadata_dir", capture)
     monkeypatch.setattr(sys, "argv", [*_base_args(tmp_path), "--ems-state", "pinned-ems.json"])
 
-    hv.main()
+    cli_main.main()
 
     cmd = captured["cmd"]
     assert "--ems-uri" not in cmd
@@ -163,28 +143,29 @@ def test_pinned_ems_predict_does_not_load_ems_config_or_token(monkeypatch, tmp_p
 
 
 def test_ems_predict_requires_pinned_state(monkeypatch, tmp_path: Path) -> None:
-    hv = _load_hv_module(monkeypatch)
     monkeypatch.setattr(sys, "argv", _base_args(tmp_path))
 
     with pytest.raises(ValueError, match="--ems-state is required"):
-        hv.main()
+        cli_main.main()
 
 
-def test_fixed_composition_predict_passes_no_ems_or_local_root_arguments(monkeypatch, tmp_path: Path) -> None:
-    hv = _load_hv_module(monkeypatch)
+@pytest.mark.parametrize("task", ["predict", "encode"])
+def test_fixed_composition_passes_no_ems_or_local_root_arguments(monkeypatch, tmp_path: Path, task: str) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "fixed-product-ranking.json").write_text("{}")
     captured = {}
 
     def capture(cmd, metadata_dir, env=None):
         captured.update(cmd=cmd, metadata_dir=metadata_dir, env=env)
 
-    monkeypatch.setattr(hv, "_tee_subprocess_output_to_metadata_dir", capture)
-    monkeypatch.setattr(hv, "_enable_file_logging", lambda _path: None)
+    monkeypatch.setattr(cli_common, "_tee_subprocess_output_to_metadata_dir", capture)
+    monkeypatch.setattr(cli_common, "_enable_file_logging", lambda _path: None)
     monkeypatch.setattr(
         sys,
         "argv",
         [
             "hv",
-            "predict",
+            task,
             "--composition",
             "fixed-product-ranking.json",
             "--source-path",
@@ -198,7 +179,7 @@ def test_fixed_composition_predict_passes_no_ems_or_local_root_arguments(monkeyp
         ],
     )
 
-    hv.main()
+    cli_main.main()
 
     cmd = captured["cmd"]
     assert cmd[cmd.index("--composition") : cmd.index("--composition") + 4] == [
@@ -215,14 +196,13 @@ def test_fixed_composition_predict_passes_no_ems_or_local_root_arguments(monkeyp
 
 
 def test_ems_performance_test_passes_only_snapshot_arguments(monkeypatch, tmp_path: Path) -> None:
-    hv = _load_hv_module(monkeypatch)
     captured = {}
 
     def capture(cmd, metadata_dir, env=None):
         captured.update(cmd=cmd, metadata_dir=metadata_dir, env=env)
 
-    monkeypatch.setattr(hv, "_tee_subprocess_output_to_metadata_dir", capture)
-    monkeypatch.setattr(hv, "_enable_file_logging", lambda _path: None)
+    monkeypatch.setattr(cli_common, "_tee_subprocess_output_to_metadata_dir", capture)
+    monkeypatch.setattr(cli_common, "_enable_file_logging", lambda _path: None)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -242,7 +222,7 @@ def test_ems_performance_test_passes_only_snapshot_arguments(monkeypatch, tmp_pa
         ],
     )
 
-    hv.main()
+    cli_main.main()
 
     cmd = captured["cmd"]
     assert "performance-test" in cmd
@@ -261,14 +241,15 @@ def test_ems_performance_test_passes_only_snapshot_arguments(monkeypatch, tmp_pa
 
 
 def test_fixed_composition_performance_test_passes_no_ems_or_local_root_arguments(monkeypatch, tmp_path: Path) -> None:
-    hv = _load_hv_module(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "fixed-product-ranking.json").write_text("{}")
     captured = {}
 
     def capture(cmd, metadata_dir, env=None):
         captured.update(cmd=cmd, metadata_dir=metadata_dir, env=env)
 
-    monkeypatch.setattr(hv, "_tee_subprocess_output_to_metadata_dir", capture)
-    monkeypatch.setattr(hv, "_enable_file_logging", lambda _path: None)
+    monkeypatch.setattr(cli_common, "_tee_subprocess_output_to_metadata_dir", capture)
+    monkeypatch.setattr(cli_common, "_enable_file_logging", lambda _path: None)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -284,7 +265,7 @@ def test_fixed_composition_performance_test_passes_no_ems_or_local_root_argument
         ],
     )
 
-    hv.main()
+    cli_main.main()
 
     cmd = captured["cmd"]
     assert "performance-test" in cmd
@@ -309,11 +290,10 @@ def test_fixed_composition_performance_test_passes_no_ems_or_local_root_argument
 def test_ems_predict_rejects_direct_algorithm_options(
     monkeypatch, tmp_path: Path, extra_args: list[str], message: str
 ) -> None:
-    hv = _load_hv_module(monkeypatch)
     monkeypatch.setattr(sys, "argv", [*_base_args(tmp_path), *extra_args])
 
     with pytest.raises(ValueError, match=message):
-        hv.main()
+        cli_main.main()
 
 
 @pytest.mark.parametrize(
@@ -327,7 +307,6 @@ def test_ems_predict_rejects_direct_algorithm_options(
 def test_fixed_composition_predict_rejects_other_source_modes(
     monkeypatch, tmp_path: Path, extra_args: list[str], message: str
 ) -> None:
-    hv = _load_hv_module(monkeypatch)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -347,4 +326,51 @@ def test_fixed_composition_predict_rejects_other_source_modes(
     )
 
     with pytest.raises(ValueError, match=message):
-        hv.main()
+        cli_main.main()
+
+
+def test_history_predict_passes_replay_pointers_without_live_ems_access(monkeypatch, tmp_path):
+    captured = {}
+    monkeypatch.setattr(
+        cli_common,
+        "_tee_subprocess_output_to_metadata_dir",
+        lambda cmd, metadata_dir, env=None: captured.update(cmd=cmd),
+    )
+    monkeypatch.setattr(cli_common, "_enable_file_logging", lambda _path: None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "hv",
+            "algorithm",
+            "predict",
+            "--ems-slot",
+            "search",
+            "--ems-history",
+            "history.json",
+            "--request-time-json-pointer",
+            "/time",
+            "--debug-data-json-pointer",
+            "/debug",
+            "--assignment-key-json-pointer",
+            "/key",
+            "--source-path",
+            "requests",
+            "--dest-path",
+            "predictions",
+            "--metadata-path",
+            str(tmp_path),
+        ],
+    )
+
+    cli_main.main()
+
+    command = captured["cmd"]
+    for key, value in (
+        ("--ems-history", "history.json"),
+        ("--request-time-json-pointer", "/time"),
+        ("--debug-data-json-pointer", "/debug"),
+        ("--assignment-key-json-pointer", "/key"),
+    ):
+        assert command[command.index(key) + 1] == value
+    assert "--ems-state" not in command

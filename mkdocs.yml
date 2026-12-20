@@ -2,15 +2,21 @@ site_name: Hotvect
 site_url: https://hotvect.docs.zalando.net/
 site_description: An application framework and runtime for complete, composable decision algorithms.
 docs_dir: python/hotvect/mcp/bundled_docs/docs
+exclude_docs: |
+  *.audit.metadata.json
+  *.audit.output.schema
 
 repo_url: https://github.com/zalando/hotvect
 repo_name: View on GitHub
-edit_uri: edit/v10/python/hotvect/mcp/bundled_docs/docs/
+edit_uri: ""
 
 nav:
   - Home:
       - Overview: index.md
       - What's new: whats-new/index.md
+      - Upgrade from 12.2 to 12.9: whats-new/v12-9/index.md
+      - Parameter reuse and cutoffs (12.2.0): whats-new/training-reuse/index.md
+      - Incremental shared state (since 12.3.0): whats-new/incremental-parameter-state/index.md
       - Hotvect v10: whats-new/v10/index.md
   - Learn:
       - Overview: concepts/index.md
@@ -59,7 +65,9 @@ nav:
           - Lifecycle architecture: architecture/offline-lifecycle/index.md
           - Pipeline stages: guides/pipeline-stages/index.md
           - Generate runtime data: guides/state-generation/index.md
+          - Generate state on Databricks: guides/spark-state-generation/index.md
           - Train locally: guides/local-train/index.md
+          - Prepare and reuse parameters: guides/training-preparation/index.md
           - Backtest locally: guides/local-backtest/index.md
           - Caching: guides/caching/index.md
           - Data dependencies: guides/patterns/data-dependencies/index.md
@@ -82,7 +90,9 @@ nav:
           - Performance benchmarking: guides/performance-benchmarking/index.md
       - Offline workflows:
           - Release QA validation: guides/hv-qa-release-validation/index.md
+          - Evaluate serving slots: guides/slot-evaluation/index.md
           - Evaluation metrics and uncertainty: reference/evaluation-metrics/index.md
+          - Algorithm-owned Python projects: guides/algorithm-python-project/index.md
           - Performance investigations: guides/performance-investigations/index.md
           - Performance and optimization: guides/performance-optimization/index.md
       - Online runtime integration:
@@ -132,6 +142,7 @@ nav:
       - Version compatibility: reference/version-compatibility/index.md
       - Algorithm definition reference: reference/algorithm-definition/index.md
       - Generated transformer backends: reference/generated-transformer-backends/index.md
+      - ONNX scoring: reference/onnx/index.md
       - FAQ: reference/faq/index.md
       - Troubleshooting: reference/troubleshooting/index.md
       - Project internals:
@@ -144,6 +155,7 @@ nav:
           - GZIP support: design/gzip-support/index.md
       - Migrations:
           - Overview: migrations/index.md
+          - v11 → v12: migrations/v11-to-v12/index.md
           - Ranking action IDs: migrations/ranking-action-ids/index.md
           - v9 → v10: migrations/v9-to-v10/index.md
 

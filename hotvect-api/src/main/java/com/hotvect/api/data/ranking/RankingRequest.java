@@ -3,6 +3,7 @@ package com.hotvect.api.data.ranking;
 import com.hotvect.api.data.AvailableAction;
 import com.hotvect.api.data.Request;
 
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -27,6 +28,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 public class RankingRequest<SHARED, ACTION> implements Request<SHARED> {
     private final String exampleId;
     private final SHARED shared;
+    private final Instant occurredAt;
     private final Map<String, Object> additionalProperties;
     @Deprecated
     private final List<ACTION> actions;
@@ -71,9 +73,20 @@ public class RankingRequest<SHARED, ACTION> implements Request<SHARED> {
             Collection<AvailableAction<ACTION>> availableActions,
             Map<String, Object> additionalProperties
     ) {
+        this(exampleId, shared, availableActions, additionalProperties, null);
+    }
+
+    RankingRequest(
+            String exampleId,
+            SHARED shared,
+            Collection<AvailableAction<ACTION>> availableActions,
+            Map<String, Object> additionalProperties,
+            Instant occurredAt
+    ) {
         checkArgument(exampleId != null && !exampleId.isBlank(), "exampleId cannot be null or blank");
         this.exampleId = exampleId;
         this.shared = shared;
+        this.occurredAt = occurredAt;
         this.additionalProperties = Objects.requireNonNull(
                 additionalProperties,
                 "additionalProperties cannot be null"
@@ -105,11 +118,22 @@ public class RankingRequest<SHARED, ACTION> implements Request<SHARED> {
             List<AvailableAction<ACTION>> availableActions,
             Map<String, Object> additionalProperties
     ) {
+        return ofAvailableActions(exampleId, shared, availableActions, additionalProperties, null);
+    }
+
+    public static <SHARED, ACTION> RankingRequest<SHARED, ACTION> ofAvailableActions(
+            String exampleId,
+            SHARED shared,
+            List<AvailableAction<ACTION>> availableActions,
+            Map<String, Object> additionalProperties,
+            Instant occurredAt
+    ) {
         return new RankingRequest<>(
                 exampleId,
                 shared,
                 (Collection<AvailableAction<ACTION>>) availableActions,
-                additionalProperties
+                additionalProperties,
+                occurredAt
         );
     }
 
@@ -119,6 +143,11 @@ public class RankingRequest<SHARED, ACTION> implements Request<SHARED> {
 
     public SHARED shared() {
         return shared;
+    }
+
+    @Override
+    public Instant occurredAt() {
+        return occurredAt;
     }
 
     public Map<String, Object> additionalProperties() {
@@ -174,13 +203,14 @@ public class RankingRequest<SHARED, ACTION> implements Request<SHARED> {
         RankingRequest<?, ?> that = (RankingRequest<?, ?>) o;
         return Objects.equals(exampleId, that.exampleId) &&
                Objects.equals(shared, that.shared) &&
+               Objects.equals(occurredAt, that.occurredAt) &&
                Objects.equals(additionalProperties, that.additionalProperties) &&
                Objects.equals(availableActions, that.availableActions);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(exampleId, shared, additionalProperties, availableActions);
+        return Objects.hash(exampleId, shared, occurredAt, additionalProperties, availableActions);
     }
 
     @Override
@@ -188,6 +218,7 @@ public class RankingRequest<SHARED, ACTION> implements Request<SHARED> {
         return "RankingRequest{" +
                 "exampleId='" + exampleId + '\'' +
                 ", shared=" + shared +
+                ", occurredAt=" + occurredAt +
                 ", additionalProperties=" + additionalProperties +
                 ", availableActions=" + availableActions +
                 '}';

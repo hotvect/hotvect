@@ -32,34 +32,51 @@ publish JAR
   → promote it or connect it to a variant
 ```
 
-Creating an algorithm requires an immutable absolute JAR location and training-image name. Creating a parameter
-requires a globally unique parameter ID, an existing algorithm name/version, and an immutable `absolute_s3_path`.
-Neither API uploads or verifies the artifact bytes.
+Creating an algorithm requires an immutable absolute JAR location and a parameter mode: `REQUIRED` for trained or
+generated state, `NONE` for code-only algorithms. The deprecated training-image field is optional; v12 takes
+`training_container` from the algorithm definition. Creating a parameter requires a globally unique parameter ID,
+an existing `REQUIRED` algorithm name/version, an immutable `absolute_s3_path`, and an explicit aware
+`training_cutoff_time`. Neither API uploads or verifies the artifact bytes.
 
 The algorithm state machine is intentionally small:
 
 | From | To | Condition |
 | --- | --- | --- |
 | creation | `NEW` | The algorithm record was accepted. |
-| `NEW` | `ACTIVE` | At least one parameter record exists. |
+| `NEW` | `ACTIVE` | At least one parameter record exists, or the mode is `NONE`. |
 | `ACTIVE` | `INACTIVE` | No active variant uses the algorithm. |
-| `INACTIVE` | `ACTIVE` | At least one parameter record exists. |
+| `INACTIVE` | `ACTIVE` | At least one parameter record exists, or the mode is `NONE`. |
 
-Activation fails unless at least one parameter record exists. Deactivation fails while any non-terminated variant
+Activation of a `REQUIRED` algorithm fails unless at least one parameter record exists. `NONE` algorithms skip
+parameter production and reject parameter registration. Deactivation fails while any non-terminated variant
 references that algorithm. Repeating the current state is not a valid transition.
 
 ## Understand “latest parameter”
 
 Variants reference an algorithm name and version, not a pinned parameter ID. The serving snapshot resolves the latest
-parameter for that algorithm by creation time, using parameter ID as the tie-break.
+parameter for that algorithm: the greatest `training_cutoff_time`, then the greatest
+parameter ID in bytewise lexical order (EMS 15.1.0 or later). V12 artifacts provide the cutoff; existing v10/v11
+writers may omit it only for `YYYY-MM-DD-<8 lowercase hex characters>` IDs. EMS infers the following midnight UTC
+and always stores a cutoff. Other IDs require an explicit cutoff; registration time is never substituted.
 
-This has an important operational consequence:
+Registration history remains newest `created_at` first, and `minCreatedAt` filters that registration time. Use the
+latest-parameter endpoint for serving selection. With the 15.2.0 revision catalogue, a registration also
+records `artifact_type`. A `snapshot` is complete at its cutoff. A `patch` declares the strictly earlier
+`base_training_cutoff_time` it advances. Independent producers can register patches out of order. Serving a
+selected patch requires a connected chain back to a snapshot or an already loaded state.
+
+The Hotvect scheduler checks each published parameter by ID before registering it. An existing record satisfies
+the operation when the algorithm name/version, artifact path, cutoff, artifact kind and patch base all match.
+A mismatched record fails the operation. A 404 permits a create, and other read errors propagate. This lets
+a later tick recognize a successful registration after an interrupted run. EMS returns HTTP 409 when a
+create reuses an ID for a different artifact. See
+[Incremental shared state](../../whats-new/incremental-parameter-state/index.md).
 
 !!! warning "Parameter registration changes serving selection"
 
-    Registering a newer parameter record changes the resolved runtime for every active default or experiment variant
-    that references that algorithm version after each online client successfully refreshes. No variant update is
-    required.
+    Registering a parameter with a newer `training_cutoff_time` changes the resolved runtime for every active default or
+    experiment variant that references that algorithm version after each online client successfully refreshes. No
+    variant update is required.
 
 Publish and verify the parameter ZIP before registration, then read the algorithm and affected slot snapshots back.
 Use a new algorithm version when a parameter change must not affect all variants that share the existing version.
@@ -70,7 +87,7 @@ Slot creation requires:
 
 - a name containing lowercase letters, digits, and hyphens;
 - between 1 and 100 shards;
-- an `ACTIVE` algorithm with at least one parameter.
+- an `ACTIVE` algorithm, with at least one parameter when its mode is `REQUIRED`.
 
 The transaction creates the slot, its initial active salt, numbered shards starting at 1, and a default variant for
 the supplied algorithm. There is no general slot resize operation. The online refresher also treats the shard count

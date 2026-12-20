@@ -18,6 +18,19 @@ def require_s3_uri(uri: str) -> tuple[str, str]:
     return parsed.netloc, parsed.path.lstrip("/")
 
 
+def is_s3_not_found(error: Any) -> bool:
+    """Whether a botocore ClientError reports a missing S3 object."""
+    return error.response["Error"]["Code"] in {"NoSuchKey", "404", "NotFound"}
+
+
+def s3_prefixes_overlap(first: str, second: str) -> bool:
+    """Whether one S3 prefix contains the other."""
+    first_bucket, first_key = require_s3_uri(first)
+    second_bucket, second_key = require_s3_uri(second)
+    first_key, second_key = first_key.rstrip("/") + "/", second_key.rstrip("/") + "/"
+    return first_bucket == second_bucket and (first_key.startswith(second_key) or second_key.startswith(first_key))
+
+
 def join_s3_uri(base_uri: str, *parts: str) -> str:
     bucket, key = require_s3_uri(base_uri)
     suffix_parts = [part.strip("/") for part in parts if part and part.strip("/")]

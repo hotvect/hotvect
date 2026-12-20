@@ -15,7 +15,9 @@
   },
   "number_of_training_days": 2,
   "training_lag_days": 1,
-  "training_command": "catboost_train --algorithm_definition_path {{ algorithm_definition_path }} --algorithm_jar_path {{ algorithm_jar_path }} --encoded_data_file_path {{ encoded_data_file_path }} --encoded_schema_description_file_path {{ encoded_schema_description_file_path }} --scratch_dir {{ scratch_dir }} --parameter_output_path {{ parameter_output_path }}",
+  "training": {
+    "command": "catboost_train --algorithm_definition_path {{ algorithm_definition_path }} --algorithm_jar_path {{ algorithm_jar_path }} --encoded_data_file_path {{ encoded_data_file_path }} --encoded_schema_description_file_path {{ encoded_schema_description_file_path }} --scratch_dir {{ scratch_dir }} --parameter_output_path {{ parameter_output_path }}"
+  },
   "algorithm_parameters": {
     "task_type": "classification",
     "parallel_batch_scoring": false

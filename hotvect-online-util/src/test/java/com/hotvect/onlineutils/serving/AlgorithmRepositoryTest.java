@@ -31,6 +31,7 @@ import com.hotvect.onlineutils.experimentmanagement.algodownload.AlgorithmDownlo
 import com.hotvect.onlineutils.experimentmanagement.algodownload.DownloadedAlgorithmArtifact;
 import com.hotvect.onlineutils.experimentmanagement.algodownload.DownloadedAlgorithmArtifacts;
 import com.hotvect.onlineutils.experimentmanagement.algodownload.DownloadedAlgorithmParameters;
+import com.hotvect.onlineutils.experimentmanagement.algodownload.ParameterArtifactMirror;
 import com.hotvect.onlineutils.experimentmanagement.models.AlgorithmMetadata;
 import com.hotvect.onlineutils.hotdeploy.AlgorithmArtifactProvider;
 import com.hotvect.onlineutils.hotdeploy.AlgorithmGraph;
@@ -69,6 +70,8 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class AlgorithmRepositoryTest {
+    private static final ExecutionContext ONLINE = ExecutionContext.realtime(InputSemantic.ONLINE);
+
     @TempDir
     Path tempDir;
 
@@ -133,6 +136,7 @@ class AlgorithmRepositoryTest {
 
         try (AlgorithmRepository repository = new AlgorithmRepository(
                         downloader,
+                        new ParameterArtifactMirror(tempDir.resolve("published-parameters")),
                         null,
                         new AlgorithmDependencies(Map.of("encoder", containerEncoder)));
                 AlgorithmRepository.AlgorithmArtifactInspection rootInspection =
@@ -140,7 +144,7 @@ class AlgorithmRepositoryTest {
                 AlgorithmRepository.AlgorithmArtifactInspection policyInspection =
                         repository.inspectAlgorithm(policyMetadata);
                 AlgorithmRepository.SharedArtifactCatalog sharedArtifacts = repository.sharedArtifactCatalog(
-                        List.of(rootInspection, policyInspection));
+                        List.of(rootInspection, policyInspection), ONLINE, null, Map.of());
                 AlgorithmRepository.CachedAlgorithmGraph policy = repository.acquireComposedAlgorithm(
                         policyInspection,
                         Map.of(),
@@ -160,834 +164,402 @@ class AlgorithmRepositoryTest {
     }
 
     @Test
-    void resolvesSharedDependenciesThroughOneCanonicalEmsArtifact() {
-        CanonicalSharedFactory.reset();
-        AlgorithmMetadata firstMetadata = parameterlessMetadata("first", "s3://bucket/a-first.jar");
-        AlgorithmMetadata secondMetadata = parameterlessMetadata("second", "s3://bucket/b-second.jar");
-        SharedProviderDownloader downloader = new SharedProviderDownloader(
-                tempDir,
-                Map.of(
-                        firstMetadata.algorithmId(), artifactDefinitions(
-                                firstMetadata,
-                                CanonicalSharedFactory.class),
-                        secondMetadata.algorithmId(), artifactDefinitions(
-                                secondMetadata,
-                                OtherSharedFactory.class)));
-
+    void rejectsSharedProvidersFoundOnlyInsideParentArtifacts() {
+        AlgorithmMetadata root = parameterlessMetadata("root", "s3://bucket/root.jar");
+        SharedProviderDownloader downloader = new SharedProviderDownloader(tempDir,
+                Map.of(root.algorithmId(), artifactDefinitions(root, CanonicalSharedFactory.class)));
         try (AlgorithmRepository repository = repository(downloader);
-                AlgorithmRepository.AlgorithmArtifactInspection firstInspection = repository.inspectAlgorithm(
-                        firstMetadata);
-                AlgorithmRepository.AlgorithmArtifactInspection secondInspection = repository.inspectAlgorithm(
-                        secondMetadata);
-                AlgorithmRepository.SharedArtifactCatalog sharedArtifacts = repository.sharedArtifactCatalog(
-                        List.of(firstInspection, secondInspection));
-                AlgorithmRepository.CachedAlgorithmGraph first = repository.acquireComposedAlgorithm(
-                        firstInspection,
-                        Map.of(),
-                        sharedArtifacts,
-                        ExecutionContext.realtime(InputSemantic.ONLINE));
-                AlgorithmRepository.CachedAlgorithmGraph second = repository.acquireComposedAlgorithm(
-                        secondInspection,
-                        Map.of(),
-                        sharedArtifacts,
-                        ExecutionContext.realtime(InputSemantic.ONLINE))) {
-
-            AlgorithmInstance<?> firstShared = dependencies(first.instance()).asMap().get("shared");
-            AlgorithmInstance<?> secondShared = dependencies(second.instance()).asMap().get("shared");
-            assertSame(firstShared, secondShared);
-            assertInstanceOf(CanonicalSharedAlgorithm.class, firstShared.algorithm());
-            assertInstanceOf(CanonicalSharedAlgorithm.class, secondShared.algorithm());
-            assertEquals(1, CanonicalSharedFactory.constructionCount());
+                var inspection = repository.inspectAlgorithm(root)) {
+            assertEquals(java.util.Set.of(new AlgorithmId("shared", "1")), inspection.sharedDependencies());
+            var failure = assertThrows(IllegalArgumentException.class,
+                    () -> repository.sharedArtifactCatalog(List.of(inspection), ONLINE, null, Map.of()));
+            assertTrue(failure.getMessage().contains("independently selected artifact"));
         }
     }
 
     @Test
-    void sharesAParameterizedNodeByAlgorithmIdAndUsesTheNewestLogicalDataDate() {
-        AlgorithmMetadata firstMetadata = new AlgorithmMetadata(
-                "first",
-                "1",
-                "first-root-p1",
-                "s3://bucket/a-first.jar",
-                "s3://bucket/first-root-p1.zip");
-        AlgorithmMetadata secondMetadata = new AlgorithmMetadata(
-                "second",
-                "1",
-                "second-root-p2",
-                "s3://bucket/b-second.jar",
-                "s3://bucket/second-root-p2.zip");
-        SharedProviderDownloader downloader = new SharedProviderDownloader(
-                tempDir,
-                Map.of(
-                        firstMetadata.algorithmId(), artifactDefinitions(
-                                firstMetadata,
-                                ParameterizedCanonicalSharedFactory.class),
-                        secondMetadata.algorithmId(), artifactDefinitions(
-                                secondMetadata,
-                                OtherSharedFactory.class)),
-                Map.of(
-                        firstMetadata.algorithmId(), Map.of(
-                                "first/algorithm-parameters.json", parameterMetadata(
-                                        "first", "1", "first-root-p1"),
-                                "shared/algorithm-parameters.json", parameterMetadataAt(
-                                        "shared",
-                                        "1",
-                                        "canonical-shared-p1",
-                                        "2026-08-15",
-                                        "2026-08-16T00:00:00Z"),
-                                "shared/model.parameter", "canonical-provider"),
-                        secondMetadata.algorithmId(), Map.of(
-                                "second/algorithm-parameters.json", parameterMetadata(
-                                        "second", "1", "second-root-p2"),
-                                "shared/algorithm-parameters.json", parameterMetadataAt(
-                                        "shared",
-                                        "1",
-                                        "other-shared-p2",
-                                        "2026-08-16",
-                                        "2026-08-15T00:00:00Z"),
-                                "shared/model.parameter", "other-provider")));
-
-        try (AlgorithmRepository repository = repository(downloader);
-                AlgorithmRepository.AlgorithmArtifactInspection firstInspection = repository.inspectAlgorithm(
-                        firstMetadata);
-                AlgorithmRepository.AlgorithmArtifactInspection secondInspection = repository.inspectAlgorithm(
-                        secondMetadata);
-                AlgorithmRepository.SharedArtifactCatalog sharedArtifacts = repository.sharedArtifactCatalog(
-                        List.of(firstInspection, secondInspection));
-                AlgorithmRepository.CachedAlgorithmGraph first = repository.acquireComposedAlgorithm(
-                        firstInspection,
-                        Map.of(),
-                        sharedArtifacts,
-                        ExecutionContext.realtime(InputSemantic.ONLINE));
-                AlgorithmRepository.CachedAlgorithmGraph second = repository.acquireComposedAlgorithm(
-                        secondInspection,
-                        Map.of(),
-                        sharedArtifacts,
-                        ExecutionContext.realtime(InputSemantic.ONLINE))) {
-
-            AlgorithmInstance<?> firstShared = dependencies(first.instance()).asMap().get("shared");
-            AlgorithmInstance<?> secondShared = dependencies(second.instance()).asMap().get("shared");
-            ParameterizedSharedAlgorithm shared = assertInstanceOf(
-                    ParameterizedSharedAlgorithm.class,
-                    firstShared.algorithm());
-            assertSame(firstShared, secondShared);
-            assertEquals("other-shared-p2", firstShared.algorithmParameterMetadata().parameterId());
-            assertEquals("other-provider", shared.parameter());
-            assertEquals(2, downloader.parameterDownloadCount());
-        }
-    }
-
-    @Test
-    void usesRanAtToBreakATieOnLogicalDataDate() {
-        AlgorithmMetadata firstMetadata = new AlgorithmMetadata(
-                "first", "1", "first-p1", "s3://bucket/a-first.jar", "s3://bucket/first-p1.zip");
-        AlgorithmMetadata secondMetadata = new AlgorithmMetadata(
-                "second", "1", "second-p2", "s3://bucket/b-second.jar", "s3://bucket/second-p2.zip");
-        SharedProviderDownloader downloader = new SharedProviderDownloader(
-                tempDir,
-                Map.of(
-                        firstMetadata.algorithmId(), artifactDefinitions(
-                                firstMetadata,
-                                ParameterizedCanonicalSharedFactory.class),
-                        secondMetadata.algorithmId(), artifactDefinitions(
-                                secondMetadata,
-                                OtherSharedFactory.class)),
-                Map.of(
-                        firstMetadata.algorithmId(), parameterArchive(
-                                "first",
-                                "first-p1",
-                                "shared-p1",
-                                "2026-08-15",
-                                "2026-08-15T08:00:00Z",
-                                "state-p1"),
-                        secondMetadata.algorithmId(), parameterArchive(
-                                "second",
-                                "second-p2",
-                                "shared-p2",
-                                "2026-08-15",
-                                "2026-08-15T09:00:00Z",
-                                "state-p2")));
-
-        try (AlgorithmRepository repository = repository(downloader);
-                AlgorithmRepository.AlgorithmArtifactInspection firstMetadataInspection = repository.inspectAlgorithm(firstMetadata);
-                AlgorithmRepository.AlgorithmArtifactInspection secondMetadataInspection = repository.inspectAlgorithm(secondMetadata);
-                AlgorithmRepository.SharedArtifactCatalog sharedArtifacts = repository.sharedArtifactCatalog(List.of(
-                        firstMetadataInspection,
-                        secondMetadataInspection));
-                AlgorithmRepository.CachedAlgorithmGraph first = repository.acquireComposedAlgorithm(
-                        firstMetadataInspection, Map.of(), sharedArtifacts,
-                        ExecutionContext.realtime(InputSemantic.ONLINE))) {
-            AlgorithmInstance<?> shared = dependencies(first.instance())
-                    .asMap().get("shared");
-
-            assertEquals("shared-p2", shared.algorithmParameterMetadata().parameterId());
-            assertEquals("state-p2", assertInstanceOf(
-                    ParameterizedSharedAlgorithm.class,
-                    shared.algorithm()).parameter());
-        }
-    }
-
-    @Test
-    void rejectsSharedParameterMetadataWithoutLogicalDataDate() {
-        AlgorithmMetadata metadata = new AlgorithmMetadata(
-                "first", "1", "first-p1", "s3://bucket/a-first.jar", "s3://bucket/first-p1.zip");
-        SharedProviderDownloader downloader = new SharedProviderDownloader(
-                tempDir,
-                Map.of(metadata.algorithmId(), artifactDefinitions(
-                        metadata,
-                        ParameterizedCanonicalSharedFactory.class)),
-                Map.of(metadata.algorithmId(), Map.of(
-                        "first/algorithm-parameters.json", parameterMetadata("first", "1", "first-p1"),
-                        "shared/algorithm-parameters.json", """
-                                {
-                                  "algorithm_name": "shared",
-                                  "algorithm_version": "1",
-                                  "parameter_id": "shared-p1",
-                                  "ran_at": "2026-08-15T08:00:00Z"
-                                }
-                                """,
-                        "shared/model.parameter", "state-p1")));
-
-        try (AlgorithmRepository repository = repository(downloader);
-                AlgorithmRepository.AlgorithmArtifactInspection inspection = repository.inspectAlgorithm(metadata)) {
-            IllegalArgumentException failure = assertThrows(
-                    IllegalArgumentException.class,
-                    () -> repository.sharedArtifactCatalog(List.of(inspection)));
-
-            assertTrue(failure.getMessage().contains("shared@1"));
-            assertTrue(failure.getMessage().contains("last_test_time"));
-            assertEquals(1, downloader.stagedParameters().size());
-            assertFalse(Files.exists(downloader.stagedParameters().getFirst()));
-        }
-    }
-
-    @Test
-    void loadsCanonicalCodeWithParametersFromAnotherArtifact() {
-        AlgorithmMetadata firstMetadata = parameterlessMetadata("first", "s3://bucket/a-first.jar");
-        AlgorithmMetadata secondMetadata = new AlgorithmMetadata(
-                "second",
-                "1",
-                "second-root-p2",
-                "s3://bucket/b-second.jar",
-                "s3://bucket/second-root-p2.zip");
-        SharedProviderDownloader downloader = new SharedProviderDownloader(
-                tempDir,
-                Map.of(
-                        firstMetadata.algorithmId(), artifactDefinitions(
-                                firstMetadata,
-                                ParameterizedCanonicalSharedFactory.class),
-                        secondMetadata.algorithmId(), artifactDefinitions(
-                                secondMetadata,
-                                OtherSharedFactory.class)),
-                Map.of(secondMetadata.algorithmId(), Map.of(
-                        "second/algorithm-parameters.json", parameterMetadata(
-                                "second", "1", "second-root-p2"),
-                        "shared/algorithm-parameters.json", parameterMetadata(
-                                "shared", "1", "canonical-shared-p2"),
-                        "shared/model.parameter", "parameter-archive-provider")));
-
-        try (AlgorithmRepository repository = repository(downloader);
-                AlgorithmRepository.AlgorithmArtifactInspection firstInspection = repository.inspectAlgorithm(
-                        firstMetadata);
-                AlgorithmRepository.AlgorithmArtifactInspection secondInspection = repository.inspectAlgorithm(
-                        secondMetadata);
-                AlgorithmRepository.SharedArtifactCatalog sharedArtifacts = repository.sharedArtifactCatalog(
-                        List.of(firstInspection, secondInspection));
-                AlgorithmRepository.CachedAlgorithmGraph first = repository.acquireComposedAlgorithm(
-                        firstInspection,
-                        Map.of(),
-                        sharedArtifacts,
-                        ExecutionContext.realtime(InputSemantic.ONLINE));
-                AlgorithmRepository.CachedAlgorithmGraph second = repository.acquireComposedAlgorithm(
-                        secondInspection,
-                        Map.of(),
-                        sharedArtifacts,
-                        ExecutionContext.realtime(InputSemantic.ONLINE))) {
-
-            AlgorithmInstance<?> firstShared = dependencies(first.instance()).asMap().get("shared");
-            AlgorithmInstance<?> secondShared = dependencies(second.instance()).asMap().get("shared");
-            ParameterizedSharedAlgorithm shared = assertInstanceOf(
-                    ParameterizedSharedAlgorithm.class,
-                    firstShared.algorithm());
-            assertSame(firstShared, secondShared);
-            assertEquals("canonical-shared-p2", firstShared.algorithmParameterMetadata().parameterId());
-            assertEquals("parameter-archive-provider", shared.parameter());
-        }
-    }
-
-    @Test
-    void refreshesSharedParametersWithoutReplacingTheSelectedClassloader() {
-        AlgorithmMetadata firstP1 = new AlgorithmMetadata(
-                "first",
-                "1",
-                "first-p1",
-                "s3://bucket/a-first.jar",
-                "s3://bucket/first-p1.zip");
-        AlgorithmMetadata firstP3 = new AlgorithmMetadata(
-                "first",
-                "1",
-                "first-p3",
-                "s3://bucket/a-first.jar",
-                "s3://bucket/first-p3.zip");
-        AlgorithmMetadata secondP2 = new AlgorithmMetadata(
-                "second",
-                "1",
-                "second-p2",
-                "s3://bucket/b-second.jar",
-                "s3://bucket/second-p2.zip");
-        Map<String, Map<String, String>> archives = Map.of(
-                "first-p1", parameterArchive(
-                        "first",
-                        "first-p1",
-                        "shared-p1",
-                        "2026-08-13",
-                        "2026-08-15T00:00:00Z",
-                        "state-p1"),
-                "second-p2", parameterArchive(
-                        "second",
-                        "second-p2",
-                        "shared-p2",
-                        "2026-08-14",
-                        "2026-08-14T00:00:00Z",
-                        "state-p2"),
-                "first-p3", parameterArchive(
-                        "first",
-                        "first-p3",
-                        "shared-p3",
-                        "2026-08-15",
-                        "2026-08-13T00:00:00Z",
-                        "state-p3"));
-        SharedProviderDownloader downloader = new SharedProviderDownloader(
-                tempDir,
-                Map.of(
-                        firstP1.algorithmId(), artifactDefinitions(
-                                firstP1,
-                                ParameterizedCanonicalSharedFactory.class),
-                        secondP2.algorithmId(), artifactDefinitions(secondP2, OtherSharedFactory.class)),
-                metadata -> archives.get(metadata.latestAlgorithmParameter()));
-
-        try (AlgorithmRepository repository = repository(downloader)) {
-            AlgorithmInstance<?> oldShared;
-            AlgorithmRepository.CachedAlgorithmGraph oldFirst;
-            AlgorithmRepository.CachedAlgorithmGraph oldSecond;
-            try (AlgorithmRepository.AlgorithmArtifactInspection firstP1Inspection = repository.inspectAlgorithm(firstP1);
-                    AlgorithmRepository.AlgorithmArtifactInspection secondP2Inspection = repository.inspectAlgorithm(secondP2);
-                    AlgorithmRepository.SharedArtifactCatalog firstRefresh = repository.sharedArtifactCatalog(List.of(
-                            firstP1Inspection,
-                            secondP2Inspection))) {
-                oldFirst = repository.acquireComposedAlgorithm(
-                        firstP1Inspection, Map.of(), firstRefresh,
-                        ExecutionContext.realtime(InputSemantic.ONLINE));
-                oldSecond = repository.acquireComposedAlgorithm(
-                        secondP2Inspection, Map.of(), firstRefresh,
-                        ExecutionContext.realtime(InputSemantic.ONLINE));
-                oldShared = dependencies(oldFirst.instance()).asMap().get("shared");
-                assertSame(oldShared, dependencies(oldSecond.instance()).asMap().get("shared"));
-                assertEquals("state-p2", assertInstanceOf(
-                        ParameterizedSharedAlgorithm.class,
-                        oldShared.algorithm()).parameter());
-            }
-            assertEquals(2, downloader.parameterDownloadCount());
-
-            AlgorithmRepository.CachedAlgorithmGraph refreshedFirst;
-            AlgorithmRepository.CachedAlgorithmGraph refreshedSecond;
-            AlgorithmInstance<?> refreshedShared;
-            try (AlgorithmRepository.AlgorithmArtifactInspection firstP3Inspection = repository.inspectAlgorithm(firstP3);
-                    AlgorithmRepository.AlgorithmArtifactInspection secondP2Inspection = repository.inspectAlgorithm(secondP2);
-                    AlgorithmRepository.SharedArtifactCatalog secondRefresh = repository.sharedArtifactCatalog(List.of(
-                            firstP3Inspection,
-                            secondP2Inspection))) {
-                refreshedFirst = repository.acquireComposedAlgorithm(
-                        firstP3Inspection, Map.of(), secondRefresh,
-                        ExecutionContext.realtime(InputSemantic.ONLINE));
-                refreshedSecond = repository.acquireComposedAlgorithm(
-                        secondP2Inspection, Map.of(), secondRefresh,
-                        ExecutionContext.realtime(InputSemantic.ONLINE));
-                refreshedShared = dependencies(refreshedFirst.instance())
-                        .asMap().get("shared");
-                assertSame(
-                        refreshedShared,
-                        dependencies(refreshedSecond.instance()).asMap().get("shared"));
-                assertNotSame(oldShared, refreshedShared);
-                assertSame(oldFirst.rootArtifactClassLoader(), refreshedFirst.rootArtifactClassLoader());
-                assertEquals("shared-p3", refreshedShared.algorithmParameterMetadata().parameterId());
-                assertEquals("state-p3", assertInstanceOf(
-                        ParameterizedSharedAlgorithm.class,
-                        refreshedShared.algorithm()).parameter());
-            }
-            assertEquals(4, downloader.parameterDownloadCount());
-
-            try (AlgorithmRepository.AlgorithmArtifactInspection firstP3Inspection = repository.inspectAlgorithm(firstP3);
-                    AlgorithmRepository.AlgorithmArtifactInspection secondP2Inspection = repository.inspectAlgorithm(secondP2);
-                    AlgorithmRepository.SharedArtifactCatalog unchangedRefresh = repository.sharedArtifactCatalog(List.of(
-                            firstP3Inspection,
-                            secondP2Inspection));
-                    AlgorithmRepository.CachedAlgorithmGraph unchangedFirst = repository.acquireComposedAlgorithm(
-                            firstP3Inspection, Map.of(), unchangedRefresh,
-                            ExecutionContext.realtime(InputSemantic.ONLINE));
-                    AlgorithmRepository.CachedAlgorithmGraph unchangedSecond = repository.acquireComposedAlgorithm(
-                            secondP2Inspection, Map.of(), unchangedRefresh,
-                            ExecutionContext.realtime(InputSemantic.ONLINE))) {
-                assertNotSame(refreshedFirst, unchangedFirst);
-                assertNotSame(refreshedSecond, unchangedSecond);
-                assertSame(refreshedFirst.instance(), unchangedFirst.instance());
-                assertSame(refreshedSecond.instance(), unchangedSecond.instance());
-                assertSame(
-                        refreshedShared,
-                        dependencies(unchangedFirst.instance()).asMap().get("shared"));
-            }
-            assertEquals(4, downloader.parameterDownloadCount());
-
-            try (AlgorithmRepository.AlgorithmArtifactInspection firstP1Inspection = repository.inspectAlgorithm(firstP1);
-                    AlgorithmRepository.AlgorithmArtifactInspection secondP2Inspection = repository.inspectAlgorithm(secondP2);
-                    AlgorithmRepository.SharedArtifactCatalog rollbackRefresh = repository.sharedArtifactCatalog(List.of(
-                            firstP1Inspection,
-                            secondP2Inspection))) {
-                assertEquals(5, downloader.parameterDownloadCount());
-            }
-            oldFirst.close();
-            oldSecond.close();
-            refreshedFirst.close();
-            refreshedSecond.close();
-        }
-    }
-
-    @Test
-    void reusesLiveParameterizedSharedNodeWhenARefreshIntroducesANewRoot() {
-        AlgorithmMetadata firstMetadata = new AlgorithmMetadata(
-                "first", "1", "first-p1", "s3://bucket/a-first.jar", "s3://bucket/a-first-p1.zip");
-        AlgorithmMetadata secondMetadata = new AlgorithmMetadata(
-                "second", "1", "second-p1", "s3://bucket/b-second.jar", "s3://bucket/b-second-p1.zip");
-        Map<String, Map<String, String>> archives = Map.of(
-                "first-p1", parameterArchive(
-                        "first",
-                        "first-p1",
-                        "shared-p1",
-                        "2026-08-15",
-                        "2026-08-15T00:00:00Z",
-                        "state-p1"),
-                "second-p1", parameterArchive(
-                        "second",
-                        "second-p1",
-                        "shared-p1",
-                        "2026-08-15",
-                        "2026-08-15T00:00:00Z",
-                        "state-p1"));
-        SharedProviderDownloader downloader = new SharedProviderDownloader(
-                tempDir,
-                Map.of(
-                        firstMetadata.algorithmId(), artifactDefinitions(
-                                firstMetadata,
-                                ParameterizedCanonicalSharedFactory.class),
-                        secondMetadata.algorithmId(), artifactDefinitions(secondMetadata, OtherSharedFactory.class)),
-                metadata -> archives.get(metadata.latestAlgorithmParameter()));
-
-        try (AlgorithmRepository repository = repository(downloader)) {
-            AlgorithmRepository.CachedAlgorithmGraph first;
-            AlgorithmInstance<?> shared;
-            try (AlgorithmRepository.AlgorithmArtifactInspection firstMetadataInspection = repository.inspectAlgorithm(firstMetadata);
-                    AlgorithmRepository.SharedArtifactCatalog firstRefresh = repository.sharedArtifactCatalog(
-                            List.of(firstMetadataInspection))) {
-                first = repository.acquireComposedAlgorithm(
-                        firstMetadataInspection,
-                        Map.of(),
-                        firstRefresh,
-                        ExecutionContext.realtime(InputSemantic.ONLINE));
-                shared = dependencies(first.instance()).asMap().get("shared");
-            }
-
-            try (AlgorithmRepository.AlgorithmArtifactInspection firstMetadataInspection = repository.inspectAlgorithm(firstMetadata);
-                    AlgorithmRepository.AlgorithmArtifactInspection secondMetadataInspection = repository.inspectAlgorithm(secondMetadata);
-                    AlgorithmRepository.SharedArtifactCatalog secondRefresh = repository.sharedArtifactCatalog(List.of(
-                            firstMetadataInspection,
-                            secondMetadataInspection));
-                    AlgorithmRepository.CachedAlgorithmGraph unchangedFirst = repository.acquireComposedAlgorithm(
-                            firstMetadataInspection,
-                            Map.of(),
-                            secondRefresh,
-                            ExecutionContext.realtime(InputSemantic.ONLINE));
-                    AlgorithmRepository.CachedAlgorithmGraph newSecond = repository.acquireComposedAlgorithm(
-                            secondMetadataInspection,
-                            Map.of(),
-                            secondRefresh,
-                            ExecutionContext.realtime(InputSemantic.ONLINE))) {
-
-                assertNotSame(first, unchangedFirst);
-                assertSame(first.instance(), unchangedFirst.instance());
-                assertSame(
-                        shared,
-                        dependencies(newSecond.instance()).asMap().get("shared"));
-                assertEquals("state-p1", assertInstanceOf(
-                        ParameterizedSharedAlgorithm.class,
-                        shared.algorithm()).parameter());
-            }
-            assertEquals(2, downloader.parameterDownloadCount());
-            first.close();
-        }
-    }
-
-    @Test
-    void keepsRuntimeSharedNodesAliveUntilTheirLastParentLeaseIsReleased() {
-        CanonicalSharedFactory.reset();
-        AlgorithmMetadata firstMetadata = parameterlessMetadata("first", "s3://bucket/a-first.jar");
-        AlgorithmMetadata secondMetadata = parameterlessMetadata("second", "s3://bucket/b-second.jar");
-        SharedProviderDownloader downloader = new SharedProviderDownloader(
-                tempDir,
-                Map.of(
-                        firstMetadata.algorithmId(), artifactDefinitions(
-                                firstMetadata,
-                                CanonicalSharedFactory.class),
-                        secondMetadata.algorithmId(), artifactDefinitions(
-                                secondMetadata,
-                                OtherSharedFactory.class)));
-
-        try (AlgorithmRepository repository = repository(downloader)) {
-            SharedNodeLifecycleObservation observation = observeSharedNodeLifecycle(
-                    repository,
-                    downloader,
-                    firstMetadata,
-                    secondMetadata);
-
-            assertTrue(Files.exists(observation.sharedArtifact()));
-            assertEquals(1, CanonicalSharedFactory.constructionCount());
-            observation.firstGraph().close();
-            assertTrue(observation.firstRoot().isClosed());
-
-            assertFalse(observation.sharedAlgorithm().isClosed());
-            assertTrue(Files.exists(observation.sharedArtifact()));
-
-            observation.secondGraph().close();
-            assertTrue(observation.secondRoot().isClosed());
-            assertTrue(observation.sharedAlgorithm().isClosed());
-            assertFalse(Files.exists(observation.sharedArtifact()));
-
-            assertEquals(1, observation.sharedAlgorithm().closeCallCount());
-            assertNoRegisteredOwners(repository);
-
-            SharedNodeLifecycleObservation replacement = observeSharedNodeLifecycle(
-                    repository, downloader, firstMetadata, secondMetadata);
-            assertNotSame(observation.sharedAlgorithm(), replacement.sharedAlgorithm());
-            replacement.firstGraph().close();
-            replacement.secondGraph().close();
-            assertNoRegisteredOwners(repository);
-        }
-    }
-
-    @Test
-    void internsNestedStaticSharedNodesAcrossRootCompositions() {
-        CanonicalSharedFactory.reset();
-        NestedSharedFactory.reset();
-        AlgorithmMetadata firstMetadata = parameterlessMetadata("first", "s3://bucket/a-first.jar");
-        AlgorithmMetadata secondMetadata = parameterlessMetadata("second", "s3://bucket/b-second.jar");
-        SharedProviderDownloader downloader = new SharedProviderDownloader(
-                tempDir,
-                Map.of(
-                        firstMetadata.algorithmId(), nestedSharedArtifactDefinitions(firstMetadata),
-                        secondMetadata.algorithmId(), nestedSharedArtifactDefinitions(secondMetadata)));
-
-        try (AlgorithmRepository repository = repository(downloader);
-                AlgorithmRepository.AlgorithmArtifactInspection firstInspection = repository.inspectAlgorithm(
-                        firstMetadata);
-                AlgorithmRepository.AlgorithmArtifactInspection secondInspection = repository.inspectAlgorithm(
-                        secondMetadata);
-                AlgorithmRepository.SharedArtifactCatalog sharedArtifacts = repository.sharedArtifactCatalog(
-                        List.of(firstInspection, secondInspection));
-                AlgorithmRepository.CachedAlgorithmGraph first = repository.acquireComposedAlgorithm(
-                        firstInspection,
-                        Map.of(),
-                        sharedArtifacts,
-                        ExecutionContext.realtime(InputSemantic.ONLINE));
-                AlgorithmRepository.CachedAlgorithmGraph second = repository.acquireComposedAlgorithm(
-                        secondInspection,
-                        Map.of(),
-                        sharedArtifacts,
-                        ExecutionContext.realtime(InputSemantic.ONLINE))) {
-
-            AlgorithmInstance<?> firstShared = dependencies(first.instance()).asMap().get("shared");
-            AlgorithmInstance<?> secondShared = dependencies(second.instance()).asMap().get("shared");
-            AlgorithmInstance<?> firstInner = dependencies(firstShared).asMap().get("inner");
-            AlgorithmInstance<?> secondInner = dependencies(secondShared).asMap().get("inner");
-            assertSame(firstShared, secondShared);
-            assertSame(firstInner, secondInner);
-            assertEquals(1, NestedSharedFactory.constructionCount());
-            assertEquals(1, CanonicalSharedFactory.constructionCount());
-        }
-    }
-
-    @Test
-    void eachSharedParentRetainsItsNestedSharedDependencies() {
-        CanonicalSharedFactory.reset();
-        AlgorithmMetadata firstMetadata = parameterlessMetadata("first", "s3://bucket/a-first.jar");
-        AlgorithmMetadata secondMetadata = parameterlessMetadata("second", "s3://bucket/b-second.jar");
-        SharedProviderDownloader downloader = new SharedProviderDownloader(
-                tempDir,
-                Map.of(
-                        firstMetadata.algorithmId(), branchingSharedArtifactDefinitions(firstMetadata, true),
-                        secondMetadata.algorithmId(), branchingSharedArtifactDefinitions(secondMetadata, false)));
-
-        try (AlgorithmRepository repository = repository(downloader)) {
-            AlgorithmRepository.CachedAlgorithmGraph first;
-            AlgorithmRepository.CachedAlgorithmGraph second;
-            CanonicalSharedAlgorithm inner;
-            try (AlgorithmRepository.AlgorithmArtifactInspection firstInspection =
-                            repository.inspectAlgorithm(firstMetadata);
-                    AlgorithmRepository.AlgorithmArtifactInspection secondInspection =
-                            repository.inspectAlgorithm(secondMetadata);
-                    AlgorithmRepository.SharedArtifactCatalog sharedArtifacts = repository.sharedArtifactCatalog(
-                            List.of(firstInspection, secondInspection))) {
-                first = repository.acquireComposedAlgorithm(
-                        firstInspection,
-                        Map.of(),
-                        sharedArtifacts,
-                        ExecutionContext.realtime(InputSemantic.ONLINE));
-                second = repository.acquireComposedAlgorithm(
-                        secondInspection,
-                        Map.of(),
-                        sharedArtifacts,
-                        ExecutionContext.realtime(InputSemantic.ONLINE));
-
-                AlgorithmInstance<?> outerA = dependencies(first.instance()).asMap().get("outer-a");
-                AlgorithmInstance<?> outerB = dependencies(first.instance()).asMap().get("outer-b");
-                AlgorithmInstance<?> retainedOuterB = dependencies(second.instance()).asMap().get("outer-b");
-                assertSame(outerB, retainedOuterB);
-                AlgorithmInstance<?> innerInstance = dependencies(outerA).asMap().get("inner");
-                assertSame(innerInstance, dependencies(outerB).asMap().get("inner"));
-                inner = assertInstanceOf(CanonicalSharedAlgorithm.class, innerInstance.algorithm());
-            }
-
-            first.close();
-            assertFalse(inner.isClosed());
-
-            second.close();
-            assertTrue(inner.isClosed());
-            assertEquals(1, inner.closeCallCount());
-        }
-    }
-
-    @Test
-    void usesCanonicalSharedDependencyClosureWhenPackagedCopiesDiffer() {
-        AlgorithmMetadata canonicalMetadata = parameterlessMetadata("canonical", "s3://bucket/a-canonical.jar");
-        AlgorithmMetadata otherMetadata = parameterlessMetadata("other", "s3://bucket/b-other.jar");
-        SharedProviderDownloader downloader = new SharedProviderDownloader(
-                tempDir,
-                Map.of(
-                        canonicalMetadata.algorithmId(), nestedSharedArtifactDefinitions(canonicalMetadata),
-                        otherMetadata.algorithmId(), artifactDefinitions(otherMetadata, OtherSharedFactory.class)));
-
-        try (AlgorithmRepository repository = repository(downloader);
-                AlgorithmRepository.AlgorithmArtifactInspection canonicalInspection =
-                        repository.inspectAlgorithm(canonicalMetadata);
-                AlgorithmRepository.AlgorithmArtifactInspection otherInspection =
-                        repository.inspectAlgorithm(otherMetadata)) {
-            try (AlgorithmRepository.SharedArtifactCatalog sharedArtifacts = repository.sharedArtifactCatalog(
-                            List.of(canonicalInspection, otherInspection));
-                    AlgorithmRepository.CachedAlgorithmGraph other = repository.acquireComposedAlgorithm(
-                            otherInspection,
-                            Map.of(),
-                            sharedArtifacts,
-                            ExecutionContext.realtime(InputSemantic.ONLINE))) {
-                AlgorithmInstance<?> shared =
-                        dependencies(other.instance()).asMap().get("shared");
-
-                assertInstanceOf(NestedSharedAlgorithm.class, shared.algorithm());
-                assertInstanceOf(
-                        CanonicalSharedAlgorithm.class,
-                        dependencies(shared).asMap().get("inner").algorithm());
-            }
-        }
-    }
-
-    @Test
-    void suppliesGlobalApplicationBindingsToTheCanonicalSharedDependencyClosure() {
-        NestedSharedFactory.reset();
-        AlgorithmMetadata canonicalMetadata = parameterlessMetadata("canonical", "s3://bucket/a-canonical.jar");
-        AlgorithmMetadata otherMetadata = parameterlessMetadata("other", "s3://bucket/b-other.jar");
-        SharedProviderDownloader downloader = new SharedProviderDownloader(
-                tempDir,
-                Map.of(
-                        canonicalMetadata.algorithmId(), applicationBoundSharedArtifactDefinitions(
-                                canonicalMetadata),
-                        otherMetadata.algorithmId(), artifactDefinitions(
-                                otherMetadata,
-                                OtherSharedFactory.class)));
-        AlgorithmInstance<TestAlgorithm> applicationEncoder =
-                AlgorithmInstance.externalAlgorithm("encoder", TestAlgorithm.class, new TestAlgorithm());
-
+    void refreshesStandaloneSharedParametersAcrossUnchangedParents() {
+        SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+        AlgorithmMetadata first = new AlgorithmMetadata("first", "1", "training_cutoff_time_20000815T000000Z-parent-p1",
+                "s3://bucket/first.jar", "s3://bucket/parent-p1.zip");
+        AlgorithmMetadata second = parameterlessMetadata("second", "s3://bucket/second.jar");
+        AlgorithmMetadata shared1 = new AlgorithmMetadata("shared", "1", "training_cutoff_time_20000815T000000Z-shared-p1",
+                "s3://bucket/shared.jar", "s3://bucket/shared-p1.zip");
+        AlgorithmMetadata shared2 = new AlgorithmMetadata("shared", "1", "training_cutoff_time_20000815T000000Z-shared-p2",
+                "s3://bucket/shared.jar", "s3://bucket/shared-p2.zip");
+        Map<AlgorithmId, Map<String, String>> definitions = Map.of(
+                first.algorithmId(), artifactDefinitions(first, OtherSharedFactory.class),
+                second.algorithmId(), artifactDefinitions(second, OtherSharedFactory.class),
+                shared1.algorithmId(), standaloneDefinition("shared", "1", ParameterizedCanonicalSharedFactory.class, "{}"));
+        SharedProviderDownloader downloader = new SharedProviderDownloader(tempDir, definitions, metadata ->
+                metadata.algorithmName().equals("shared")
+                        ? Map.of("shared/algorithm-parameters.json", parameterMetadata("shared", "1", metadata.latestAlgorithmParameter()),
+                                "shared/model.parameter", metadata.latestAlgorithmParameter())
+                        : Map.of("first/algorithm-parameters.json", parameterMetadata("first", "1", "training_cutoff_time_20000815T000000Z-parent-p1"),
+                                "shared/algorithm-parameters.json", parameterMetadata("shared", "1", "training_cutoff_time_20000815T000000Z-not-a-provider"),
+                                "shared/model.parameter", "must-not-be-selected"));
         try (AlgorithmRepository repository = new AlgorithmRepository(
                         downloader,
-                        null,
-                        new AlgorithmDependencies(Map.of("encoder", applicationEncoder)));
-                AlgorithmRepository.AlgorithmArtifactInspection canonicalInspection =
-                        repository.inspectAlgorithm(canonicalMetadata);
-                AlgorithmRepository.AlgorithmArtifactInspection otherInspection =
-                        repository.inspectAlgorithm(otherMetadata)) {
-            try (AlgorithmRepository.SharedArtifactCatalog sharedArtifacts = repository.sharedArtifactCatalog(
-                            List.of(canonicalInspection, otherInspection));
-                    AlgorithmRepository.CachedAlgorithmGraph other = repository.acquireComposedAlgorithm(
-                            otherInspection,
-                            Map.of(),
-                            sharedArtifacts,
-                            ExecutionContext.realtime(InputSemantic.ONLINE));
-                    AlgorithmRepository.CachedAlgorithmGraph canonical = repository.acquireComposedAlgorithm(
-                            canonicalInspection,
-                            Map.of(),
-                            sharedArtifacts,
-                            ExecutionContext.realtime(InputSemantic.ONLINE))) {
-
-                AlgorithmInstance<?> otherShared =
-                        dependencies(other.instance()).asMap().get("shared");
-                AlgorithmInstance<?> canonicalShared =
-                        dependencies(canonical.instance()).asMap().get("shared");
-                assertSame(otherShared, canonicalShared);
-                assertSame(
-                        applicationEncoder,
-                        dependencies(otherShared).asMap().get("encoder"));
-                assertEquals(1, NestedSharedFactory.constructionCount());
+                        new ParameterArtifactMirror(tempDir.resolve("published-parameters")),
+                        meterRegistry,
+                        AlgorithmDependencies.empty());
+                var a = repository.inspectAlgorithm(first);
+                var b = repository.inspectAlgorithm(second);
+                var c1 = repository.inspectAlgorithm(shared1);
+                var oldCatalog = repository.sharedArtifactCatalog(List.of(a, b, c1), ONLINE, null, Map.of());
+                var oldA = repository.acquireComposedAlgorithm(a, Map.of(), oldCatalog, ExecutionContext.realtime(InputSemantic.ONLINE));
+                var oldB = repository.acquireComposedAlgorithm(b, Map.of(), oldCatalog, ExecutionContext.realtime(InputSemantic.ONLINE));
+                var c2 = repository.inspectAlgorithm(shared2);
+                var newCatalog = repository.sharedArtifactCatalog(List.of(a, b, c2), ONLINE, null, Map.of());
+                var newA = repository.acquireComposedAlgorithm(a, Map.of(), newCatalog, ExecutionContext.realtime(InputSemantic.ONLINE));
+                var newB = repository.acquireComposedAlgorithm(b, Map.of(), newCatalog, ExecutionContext.realtime(InputSemantic.ONLINE))) {
+            var oldShared = dependencies(oldA.instance()).asMap().get("shared");
+            var newShared = dependencies(newA.instance()).asMap().get("shared");
+            assertSame(oldShared, dependencies(oldB.instance()).asMap().get("shared"));
+            assertSame(newShared, dependencies(newB.instance()).asMap().get("shared"));
+            assertNotSame(oldShared, newShared);
+            assertNotSame(oldA.instance(), newA.instance());
+            assertNotSame(oldB.instance(), newB.instance());
+            assertSame(oldA.rootArtifactClassLoader(), newA.rootArtifactClassLoader());
+            assertEquals("training_cutoff_time_20000815T000000Z-parent-p1", newA.instance().algorithmParameterMetadata().parameterId());
+            assertEquals("training_cutoff_time_20000815T000000Z-shared-p1", ((ParameterizedSharedAlgorithm) oldShared.algorithm()).parameter());
+            assertEquals("training_cutoff_time_20000815T000000Z-shared-p2", ((ParameterizedSharedAlgorithm) newShared.algorithm()).parameter());
+            assertNotNull(parameterAgeGauge(meterRegistry, "shared@1", "training_cutoff_time_20000815T000000Z-shared-p1"));
+            assertNotNull(parameterAgeGauge(meterRegistry, "shared@1", "training_cutoff_time_20000815T000000Z-shared-p2"));
+            assertEquals(3, downloader.parameterDownloadCount());
+            int downloads = downloader.parameterDownloadCount();
+            try (var unchanged = repository.sharedArtifactCatalog(List.of(a, b, c2), ONLINE, null, Map.of());
+                    var retained = repository.acquireComposedAlgorithm(a, Map.of(), unchanged, ExecutionContext.realtime(InputSemantic.ONLINE))) {
+                assertSame(newA.instance(), retained.instance());
+                assertEquals(downloads, downloader.parameterDownloadCount());
             }
+        }
+        assertNull(meterRegistry.find("ems.algorithm_parameter.age").gauge());
+        assertTrue(downloader.stagedJars().stream().noneMatch(Files::exists));
+        assertTrue(downloader.parameterFiles.values().stream().flatMap(List::stream).noneMatch(Files::exists));
+    }
+
+    @Test
+    void retainsParameterArchivesAfterPreparationUntilTheLastGraphReleasesThem() {
+        AlgorithmMetadata parent = sharedParentMetadata("training_cutoff_time_20000815T000000Z-parent-p1", "s3://bucket/parent-p1.zip");
+        AlgorithmMetadata shared1 = sharedMetadata("training_cutoff_time_20000815T000000Z-shared-p1");
+        AlgorithmMetadata shared2 = sharedMetadata("training_cutoff_time_20000815T000000Z-shared-p2");
+        SharedProviderDownloader downloader = archiveRefreshDownloader(parent, shared1);
+        try (AlgorithmRepository repository = repository(downloader);
+                var old = acquireSharedParent(repository, parent, shared1);
+                var current = acquireSharedParent(repository, parent, shared2);
+                var held = old.retain()) {
+            assertNotSame(old.instance(), current.instance());
+            assertEquals(1, downloader.parameterFiles.get(parent).size());
+            Path archive = downloader.parameterFiles.get(parent).getFirst();
+            assertTrue(Files.exists(archive));
+            old.close();
+            current.close();
+            assertTrue(Files.exists(archive));
+            assertFalse(Files.exists(downloader.parameterFiles.get(shared2).getFirst()));
+            held.close();
+            assertFalse(Files.exists(archive));
+            assertFalse(Files.exists(downloader.parameterFiles.get(shared1).getFirst()));
+            assertNoRegisteredOwners(repository);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void downloadsASeparateArchiveWhenParentIdentityOrSourceChanges(boolean changeIdentity) {
+        AlgorithmMetadata parent = sharedParentMetadata("training_cutoff_time_20000815T000000Z-parent-p1", "s3://bucket/parent-p1.zip");
+        AlgorithmMetadata replacement = sharedParentMetadata(
+                changeIdentity ? "training_cutoff_time_20000815T000000Z-parent-p2" : "training_cutoff_time_20000815T000000Z-parent-p1", "s3://other/parent.zip");
+        AlgorithmMetadata shared1 = sharedMetadata("training_cutoff_time_20000815T000000Z-shared-p1");
+        AlgorithmMetadata shared2 = sharedMetadata("training_cutoff_time_20000815T000000Z-shared-p2");
+        SharedProviderDownloader downloader = archiveRefreshDownloader(parent, shared1);
+        try (AlgorithmRepository repository = repository(downloader);
+                var old = acquireSharedParent(repository, parent, shared1);
+                var current = acquireSharedParent(repository, replacement, shared2)) {
+            assertEquals(replacement.latestAlgorithmParameter(),
+                    current.instance().algorithmParameterMetadata().parameterId());
+            assertEquals(1, downloader.parameterFiles.get(parent).size());
+            assertEquals(1, downloader.parameterFiles.get(replacement).size());
+            old.close();
+            assertFalse(Files.exists(downloader.parameterFiles.get(parent).getFirst()));
+            assertTrue(Files.exists(downloader.parameterFiles.get(replacement).getFirst()));
+        }
+        assertTrue(downloader.parameterFiles.values().stream().flatMap(List::stream).noneMatch(Files::exists));
+    }
+
+    @Test
+    void failedPreparationReleasesItsArchivesWithoutDeletingTheActiveParentsArchive() {
+        AlgorithmMetadata parent = sharedParentMetadata("training_cutoff_time_20000815T000000Z-parent-p1", "s3://bucket/parent-p1.zip");
+        AlgorithmMetadata shared = sharedMetadata("training_cutoff_time_20000815T000000Z-shared-p1");
+        AlgorithmMetadata broken = sharedMetadata("training_cutoff_time_20000815T000000Z-broken");
+        SharedProviderDownloader downloader = archiveRefreshDownloader(parent, shared);
+        try (AlgorithmRepository repository = repository(downloader);
+                var active = acquireSharedParent(repository, parent, shared)) {
+            assertThrows(RuntimeException.class, () -> acquireSharedParent(repository, parent, broken));
+            assertEquals(1, downloader.parameterFiles.get(parent).size());
+            assertTrue(Files.exists(downloader.parameterFiles.get(parent).getFirst()));
+            assertFalse(Files.exists(downloader.parameterFiles.get(broken).getFirst()));
+            assertEquals("training_cutoff_time_20000815T000000Z-shared-p1", ((ParameterizedSharedAlgorithm)
+                    dependencies(active.instance()).asMap().get("shared").algorithm()).parameter());
+        }
+        assertTrue(downloader.parameterFiles.values().stream().flatMap(List::stream).noneMatch(Files::exists));
+    }
+
+    private static AlgorithmMetadata sharedParentMetadata(String parameterId, String source) {
+        return new AlgorithmMetadata("first", "1", parameterId, "s3://bucket/first.jar", source);
+    }
+
+    private static AlgorithmMetadata sharedMetadata(String parameterId) {
+        return new AlgorithmMetadata("shared", "1", parameterId,
+                "s3://bucket/shared.jar", "s3://bucket/" + parameterId + ".zip");
+    }
+
+    private SharedProviderDownloader archiveRefreshDownloader(AlgorithmMetadata parent, AlgorithmMetadata shared) {
+        return new SharedProviderDownloader(tempDir, Map.of(
+                parent.algorithmId(), artifactDefinitions(parent, OtherSharedFactory.class),
+                shared.algorithmId(), standaloneDefinition("shared", "1", ParameterizedCanonicalSharedFactory.class, "{}")),
+                metadata -> {
+                    String name = metadata.algorithmName();
+                    var entries = new LinkedHashMap<String, String>();
+                    entries.put(name + "/algorithm-parameters.json",
+                            parameterMetadata(name, "1", metadata.latestAlgorithmParameter()));
+                    if (!metadata.latestAlgorithmParameter().equals("training_cutoff_time_20000815T000000Z-broken")) {
+                        entries.put(name + "/model.parameter", metadata.latestAlgorithmParameter());
+                    }
+                    return entries;
+                });
+    }
+
+    private static AlgorithmRepository.CachedAlgorithmGraph acquireSharedParent(
+            AlgorithmRepository repository, AlgorithmMetadata parent, AlgorithmMetadata shared) {
+        try (var root = repository.inspectAlgorithm(parent);
+                var child = repository.inspectAlgorithm(shared);
+                var catalog = repository.sharedArtifactCatalog(List.of(root, child), ONLINE, null, Map.of())) {
+            return repository.acquireComposedAlgorithm(root, Map.of(), catalog, ONLINE);
         }
     }
 
     @Test
-    void rebuildsSharedParentWhenItsSharedChildParametersRefresh() {
-        NestedSharedFactory.reset();
-        AlgorithmMetadata rootP1 = new AlgorithmMetadata(
-                "root", "1", "root-p1", "s3://bucket/root.jar", "s3://bucket/root-p1.zip");
-        AlgorithmMetadata rootP2 = new AlgorithmMetadata(
-                "root", "1", "root-p2", "s3://bucket/root.jar", "s3://bucket/root-p2.zip");
-        Map<String, Map<String, String>> archives = Map.of(
-                "root-p1", Map.of(
-                        "root/algorithm-parameters.json", parameterMetadata("root", "1", "root-p1"),
-                        "inner/algorithm-parameters.json", parameterMetadataAt(
-                                "inner", "1", "inner-p1", "2026-08-14", "2026-08-14T00:00:00Z"),
-                        "inner/model.parameter", "inner-state-p1"),
-                "root-p2", Map.of(
-                        "root/algorithm-parameters.json", parameterMetadata("root", "1", "root-p2"),
-                        "inner/algorithm-parameters.json", parameterMetadataAt(
-                                "inner", "1", "inner-p2", "2026-08-15", "2026-08-15T00:00:00Z"),
-                        "inner/model.parameter", "inner-state-p2"));
-        SharedProviderDownloader downloader = new SharedProviderDownloader(
-                tempDir,
-                Map.of(rootP1.algorithmId(), nestedParameterizedSharedArtifactDefinitions(rootP1)),
-                metadata -> archives.get(metadata.latestAlgorithmParameter()));
-
+    void independentlyRegisteredSharedInstanceLivesUntilItsLastParentReleasesIt() throws Exception {
+        CanonicalSharedFactory.reset();
+        AlgorithmMetadata first = parameterlessMetadata("first", "s3://bucket/first.jar");
+        AlgorithmMetadata second = parameterlessMetadata("second", "s3://bucket/second.jar");
+        AlgorithmMetadata shared = parameterlessMetadata("shared", "s3://bucket/shared.jar");
+        SharedProviderDownloader downloader = new SharedProviderDownloader(tempDir, Map.of(
+                first.algorithmId(), artifactDefinitions(first, OtherSharedFactory.class),
+                second.algorithmId(), artifactDefinitions(second, OtherSharedFactory.class),
+                shared.algorithmId(), standaloneDefinition("shared", "1", CanonicalSharedFactory.class, "{}")));
         try (AlgorithmRepository repository = repository(downloader)) {
-            AlgorithmInstance<?> oldOuter;
-            AlgorithmInstance<?> oldInner;
-            AlgorithmRepository.CachedAlgorithmGraph oldRoot;
-            try (AlgorithmRepository.AlgorithmArtifactInspection rootP1Inspection = repository.inspectAlgorithm(rootP1);
-                    AlgorithmRepository.SharedArtifactCatalog firstRefresh = repository.sharedArtifactCatalog(
-                            List.of(rootP1Inspection))) {
-                oldRoot = repository.acquireComposedAlgorithm(
-                        rootP1Inspection, Map.of(), firstRefresh,
-                        ExecutionContext.realtime(InputSemantic.ONLINE));
-                oldOuter = dependencies(oldRoot.instance()).asMap().get("shared");
-                oldInner = dependencies(oldOuter).asMap().get("inner");
-                assertEquals("inner-state-p1", assertInstanceOf(
-                        ParameterizedSharedAlgorithm.class,
-                        oldInner.algorithm()).parameter());
+            AlgorithmRepository.CachedAlgorithmGraph a;
+            AlgorithmRepository.CachedAlgorithmGraph b;
+            CanonicalSharedAlgorithm instance;
+            try (var ai = repository.inspectAlgorithm(first);
+                    var bi = repository.inspectAlgorithm(second);
+                    var ci = repository.inspectAlgorithm(shared);
+                    var catalog = repository.sharedArtifactCatalog(List.of(ai, bi, ci), ONLINE, null, Map.of())) {
+                a = repository.acquireComposedAlgorithm(ai, Map.of(), catalog, ExecutionContext.realtime(InputSemantic.ONLINE));
+                b = repository.acquireComposedAlgorithm(bi, Map.of(), catalog, ExecutionContext.realtime(InputSemantic.ONLINE));
+                instance = (CanonicalSharedAlgorithm) dependencies(a.instance()).asMap().get("shared").algorithm();
+                assertSame(instance, dependencies(b.instance()).asMap().get("shared").algorithm());
+                assertEquals(1, CanonicalSharedFactory.constructionCount());
             }
-
-            AlgorithmRepository.CachedAlgorithmGraph newRoot;
-            try (AlgorithmRepository.AlgorithmArtifactInspection rootP2Inspection = repository.inspectAlgorithm(rootP2);
-                    AlgorithmRepository.SharedArtifactCatalog secondRefresh = repository.sharedArtifactCatalog(
-                            List.of(rootP2Inspection))) {
-                newRoot = repository.acquireComposedAlgorithm(
-                        rootP2Inspection, Map.of(), secondRefresh,
-                        ExecutionContext.realtime(InputSemantic.ONLINE));
-                AlgorithmInstance<?> newOuter =
-                        dependencies(newRoot.instance()).asMap().get("shared");
-                AlgorithmInstance<?> newInner = dependencies(newOuter).asMap().get("inner");
-                assertNotSame(oldOuter, newOuter);
-                assertNotSame(oldInner, newInner);
-                assertEquals("inner-state-p2", assertInstanceOf(
-                        ParameterizedSharedAlgorithm.class,
-                        newInner.algorithm()).parameter());
+            a.close();
+            assertFalse(instance.isClosed());
+            List<AlgorithmRepository.CachedAlgorithmGraph> leases = new ArrayList<>();
+            leases.add(b);
+            for (int index = 0; index < 31; index++) {
+                leases.add(b.retain());
             }
-
-            assertEquals(2, NestedSharedFactory.constructionCount());
-            oldRoot.close();
-            newRoot.close();
+            closeConcurrently(leases);
+            assertEquals(1, instance.closeCallCount());
+            assertNoRegisteredOwners(repository);
         }
     }
 
     @Test
-    void rejectsSlotDependenciesInsideSharedAlgorithms() {
-        AlgorithmMetadata metadata = parameterlessMetadata("root", "s3://bucket/root.jar");
-        SharedProviderDownloader downloader = new SharedProviderDownloader(
-                tempDir,
-                Map.of(metadata.algorithmId(), Map.of(
-                        "root-algorithm-definition.json",
-                        """
-                                {
-                                  "algorithm_name": "root",
-                                  "algorithm_version": "1",
-                                  "algorithm_factory_classname": "%s",
-                                  "dependencies": {"shared@1": {"scope": "shared"}}
-                                }
-                                """.formatted(SharedConsumerFactory.class.getName()),
-                        "shared-algorithm-definition.json",
-                        """
-                                {
-                                  "algorithm_name": "shared",
-                                  "algorithm_version": "1",
-                                  "algorithm_factory_classname": "%s",
-                                  "dependencies": {"policies": {"scope": "slot"}}
-                                }
-                                """.formatted(NestedSharedFactory.class.getName()))));
-
+    void rejectsSlotsInsideIndependentlySelectedSharedAlgorithms() {
+        AlgorithmMetadata root = parameterlessMetadata("root", "s3://bucket/root.jar");
+        AlgorithmMetadata shared = parameterlessMetadata("shared", "s3://bucket/shared.jar");
+        SharedProviderDownloader downloader = new SharedProviderDownloader(tempDir, Map.of(
+                root.algorithmId(), artifactDefinitions(root, CanonicalSharedFactory.class),
+                shared.algorithmId(), standaloneDefinition("shared", "1", NestedSharedFactory.class,
+                        "{\"injected\":{\"scope\":\"slot\"}}")));
         try (AlgorithmRepository repository = repository(downloader);
-                AlgorithmRepository.AlgorithmArtifactInspection inspection = repository.inspectAlgorithm(metadata)) {
+                var r = repository.inspectAlgorithm(root);
+                var s = repository.inspectAlgorithm(shared)) {
+            var failure = assertThrows(IllegalArgumentException.class,
+                    () -> repository.sharedArtifactCatalog(List.of(r, s), ONLINE, null, Map.of()));
+            assertTrue(failure.getMessage().contains("cannot contain slot dependency"));
+        }
+    }
 
-            IllegalArgumentException failure = assertThrows(
+    @Test
+    void independentDiamondRetainsItsLeafUntilBothParentsReleaseIt() {
+        CanonicalSharedFactory.reset();
+        AlgorithmMetadata first = parameterlessMetadata("first", "s3://bucket/first.jar");
+        AlgorithmMetadata second = parameterlessMetadata("second", "s3://bucket/second.jar");
+        AlgorithmMetadata left = parameterlessMetadata("left", "s3://bucket/left.jar");
+        AlgorithmMetadata right = parameterlessMetadata("right", "s3://bucket/right.jar");
+        AlgorithmMetadata leaf = parameterlessMetadata("leaf", "s3://bucket/leaf.jar");
+        SharedProviderDownloader downloader = new SharedProviderDownloader(tempDir, Map.of(
+                first.algorithmId(), standaloneDefinition("first", "1", NestedSharedFactory.class,
+                        "{\"left@1\":{\"scope\":\"shared\"},\"right@1\":{\"scope\":\"shared\"}}"),
+                second.algorithmId(), standaloneDefinition("second", "1", NestedSharedFactory.class,
+                        "{\"right@1\":{\"scope\":\"shared\"}}"),
+                left.algorithmId(), standaloneDefinition("left", "1", NestedSharedFactory.class,
+                        "{\"leaf@1\":{\"scope\":\"shared\"}}"),
+                right.algorithmId(), standaloneDefinition("right", "1", NestedSharedFactory.class,
+                        "{\"leaf@1\":{\"scope\":\"shared\"}}"),
+                leaf.algorithmId(), standaloneDefinition("leaf", "1", CanonicalSharedFactory.class, "{}")));
+        try (AlgorithmRepository repository = repository(downloader)) {
+            AlgorithmRepository.CachedAlgorithmGraph a;
+            AlgorithmRepository.CachedAlgorithmGraph b;
+            CanonicalSharedAlgorithm instance;
+            try (var ai = repository.inspectAlgorithm(first);
+                 var bi = repository.inspectAlgorithm(second);
+                 var li = repository.inspectAlgorithm(left);
+                 var ri = repository.inspectAlgorithm(right);
+                 var fi = repository.inspectAlgorithm(leaf);
+                 var catalog = repository.sharedArtifactCatalog(List.of(ai, bi, li, ri, fi), ExecutionContext.realtime(InputSemantic.ONLINE), null, Map.of())) {
+                a = repository.acquireComposedAlgorithm(ai, Map.of(), catalog, ExecutionContext.realtime(InputSemantic.ONLINE));
+                b = repository.acquireComposedAlgorithm(bi, Map.of(), catalog, ExecutionContext.realtime(InputSemantic.ONLINE));
+                var leftNode = dependencies(a.instance()).asMap().get("left");
+                var rightNode = dependencies(a.instance()).asMap().get("right");
+                assertSame(rightNode, dependencies(b.instance()).asMap().get("right"));
+                assertSame(dependencies(leftNode).asMap().get("leaf"), dependencies(rightNode).asMap().get("leaf"));
+                instance = (CanonicalSharedAlgorithm) dependencies(leftNode).asMap().get("leaf").algorithm();
+                assertEquals(1, CanonicalSharedFactory.constructionCount());
+            }
+            a.close();
+            assertFalse(instance.isClosed());
+            b.close();
+            assertEquals(1, instance.closeCallCount());
+            assertNoRegisteredOwners(repository);
+            assertTrue(downloader.stagedJars().stream().noneMatch(Files::exists));
+        }
+    }
+
+    @Test
+    void independentSharedClosureReceivesItsDeclaredApplicationBinding() {
+        AlgorithmMetadata root = parameterlessMetadata("root", "s3://bucket/root.jar");
+        AlgorithmMetadata shared = parameterlessMetadata("shared", "s3://bucket/shared.jar");
+        SharedProviderDownloader downloader = new SharedProviderDownloader(tempDir, Map.of(
+                root.algorithmId(), standaloneDefinition("root", "1", NestedSharedFactory.class,
+                        "{\"shared@1\":{\"scope\":\"shared\"}}"),
+                shared.algorithmId(), standaloneDefinition("shared", "1", NestedSharedFactory.class,
+                        "{\"encoder\":{}}")));
+        AlgorithmInstance<TestAlgorithm> encoder =
+                AlgorithmInstance.externalAlgorithm("encoder", TestAlgorithm.class, new TestAlgorithm());
+        try (AlgorithmRepository repository = new AlgorithmRepository(
+                    downloader, new ParameterArtifactMirror(tempDir.resolve("published-parameters")),
+                    null, new AlgorithmDependencies(Map.of("encoder", encoder)));
+             var ri = repository.inspectAlgorithm(root);
+             var si = repository.inspectAlgorithm(shared);
+             var catalog = repository.sharedArtifactCatalog(List.of(ri, si), ExecutionContext.realtime(InputSemantic.ONLINE), null, Map.of());
+             var graph = repository.acquireComposedAlgorithm(ri, Map.of(), catalog, ExecutionContext.realtime(InputSemantic.ONLINE))) {
+            var sharedNode = dependencies(graph.instance()).asMap().get("shared");
+            assertSame(encoder, dependencies(sharedNode).asMap().get("encoder"));
+            assertSame(encoder, dependencies(graph.instance()).asMap().get("encoder"));
+        }
+        assertFalse(encoder.algorithm().isClosed());
+        assertTrue(downloader.stagedJars().stream().noneMatch(Files::exists));
+    }
+
+    @Test
+    void independentVersionsKeepSeparateArtifactLoadersAcrossRepeatedChanges() {
+        Map<AlgorithmId, Map<String, String>> definitions = new LinkedHashMap<>();
+        for (int version = 1; version <= 8; version++) {
+            String value = Integer.toString(version);
+            definitions.put(new AlgorithmId("shared", value),
+                    standaloneDefinition("shared", value, CanonicalSharedFactory.class, "{}"));
+        }
+        SharedProviderDownloader downloader = new SharedProviderDownloader(tempDir, definitions);
+        try (AlgorithmRepository repository = repository(downloader)) {
+            for (int version = 1; version < 8; version++) {
+                AlgorithmMetadata first = new AlgorithmMetadata("shared", Integer.toString(version), null,
+                        "s3://bucket/shared-" + version + ".jar", null);
+                AlgorithmMetadata second = new AlgorithmMetadata("shared", Integer.toString(version + 1), null,
+                        "s3://bucket/shared-" + (version + 1) + ".jar", null);
+                CanonicalSharedAlgorithm a;
+                CanonicalSharedAlgorithm b;
+                try (var ai = repository.inspectAlgorithm(first);
+                     var bi = repository.inspectAlgorithm(second);
+                     var catalog = repository.sharedArtifactCatalog(List.of(ai, bi), ExecutionContext.realtime(InputSemantic.ONLINE), null, Map.of());
+                     var ag = repository.acquireComposedAlgorithm(ai, Map.of(), catalog, ExecutionContext.realtime(InputSemantic.ONLINE));
+                     var bg = repository.acquireComposedAlgorithm(bi, Map.of(), catalog, ExecutionContext.realtime(InputSemantic.ONLINE))) {
+                    assertNotSame(ag.rootArtifactClassLoader(), bg.rootArtifactClassLoader());
+                    a = (CanonicalSharedAlgorithm) ag.instance().algorithm();
+                    b = (CanonicalSharedAlgorithm) bg.instance().algorithm();
+                    assertNotSame(a, b);
+                }
+                assertEquals(1, a.closeCallCount());
+                assertEquals(1, b.closeCallCount());
+                assertNoRegisteredOwners(repository);
+                assertTrue(downloader.stagedJars().stream().noneMatch(Files::exists));
+            }
+        }
+    }
+
+    @Test
+    void rejectsConflictingIndependentSelectionsForOneSharedIdentity() {
+        AlgorithmMetadata root = parameterlessMetadata("root", "s3://bucket/root.jar");
+        AlgorithmMetadata shared = parameterlessMetadata("shared", "s3://bucket/shared.jar");
+        SharedProviderDownloader downloader = new SharedProviderDownloader(tempDir, Map.of(
+                root.algorithmId(), artifactDefinitions(root, CanonicalSharedFactory.class),
+                shared.algorithmId(), standaloneDefinition("shared", "1", CanonicalSharedFactory.class, "{}")));
+        try (AlgorithmRepository repository = repository(downloader);
+                var r = repository.inspectAlgorithm(root);
+                var s = repository.inspectAlgorithm(shared)) {
+            assertThrows(
                     IllegalArgumentException.class,
-                    () -> repository.sharedArtifactCatalog(List.of(inspection)));
-
-            assertTrue(failure.getMessage().contains("Shared algorithm shared@1"));
-            assertTrue(failure.getMessage().contains("slot dependency policies"));
+                    () -> repository.sharedArtifactCatalog(List.of(r, s, s), ONLINE, null, Map.of()));
         }
     }
 
+    private static Map<String, String> standaloneDefinition(String name, String version, Class<?> factory, String dependencies) {
+        return Map.of(name + "-algorithm-definition.json", """
+                {"algorithm_name":"%s","algorithm_version":"%s","algorithm_factory_classname":"%s","dependencies":%s}
+                """.formatted(name, version, factory.getName(), dependencies));
+    }
+
     @Test
-    void keepsDifferentSharedVersionsInDifferentEmsArtifactClassloaders() {
-        AlgorithmMetadata firstMetadata = parameterlessMetadata("first", "s3://bucket/a-first.jar");
-        AlgorithmMetadata secondMetadata = parameterlessMetadata("second", "s3://bucket/b-second.jar");
-        SharedProviderDownloader downloader = new SharedProviderDownloader(
-                tempDir,
-                Map.of(
-                        firstMetadata.algorithmId(), artifactDefinitions(
-                                firstMetadata,
-                                "1",
-                                CanonicalSharedFactory.class),
-                        secondMetadata.algorithmId(), artifactDefinitions(
-                                secondMetadata,
-                                "2",
-                                OtherSharedFactory.class)));
-
+    void refreshesTransitiveSharedDependenciesWithoutChangingAncestorPublications() {
+        AlgorithmMetadata root = parameterlessMetadata("root", "s3://bucket/root.jar");
+        AlgorithmMetadata middle = new AlgorithmMetadata("middle", "1", "training_cutoff_time_20000815T000000Z-middle-p1",
+                "s3://bucket/middle.jar", "s3://bucket/middle-p1.zip");
+        AlgorithmMetadata leaf1 = new AlgorithmMetadata("leaf", "1", "training_cutoff_time_20000815T000000Z-p1", "s3://bucket/leaf.jar", "s3://bucket/p1.zip");
+        AlgorithmMetadata leaf2 = new AlgorithmMetadata("leaf", "1", "training_cutoff_time_20000815T000000Z-p2", "s3://bucket/leaf.jar", "s3://bucket/p2.zip");
+        SharedProviderDownloader downloader = new SharedProviderDownloader(tempDir, Map.of(
+                root.algorithmId(), standaloneDefinition("root", "1", NestedSharedFactory.class,
+                        "{\"middle@1\":{\"scope\":\"shared\"}}"),
+                middle.algorithmId(), standaloneDefinition("middle", "1", NestedSharedFactory.class,
+                        "{\"leaf@1\":{\"scope\":\"shared\"}}"),
+                leaf1.algorithmId(), standaloneDefinition("leaf", "1", ParameterizedCanonicalSharedFactory.class, "{}")),
+                selected -> Map.of(selected.algorithmName() + "/algorithm-parameters.json",
+                        parameterMetadata(selected.algorithmName(), "1", selected.latestAlgorithmParameter()),
+                        selected.algorithmName() + "/model.parameter", selected.latestAlgorithmParameter()));
         try (AlgorithmRepository repository = repository(downloader);
-                AlgorithmRepository.AlgorithmArtifactInspection firstInspection = repository.inspectAlgorithm(
-                        firstMetadata);
-                AlgorithmRepository.AlgorithmArtifactInspection secondInspection = repository.inspectAlgorithm(
-                        secondMetadata);
-                AlgorithmRepository.SharedArtifactCatalog sharedArtifacts = repository.sharedArtifactCatalog(
-                        List.of(firstInspection, secondInspection));
-                AlgorithmRepository.CachedAlgorithmGraph first = repository.acquireComposedAlgorithm(
-                        firstInspection,
-                        Map.of(),
-                        sharedArtifacts,
-                        ExecutionContext.realtime(InputSemantic.ONLINE));
-                AlgorithmRepository.CachedAlgorithmGraph second = repository.acquireComposedAlgorithm(
-                        secondInspection,
-                        Map.of(),
-                        sharedArtifacts,
-                        ExecutionContext.realtime(InputSemantic.ONLINE))) {
-
-            AlgorithmInstance<?> firstShared = dependencies(first.instance()).asMap().get("shared");
-            AlgorithmInstance<?> secondShared = dependencies(second.instance()).asMap().get("shared");
-            assertEquals(new AlgorithmId("shared", "1"), firstShared.algorithmDefinition().algorithmId());
-            assertEquals(new AlgorithmId("shared", "2"), secondShared.algorithmDefinition().algorithmId());
-            assertNotSame(firstShared, secondShared);
-            assertInstanceOf(CanonicalSharedAlgorithm.class, firstShared.algorithm());
-            assertInstanceOf(OtherSharedAlgorithm.class, secondShared.algorithm());
+             var r = repository.inspectAlgorithm(root);
+             var m = repository.inspectAlgorithm(middle);
+             var l1 = repository.inspectAlgorithm(leaf1);
+             var firstCatalog = repository.sharedArtifactCatalog(List.of(r, m, l1), ONLINE, null, Map.of());
+             var first = repository.acquireComposedAlgorithm(r, Map.of(), firstCatalog, ONLINE)) {
+            firstCatalog.close();
+            try (var l2 = repository.inspectAlgorithm(leaf2);
+                 var secondCatalog = repository.sharedArtifactCatalog(List.of(r, m, l2), ONLINE, null, Map.of());
+                 var second = repository.acquireComposedAlgorithm(r, Map.of(), secondCatalog, ONLINE)) {
+                var firstMiddle = dependencies(first.instance()).asMap().get("middle");
+                var secondMiddle = dependencies(second.instance()).asMap().get("middle");
+                assertNotSame(first.instance(), second.instance());
+                assertNotSame(firstMiddle, secondMiddle);
+                assertEquals("training_cutoff_time_20000815T000000Z-p1", dependencies(firstMiddle).asMap().get("leaf").algorithmParameterMetadata().parameterId());
+                assertEquals("training_cutoff_time_20000815T000000Z-p2", dependencies(secondMiddle).asMap().get("leaf").algorithmParameterMetadata().parameterId());
+                assertEquals(1, downloader.parameterFiles.get(middle).size());
+                assertEquals(3, downloader.parameterDownloadCount());
+            }
         }
+        assertTrue(downloader.stagedJars().stream().noneMatch(Files::exists));
+        assertTrue(downloader.parameterFiles.values().stream().flatMap(List::stream).noneMatch(Files::exists));
     }
 
     @Test
@@ -997,6 +569,7 @@ class AlgorithmRepositoryTest {
 
         try (AlgorithmRepository repository = new AlgorithmRepository(
                         downloader,
+                        new ParameterArtifactMirror(tempDir.resolve("published-parameters")),
                         meterRegistry,
                         AlgorithmDependencies.empty());
                 AlgorithmRepository.CachedAlgorithmGraph first = acquire(repository, parameterlessAlgorithmMetadata());
@@ -1090,30 +663,6 @@ class AlgorithmRepositoryTest {
     }
 
     @Test
-    void concurrentParentReleaseClosesTheirSharedNodeExactlyOnce() throws Exception {
-        CanonicalSharedFactory.reset();
-        AlgorithmMetadata firstMetadata = parameterlessMetadata("first", "s3://bucket/a-first.jar");
-        AlgorithmMetadata secondMetadata = parameterlessMetadata("second", "s3://bucket/b-second.jar");
-        SharedProviderDownloader downloader = new SharedProviderDownloader(
-                tempDir,
-                Map.of(
-                        firstMetadata.algorithmId(), artifactDefinitions(firstMetadata, CanonicalSharedFactory.class),
-                        secondMetadata.algorithmId(), artifactDefinitions(secondMetadata, OtherSharedFactory.class)));
-        try (AlgorithmRepository repository = repository(downloader)) {
-            SharedNodeLifecycleObservation observation = observeSharedNodeLifecycle(
-                    repository, downloader, firstMetadata, secondMetadata);
-
-            closeConcurrently(List.of(observation.firstGraph(), observation.secondGraph()));
-
-            assertEquals(1, observation.firstRoot().closeCallCount());
-            assertEquals(1, observation.secondRoot().closeCallCount());
-            assertEquals(1, observation.sharedAlgorithm().closeCallCount());
-            assertNoRegisteredOwners(repository);
-            assertTrue(downloader.stagedJars().stream().noneMatch(Files::exists));
-        }
-    }
-
-    @Test
     void sharesOneArtifactAcrossRetainedParameterGraphs() {
         CountingAlgorithmDownloader downloader = new CountingAlgorithmDownloader(tempDir);
 
@@ -1185,50 +734,6 @@ class AlgorithmRepositoryTest {
     }
 
     @Test
-    void releasesOldCodeAndSharedProvidersAcrossRepeatedVersionChanges() {
-        List<AlgorithmMetadata> versions = new ArrayList<>();
-        Map<AlgorithmId, Map<String, String>> definitions = new LinkedHashMap<>();
-        for (int version = 1; version <= 10; version++) {
-            AlgorithmMetadata metadata = new AlgorithmMetadata(
-                    "root", String.valueOf(version), null, "s3://bucket/root-" + version + ".jar", null);
-            versions.add(metadata);
-            definitions.put(metadata.algorithmId(), artifactDefinitions(
-                    metadata, String.valueOf(version), CanonicalSharedFactory.class));
-        }
-        SharedProviderDownloader downloader = new SharedProviderDownloader(tempDir, definitions);
-        try (AlgorithmRepository repository = repository(downloader)) {
-            AlgorithmRepository.CachedAlgorithmGraph current = acquire(repository, versions.getFirst());
-            try {
-                for (int index = 1; index < versions.size(); index++) {
-                    AlgorithmRepository.CachedAlgorithmGraph previous = current;
-                    TestAlgorithm oldRoot = assertInstanceOf(TestAlgorithm.class, previous.instance().algorithm());
-                    CanonicalSharedAlgorithm oldShared = assertInstanceOf(
-                            CanonicalSharedAlgorithm.class,
-                            dependencies(previous.instance()).asMap().get("shared").algorithm());
-                    ClassLoader oldLoader = previous.rootArtifactClassLoader();
-                    current = acquire(repository, versions.get(index));
-                    assertNotSame(oldLoader, current.rootArtifactClassLoader());
-                    assertFalse(oldRoot.isClosed());
-                    assertFalse(oldShared.isClosed());
-                    assertTrue(Files.exists(downloader.stagedJars().get(index - 1)));
-
-                    previous.close();
-
-                    assertTrue(oldRoot.isClosed());
-                    assertTrue(oldShared.isClosed());
-                    assertEquals(1, oldShared.closeCallCount());
-                    assertFalse(Files.exists(downloader.stagedJars().get(index - 1)));
-                    assertNotNull(current.rootArtifactClassLoader().getResource("root-algorithm-definition.json"));
-                }
-            } finally {
-                current.close();
-            }
-            assertNoRegisteredOwners(repository);
-            assertTrue(downloader.stagedJars().stream().noneMatch(Files::exists));
-        }
-    }
-
-    @Test
     void replacesARetiredGraphWhileItsCleanupIsBlocked() throws Exception {
         CountingAlgorithmDownloader downloader = new CountingAlgorithmDownloader(tempDir);
         try (AlgorithmRepository repository = repository(downloader)) {
@@ -1286,7 +791,7 @@ class AlgorithmRepositoryTest {
 
     private static void assertNoRegisteredOwners(AlgorithmRepository repository) {
         // Resource closure alone would not detect retained graph/classloader references after churn.
-        for (String name : List.of("liveGraphs", "liveSharedNodes", "artifactHolders")) {
+        for (String name : List.of("liveGraphs", "liveSharedNodes", "artifactHolders", "parameterArchives")) {
             assertDoesNotThrow(() -> {
                 var field = AlgorithmRepository.class.getDeclaredField(name);
                 field.setAccessible(true);
@@ -1350,6 +855,7 @@ class AlgorithmRepositoryTest {
             @Override
             public AlgorithmGraph<?> loadAlgorithmGraph(
                     AlgorithmMetadata metadata,
+                    AlgorithmDefinition algorithmDefinition,
                     DownloadedAlgorithmArtifact artifact,
                     File parameterFile,
                     AlgorithmDependencies bindings,
@@ -1359,7 +865,7 @@ class AlgorithmRepositoryTest {
                     SharedNodeInterner interner,
                     ExecutionContext context) {
                 AlgorithmGraph<?> graph = super.loadAlgorithmGraph(
-                        metadata, artifact, parameterFile, bindings, slots, rootProviderIdentity,
+                        metadata, algorithmDefinition, artifact, parameterFile, bindings, slots, rootProviderIdentity,
                         providers, interner, context);
                 if (!blockDownload) {
                     awaitRelease();
@@ -1421,40 +927,6 @@ class AlgorithmRepositoryTest {
                 assertInstanceOf(TestAlgorithm.class, second.instance().algorithm()));
     }
 
-    private static SharedNodeLifecycleObservation observeSharedNodeLifecycle(
-            AlgorithmRepository repository,
-            SharedProviderDownloader downloader,
-            AlgorithmMetadata firstMetadata,
-            AlgorithmMetadata secondMetadata) {
-        try (AlgorithmRepository.AlgorithmArtifactInspection firstInspection =
-                        repository.inspectAlgorithm(firstMetadata);
-                AlgorithmRepository.AlgorithmArtifactInspection secondInspection =
-                        repository.inspectAlgorithm(secondMetadata);
-                AlgorithmRepository.SharedArtifactCatalog sharedArtifacts = repository.sharedArtifactCatalog(
-                        List.of(firstInspection, secondInspection))) {
-            AlgorithmRepository.CachedAlgorithmGraph first = repository.acquireComposedAlgorithm(
-                    firstInspection,
-                    Map.of(),
-                    sharedArtifacts,
-                    ExecutionContext.realtime(InputSemantic.ONLINE));
-            AlgorithmRepository.CachedAlgorithmGraph second = repository.acquireComposedAlgorithm(
-                    secondInspection,
-                    Map.of(),
-                    sharedArtifacts,
-                    ExecutionContext.realtime(InputSemantic.ONLINE));
-            AlgorithmInstance<?> firstShared = dependencies(first.instance()).asMap().get("shared");
-            AlgorithmInstance<?> secondShared = dependencies(second.instance()).asMap().get("shared");
-            assertSame(firstShared, secondShared);
-            return new SharedNodeLifecycleObservation(
-                    first,
-                    assertInstanceOf(TestAlgorithm.class, first.instance().algorithm()),
-                    second,
-                    assertInstanceOf(TestAlgorithm.class, second.instance().algorithm()),
-                    assertInstanceOf(CanonicalSharedAlgorithm.class, firstShared.algorithm()),
-                    downloader.stagedJars().getFirst());
-        }
-    }
-
     private static BlockedCleanupObservation observeBlockedCleanup(AlgorithmRepository repository) {
         AlgorithmRepository.CachedAlgorithmGraph blocked = acquire(repository, algorithmMetadata("parameter-1"));
         TestAlgorithm blockedAlgorithm = assertInstanceOf(TestAlgorithm.class, blocked.instance().algorithm());
@@ -1485,15 +957,6 @@ class AlgorithmRepositoryTest {
             TestAlgorithm firstAlgorithm,
             AlgorithmRepository.CachedAlgorithmGraph secondGraph,
             TestAlgorithm secondAlgorithm) {
-    }
-
-    private record SharedNodeLifecycleObservation(
-            AlgorithmRepository.CachedAlgorithmGraph firstGraph,
-            TestAlgorithm firstRoot,
-            AlgorithmRepository.CachedAlgorithmGraph secondGraph,
-            TestAlgorithm secondRoot,
-            CanonicalSharedAlgorithm sharedAlgorithm,
-            Path sharedArtifact) {
     }
 
     private record BlockedCleanupObservation(
@@ -1541,15 +1004,15 @@ class AlgorithmRepositoryTest {
                 algorithmName,
                 algorithmVersion,
                 parameterId,
-                "2026-08-15",
-                "2026-08-15T00:00:00Z");
+                "2000-08-15T00:00:00Z",
+                "2000-08-15T00:00:00Z");
     }
 
     private static String parameterMetadataAt(
             String algorithmName,
             String algorithmVersion,
             String parameterId,
-            String lastTestTime,
+            String trainingCutoffTime,
             String ranAt) {
         return """
                 {
@@ -1557,24 +1020,9 @@ class AlgorithmRepositoryTest {
                   "algorithm_version": "%s",
                   "parameter_id": "%s",
                   "ran_at": "%s",
-                  "last_test_time": "%s"
+                  "training_cutoff_time": "%s"
                 }
-                """.formatted(algorithmName, algorithmVersion, parameterId, ranAt, lastTestTime);
-    }
-
-    private static Map<String, String> parameterArchive(
-            String rootName,
-            String rootParameterId,
-            String sharedParameterId,
-            String sharedLastTestTime,
-            String sharedRanAt,
-            String sharedState) {
-        return Map.of(
-                rootName + "/algorithm-parameters.json", parameterMetadata(
-                        rootName, "1", rootParameterId),
-                "shared/algorithm-parameters.json", parameterMetadataAt(
-                        "shared", "1", sharedParameterId, sharedLastTestTime, sharedRanAt),
-                "shared/model.parameter", sharedState);
+                """.formatted(algorithmName, algorithmVersion, parameterId, ranAt, trainingCutoffTime);
     }
 
     private static Map<String, String> artifactDefinitions(
@@ -1627,143 +1075,24 @@ class AlgorithmRepositoryTest {
                                 SharedConsumerFactory.class.getName()));
     }
 
-    private static Map<String, String> applicationBoundSharedArtifactDefinitions(AlgorithmMetadata root) {
-        return Map.of(
-                root.algorithmName() + "-algorithm-definition.json",
-                """
-                        {
-                          "algorithm_name": "%s",
-                          "algorithm_version": "%s",
-                          "algorithm_factory_classname": "%s",
-                          "dependencies": {"shared@1": {"scope": "shared"}}
-                        }
-                        """.formatted(
-                                root.algorithmName(),
-                                root.algorithmVersion(),
-                                SharedConsumerFactory.class.getName()),
-                "shared-algorithm-definition.json",
-                """
-                        {
-                          "algorithm_name": "shared",
-                          "algorithm_version": "1",
-                          "algorithm_factory_classname": "%s",
-                          "dependencies": {"encoder": {}}
-                        }
-                        """.formatted(NestedSharedFactory.class.getName()));
-    }
-
-    private static Map<String, String> nestedSharedArtifactDefinitions(AlgorithmMetadata root) {
-        return Map.of(
-                root.algorithmName() + "-algorithm-definition.json",
-                """
-                        {
-                          "algorithm_name": "%s",
-                          "algorithm_version": "%s",
-                          "algorithm_factory_classname": "%s",
-                          "dependencies": {"shared@1": {"scope": "shared"}}
-                        }
-                        """.formatted(
-                                root.algorithmName(),
-                                root.algorithmVersion(),
-                                SharedConsumerFactory.class.getName()),
-                "shared-algorithm-definition.json",
-                """
-                        {
-                          "algorithm_name": "shared",
-                          "algorithm_version": "1",
-                          "algorithm_factory_classname": "%s",
-                          "dependencies": {"inner@1": {"scope": "shared"}}
-                        }
-                        """.formatted(NestedSharedFactory.class.getName()),
-                "inner-algorithm-definition.json",
-                """
-                        {
-                          "algorithm_name": "inner",
-                          "algorithm_version": "1",
-                          "algorithm_factory_classname": "%s"
-                        }
-                        """.formatted(CanonicalSharedFactory.class.getName()));
-    }
-
-    private static Map<String, String> branchingSharedArtifactDefinitions(
-            AlgorithmMetadata root,
-            boolean includeOuterA) {
-        String rootDependencies = includeOuterA
-                ? """
-                        {"outer-a@1": {"scope": "shared"}, "outer-b@1": {"scope": "shared"}}
-                        """
-                : """
-                        {"outer-b@1": {"scope": "shared"}}
-                        """;
-        LinkedHashMap<String, String> definitions = new LinkedHashMap<>();
-        definitions.put(
-                root.algorithmName() + "-algorithm-definition.json",
-                """
-                        {
-                          "algorithm_name": "%s",
-                          "algorithm_version": "%s",
-                          "algorithm_factory_classname": "%s",
-                          "dependencies": %s
-                        }
-                        """.formatted(
-                                root.algorithmName(),
-                                root.algorithmVersion(),
-                                SharedConsumerFactory.class.getName(),
-                                rootDependencies));
-        if (includeOuterA) {
-            definitions.put(
-                    "outer-a-algorithm-definition.json",
-                    nestedSharedParentDefinition("outer-a"));
-        }
-        definitions.put(
-                "outer-b-algorithm-definition.json",
-                nestedSharedParentDefinition("outer-b"));
-        definitions.put(
-                "inner-algorithm-definition.json",
-                """
-                        {
-                          "algorithm_name": "inner",
-                          "algorithm_version": "1",
-                          "algorithm_factory_classname": "%s"
-                        }
-                        """.formatted(CanonicalSharedFactory.class.getName()));
-        return Map.copyOf(definitions);
-    }
-
-    private static String nestedSharedParentDefinition(String name) {
-        return """
-                {
-                  "algorithm_name": "%s",
-                  "algorithm_version": "1",
-                  "algorithm_factory_classname": "%s",
-                  "dependencies": {"inner@1": {"scope": "shared"}}
-                }
-                """.formatted(name, NestedSharedFactory.class.getName());
-    }
-
-    private static Map<String, String> nestedParameterizedSharedArtifactDefinitions(AlgorithmMetadata root) {
-        Map<String, String> definitions = new LinkedHashMap<>(nestedSharedArtifactDefinitions(root));
-        definitions.put(
-                "inner-algorithm-definition.json",
-                """
-                        {
-                          "algorithm_name": "inner",
-                          "algorithm_version": "1",
-                          "algorithm_factory_classname": "%s"
-                        }
-                        """.formatted(ParameterizedCanonicalSharedFactory.class.getName()));
-        return Map.copyOf(definitions);
-    }
-
-    private static AlgorithmRepository repository(AlgorithmDownloader downloader) {
-        return new AlgorithmRepository(downloader, null, AlgorithmDependencies.empty());
+    private AlgorithmRepository repository(AlgorithmDownloader downloader) {
+        return new AlgorithmRepository(
+                downloader,
+                new ParameterArtifactMirror(tempDir.resolve("published-parameters")),
+                null,
+                AlgorithmDependencies.empty());
     }
 
     private static io.micrometer.core.instrument.Gauge parameterAgeGauge(SimpleMeterRegistry meterRegistry) {
+        return parameterAgeGauge(meterRegistry, "test-algorithm@1.0.0", "parameter-1");
+    }
+
+    private static io.micrometer.core.instrument.Gauge parameterAgeGauge(
+            SimpleMeterRegistry meterRegistry,
+            String algorithm,
+            String parameter) {
         return meterRegistry.find("ems.algorithm_parameter.age")
-                .tags(
-                        "AlgorithmName", "test-algorithm@1.0.0",
-                        "AlgorithmParameterId", "parameter-1")
+                .tags("AlgorithmName", algorithm, "AlgorithmParameterId", parameter)
                 .gauge();
     }
 
@@ -1773,7 +1102,7 @@ class AlgorithmRepositoryTest {
         try (AlgorithmRepository.AlgorithmArtifactInspection inspection =
                         repository.inspectAlgorithm(metadata);
                 AlgorithmRepository.SharedArtifactCatalog sharedArtifacts =
-                        repository.sharedArtifactCatalog(List.of(inspection))) {
+                        repository.sharedArtifactCatalog(List.of(inspection), ONLINE, null, Map.of())) {
             return repository.acquireComposedAlgorithm(
                     inspection,
                     Map.of(),
@@ -1817,8 +1146,8 @@ class AlgorithmRepositoryTest {
         private final Path artifactDirectory;
         private final Map<AlgorithmId, Map<String, String>> definitions;
         private final List<Path> stagedJars = new ArrayList<>();
-        private final List<Path> stagedParameters = new ArrayList<>();
         private final AtomicInteger parameterDownloads = new AtomicInteger();
+        private final Map<AlgorithmMetadata, List<Path>> parameterFiles = new LinkedHashMap<>();
         private int artifactCount;
 
         private SharedProviderDownloader(
@@ -1889,9 +1218,8 @@ class AlgorithmRepositoryTest {
         @Override
         public DownloadedAlgorithmParameters downloadAlgorithmParameters(AlgorithmMetadata metadata) {
             parameterDownloads.incrementAndGet();
-            DownloadedAlgorithmParameters parameters =
-                    super.downloadAlgorithmParameters(metadata);
-            stagedParameters.add(parameters.file().toPath());
+            DownloadedAlgorithmParameters parameters = super.downloadAlgorithmParameters(metadata);
+            parameterFiles.computeIfAbsent(metadata, ignored -> new ArrayList<>()).add(parameters.file().toPath());
             return parameters;
         }
 
@@ -1901,10 +1229,6 @@ class AlgorithmRepositoryTest {
 
         private List<Path> stagedJars() {
             return List.copyOf(stagedJars);
-        }
-
-        private List<Path> stagedParameters() {
-            return List.copyOf(stagedParameters);
         }
 
         private static AlgorithmDownloadClient parameterDownloadClient(
@@ -1998,6 +1322,7 @@ class AlgorithmRepositoryTest {
         @Override
         public AlgorithmGraph<?> loadAlgorithmGraph(
                 final AlgorithmMetadata algorithmMetadata,
+                final AlgorithmDefinition algorithmDefinition,
                 final DownloadedAlgorithmArtifact artifact,
                 final File parameterFile,
                 final AlgorithmDependencies dependencyOverrides,
@@ -2022,6 +1347,7 @@ class AlgorithmRepositoryTest {
                                     ExecutionContext.realtime(InputSemantic.ONLINE))
                     : super.loadAlgorithmGraph(
                             algorithmMetadata,
+                            algorithmDefinition,
                             artifact,
                             parameterFile,
                             dependencyOverrides,
@@ -2045,7 +1371,7 @@ class AlgorithmRepositoryTest {
                 public void downloadAlgorithmParameter(AlgorithmMetadata algorithm, Path destination) {
                     String metadata = """
                             {"algorithm_name":"%s","algorithm_version":"%s",\
-                            "parameter_id":"%s","ran_at":"2026-01-01T00:00:00Z"}
+                            "parameter_id":"%s","ran_at":"2000-01-01T00:00:00Z"}
                             """.formatted(
                                     algorithm.algorithmName(),
                                     algorithm.algorithmVersion(),

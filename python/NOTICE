@@ -1,4 +1,12 @@
-Hotvect includes code from third-party projects under the Apache License, Version 2.0.
+Hotvect includes third-party code and dependencies under their respective licenses.
+
+The online-util, offline-util, and Spark assembled JARs retain available
+dependency license and notice files under META-INF/third-party, grouped by
+Maven coordinates. These JARs and the executable demo JAR include Netty's
+licenses and attributions in META-INF/third-party/NETTY-NOTICES.txt.
+
+The demo JAR packages its other dependencies as nested JARs in BOOT-INF/lib;
+those JARs may contain their own license and notice files.
 
 Third-party attributions:
 
@@ -11,3 +19,33 @@ Third-party attributions:
    File: hotvect-core/src/main/java/com/hotvect/core/util/DoubleFormatUtils.java
    This file includes code derived from an Apache Software Foundation work.
    The original Apache 2.0 source header is preserved in the file.
+
+3. Google Guava
+   HashUtils adapts Murmur3_32HashFunction. Copyright (C) 2011 The Guava Authors.
+   Guava is licensed under Apache License 2.0. Austin Appleby placed the
+   original MurmurHash3 algorithm in the public domain.
+
+4. Apache Commons Math
+   MathUtils adapts EnumeratedDistribution from Commons Math 3.6.1 under
+   Apache License 2.0. Hotvect modifies normalization and returns both the
+   sampled index and its probability.
+
+5. Dropwizard Metrics
+   UniformReservoir adapts the reservoir sampler from Dropwizard Metrics,
+   licensed under Apache License 2.0. The Hotvect version samples generic
+   object values.
+
+6. ROC comparison
+   File: hotvect/stats/compare_auc_delong_xu.py
+   Source: https://github.com/yandexdataschool/roc_comparison
+   Copyright (c) 2021 Nikita Kazeev. See LICENSE.roc-comparison for the MIT license.
+
+   The ROC comparison adapts the midrank and fastDeLong functions from VMAF.
+   Copyright 2016-2017, Netflix, Inc. The historical VMAF implementation
+   is licensed under Apache License 2.0, included in LICENSE.
+   Source: https://github.com/Netflix/vmaf/blob/5a472936d1a8e31138a59f2bf563c419c6f899d9/python/src/vmaf/tools/sigproc.py
+
+7. Documentation icon
+    Chili Pepper Chili, from the Food And Drinks 6 collection on SVG Repo.
+    Source: https://www.svgrepo.com/svg/207763/chili-pepper-chili
+    License: SVG Repo License, https://www.svgrepo.com/page/licensing/#SVG%20Repo

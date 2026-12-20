@@ -7,16 +7,28 @@ import com.hotvect.api.algodefinition.AlgorithmInstance;
 import com.hotvect.api.algodefinition.AlgorithmParameterMetadata;
 import com.hotvect.api.algodefinition.AlgorithmRuntimeId;
 import com.hotvect.api.algodefinition.ParameterizedAlgorithmId;
+import com.hotvect.api.algorithms.Algorithm;
 import com.hotvect.api.execution.ExecutionContext;
+import com.hotvect.api.execution.InputSemantic;
+import com.hotvect.api.execution.WorkloadMode;
 import com.hotvect.onlineutils.experimentmanagement.algodownload.AlgorithmDownloader;
 import com.hotvect.onlineutils.experimentmanagement.algodownload.DownloadedAlgorithmArtifact;
 import com.hotvect.onlineutils.experimentmanagement.algodownload.DownloadedAlgorithmParameters;
+import com.hotvect.onlineutils.experimentmanagement.algodownload.ParameterArtifactMirror;
 import com.hotvect.onlineutils.experimentmanagement.models.AlgorithmMetadata;
+import com.hotvect.onlineutils.experimentmanagement.models.ParameterRevision;
+import com.hotvect.onlineutils.experimentmanagement.httpclient.FileExperimentManagementStateSource;
+import com.hotvect.onlineutils.experimentmanagement.ExperimentManagementStateSource;
 import com.hotvect.onlineutils.hotdeploy.AlgorithmArtifactProvider;
 import com.hotvect.onlineutils.hotdeploy.AlgorithmGraph;
 import com.hotvect.onlineutils.hotdeploy.AlgorithmGraphDependencies;
 import com.hotvect.onlineutils.hotdeploy.AlgorithmGraphInspection;
 import com.hotvect.onlineutils.hotdeploy.SharedNodeInterner;
+import com.hotvect.onlineutils.hotdeploy.PreparedFeatureExtraction;
+import com.hotvect.onlineutils.hotdeploy.ParameterArtifactType;
+import com.hotvect.onlineutils.hotdeploy.ParameterStateLoader;
+import com.hotvect.onlineutils.hotdeploy.ParameterStore;
+import com.hotvect.onlineutils.hotdeploy.ParameterRevisionIndex;
 import com.hotvect.onlineutils.hotdeploy.util.AlgorithmUtils;
 import com.hotvect.onlineutils.hotdeploy.util.MalformedAlgorithmException;
 import com.hotvect.onlineutils.util.Closeables;
@@ -25,7 +37,10 @@ import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Tags;
 import java.io.File;
 import java.io.IOException;
+import java.net.URI;
+import java.nio.file.Path;
 import java.time.Instant;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -40,6 +55,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
+import java.util.function.BiFunction;
 import java.util.function.Supplier;
 import java.util.zip.ZipFile;
 import org.slf4j.Logger;
@@ -66,17 +82,25 @@ final class AlgorithmRepository implements AutoCloseable {
     private final Map<GraphKey, GraphOwner> liveGraphs = new HashMap<>();
     private final Map<SharedNodeRevision, GraphOwner> liveSharedNodes = new HashMap<>();
     private final Map<AlgorithmId, ArtifactHolder> artifactHolders = new HashMap<>();
+    private final Map<ParameterArchiveKey, ParameterArchiveOwner> parameterArchives = new HashMap<>();
+    private final Map<AlgorithmId, IncrementalStateOwner> incrementalStates = new HashMap<>();
+    private final Map<AlgorithmId, HistoricalStateOwner> historicalStates = new HashMap<>();
     private final SharedParameterMetadataCache sharedParameterMetadata = new SharedParameterMetadataCache();
     private final AlgorithmDownloader algorithmDownloader;
+    private final ParameterArtifactMirror parameterArtifactMirror;
     private final AlgorithmDependencies applicationBindings;
     private final AlgorithmAgeMetrics algorithmAgeMetrics;
     private boolean closed;
 
     AlgorithmRepository(
             AlgorithmDownloader algorithmDownloader,
+            ParameterArtifactMirror parameterArtifactMirror,
             MeterRegistry meterRegistry,
             AlgorithmDependencies applicationBindings) {
         this.algorithmDownloader = Objects.requireNonNull(algorithmDownloader, "algorithmDownloader must not be null");
+        this.parameterArtifactMirror = Objects.requireNonNull(
+                parameterArtifactMirror,
+                "parameterArtifactMirror must not be null");
         this.applicationBindings = Objects.requireNonNull(
                 applicationBindings,
                 "applicationBindings must not be null");
@@ -85,6 +109,12 @@ final class AlgorithmRepository implements AutoCloseable {
 
     /** Inspects one staged artifact while retaining it for the caller's preparation scope. */
     AlgorithmArtifactInspection inspectAlgorithm(AlgorithmMetadata algorithmMetadata) {
+        return inspectEffectiveAlgorithm(algorithmMetadata, null);
+    }
+
+    /** Inspects an offline root with its explicit effective definition. */
+    AlgorithmArtifactInspection inspectEffectiveAlgorithm(
+            AlgorithmMetadata algorithmMetadata, AlgorithmDefinition effectiveDefinition) {
         Objects.requireNonNull(algorithmMetadata, "algorithmMetadata must not be null");
         requireOpen();
         ArtifactLease artifact = acquireArtifact(algorithmMetadata);
@@ -97,6 +127,13 @@ final class AlgorithmRepository implements AutoCloseable {
                         "Algorithm JAR contains " + definition.algorithmId()
                                 + " but the configured selection is " + algorithmMetadata.algorithmId());
             }
+            if (effectiveDefinition != null) {
+                if (!effectiveDefinition.algorithmId().equals(definition.algorithmId())) {
+                    throw new IllegalArgumentException(
+                            "Effective definition must describe packaged algorithm " + definition.algorithmId());
+                }
+                definition = effectiveDefinition;
+            }
             AlgorithmGraphInspection inspection = artifact.artifact().inspectGraph(
                     definition,
                     applicationBindings);
@@ -105,6 +142,7 @@ final class AlgorithmRepository implements AutoCloseable {
                     artifact,
                     inspection.rootDefinition(),
                     inspection.reachableSlotNames(),
+                    inspection.optionalSlotNames(),
                     inspection.packagedDefinitions(),
                     inspection.sharedDependencies());
         } catch (RuntimeException | Error failure) {
@@ -114,15 +152,31 @@ final class AlgorithmRepository implements AutoCloseable {
     }
 
     /** Builds the exact canonical shared-provider catalog for one complete resolved graph set. */
-    SharedArtifactCatalog sharedArtifactCatalog(Collection<AlgorithmArtifactInspection> inspections) {
+    SharedArtifactCatalog sharedArtifactCatalog(
+            Collection<AlgorithmArtifactInspection> inspections,
+            ExecutionContext executionContext,
+            ExperimentManagementStateSource stateSource,
+            Map<AlgorithmId, List<ParameterRevision>> parameterRevisions) {
         Objects.requireNonNull(inspections, "inspections must not be null");
         requireOpen();
-        return SharedArtifactCatalog.create(
+        Map<AlgorithmId, IncrementalSharedSelection> incremental;
+        try {
+            incremental = resolveIncrementalSharedStates(inspections, executionContext, stateSource, parameterRevisions);
+        } catch (RuntimeException | Error failure) {
+            Closeables.closeAfterFailure(failure, parameterArtifactMirror::clearDownloads);
+            throw failure;
+        }
+        parameterArtifactMirror.clearDownloads();
+        SharedArtifactCatalog catalog = SharedArtifactCatalog.create(
                 inspections,
-                algorithmDownloader,
+                this::acquireParameterArchive,
                 sharedParameterMetadata,
                 this::acquireSharedNode,
+                this::acquireIncrementalSharedNode,
+                incremental,
                 applicationBindings);
+        retireUnselectedIncrementalStates(incremental.keySet());
+        return catalog;
     }
 
     /** Returns a new lease on the effective graph, reusing an unchanged retained graph. */
@@ -137,7 +191,7 @@ final class AlgorithmRepository implements AutoCloseable {
         Objects.requireNonNull(snapshotSharedArtifacts, "snapshotSharedArtifacts must not be null");
         requireOpen();
         SelectedSharedArtifacts sharedArtifacts = snapshotSharedArtifacts.requiredBy(inspection);
-        DownloadedAlgorithmParameters resolvedParameters = inspection.metadata.hasParameter()
+        ParameterArchiveLease resolvedParameters = inspection.metadata.hasParameter()
                         && inspection.metadata.latestAlgorithmParameter() == null
                 ? snapshotSharedArtifacts.stagedParameters(inspection)
                 : null;
@@ -180,6 +234,8 @@ final class AlgorithmRepository implements AutoCloseable {
     /** Stops new preparation; outstanding leases remain responsible for their resources. */
     @Override
     public void close() {
+        List<IncrementalStateOwner> stateOwners;
+        List<HistoricalStateOwner> historyOwners;
         synchronized (lifecycleLock) {
             if (closed) {
                 return;
@@ -188,18 +244,29 @@ final class AlgorithmRepository implements AutoCloseable {
             liveGraphs.clear();
             liveSharedNodes.clear();
             artifactHolders.clear();
+            parameterArchives.clear();
             sharedParameterMetadata.clear();
+            stateOwners = List.copyOf(incrementalStates.values());
+            incrementalStates.clear();
+            historyOwners = List.copyOf(historicalStates.values());
+            historicalStates.clear();
         }
         if (algorithmAgeMetrics != null) {
             algorithmAgeMetrics.close();
         }
+        ArrayList<AutoCloseable> resources = new ArrayList<>(stateOwners);
+        resources.addAll(historyOwners);
+        resources.add(parameterArtifactMirror);
+        Closeables.closeAll(
+                "Failed to close incremental parameter states",
+                resources.toArray(AutoCloseable[]::new));
     }
 
     private GraphOwner loadGraph(
             GraphKey graphKey,
             AlgorithmArtifactInspection inspection,
             AlgorithmMetadata algorithmMetadata,
-            DownloadedAlgorithmParameters stagedRootParameters,
+            ParameterArchiveLease stagedRootParameters,
             Map<String, CachedAlgorithmGraph> selectedDependencies,
             SelectedSharedArtifacts sharedArtifacts,
             ExecutionContext executionContext) {
@@ -209,26 +276,28 @@ final class AlgorithmRepository implements AutoCloseable {
         ArtifactLease rootArtifact = inspection.artifact;
         List<ArtifactLease> retainedArtifacts = List.of();
         List<CachedAlgorithmGraph> retainedDependencies = List.of();
+        ParameterArchiveLease retainedParameters = null;
         AlgorithmGraph<?> graph = null;
         AlgorithmAgeMetricLease ageMetricLease = AlgorithmAgeMetricLease.NOOP;
         try {
             retainedArtifacts = retainArtifacts(rootArtifact, sharedArtifacts);
             retainedDependencies = retainGraphs(selectedDependencies);
+            retainedParameters = stagedRootParameters == null ? null : stagedRootParameters.retain();
             long loadStartNanos = System.nanoTime();
             graph = algorithmDownloader.loadAlgorithmGraph(
                     algorithmMetadata,
+                    inspection.definition,
                     rootArtifact.artifact(),
                     stagedRootParameters == null ? null : stagedRootParameters.file(),
                     applicationBindings,
                     algorithmGraphs(selectedDependencies),
                     rootArtifact.source(),
                     sharedArtifacts.providers(),
-                    new RuntimeSharedNodeInterner(
-                            sharedArtifacts.sharedNodeRevisions()),
+                    new RuntimeSharedNodeInterner(sharedArtifacts),
                     executionContext);
             validateLoadedGraph(graph, algorithmMetadata);
             if (algorithmMetadata.hasParameter()) {
-                ageMetricLease = registerAgeMetric(graph.root(), algorithmMetadata);
+                ageMetricLease = registerAgeMetric(graph.root());
             }
 
             long loadDurationMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - loadStartNanos);
@@ -248,6 +317,7 @@ final class AlgorithmRepository implements AutoCloseable {
                     graph,
                     retainedDependencies,
                     retainedArtifacts,
+                    retainedParameters,
                     ageMetricLease);
         } catch (RuntimeException | Error failure) {
             if (graph != null) {
@@ -259,16 +329,64 @@ final class AlgorithmRepository implements AutoCloseable {
             }
             Closeables.closeAfterFailure(
                     failure,
-                    ageMetricLease);
+                    ageMetricLease,
+                    retainedParameters);
             closeAfterFailure(retainedDependencies, failure);
             closeAfterFailure(retainedArtifacts, failure);
             throw failure;
         }
     }
 
+    ComposedFeatures prepareComposedFeatures(
+            AlgorithmArtifactInspection inspection,
+            Map<String, CachedAlgorithmGraph> selectedDependencies,
+            SharedArtifactCatalog snapshotSharedArtifacts,
+            ExecutionContext executionContext) {
+        SelectedSharedArtifacts shared = snapshotSharedArtifacts.requiredBy(inspection);
+        List<ArtifactLease> artifacts = List.of();
+        List<CachedAlgorithmGraph> dependencies = List.of();
+        ParameterArchiveLease retainedParameters = null;
+        PreparedFeatureExtraction<?> features = null;
+        try {
+            artifacts = retainArtifacts(inspection.artifact, shared);
+            dependencies = retainGraphs(selectedDependencies);
+            ParameterArchiveLease parameters = snapshotSharedArtifacts.stagedParameters(inspection);
+            retainedParameters = parameters == null ? null : parameters.retain();
+            AlgorithmArtifactProvider provider = inspection.artifact.artifact().asProvider(
+                    inspection.artifact.source(), parameters == null ? null : parameters.file());
+            features = provider.factory().loadFeatureExtractionFromArtifactSet(
+                    inspection.definition, provider.parameterFile(), applicationBindings,
+                    algorithmGraphs(selectedDependencies), provider.source(), shared.providers(),
+                    new RuntimeSharedNodeInterner(shared), executionContext);
+            ArrayList<AutoCloseable> owners = new ArrayList<>(dependencies);
+            owners.addAll(artifacts);
+            if (retainedParameters != null) {
+                owners.add(retainedParameters);
+            }
+            return new ComposedFeatures(inspection.definition, features, List.copyOf(owners));
+        } catch (RuntimeException | Error failure) {
+            Closeables.closeAfterFailure(failure, features, retainedParameters);
+            closeAfterFailure(dependencies, failure);
+            closeAfterFailure(artifacts, failure);
+            throw failure;
+        }
+    }
+
+    record ComposedFeatures(
+            AlgorithmDefinition definition, PreparedFeatureExtraction<?> features,
+            List<AutoCloseable> owners) implements AutoCloseable {
+        @Override
+        public void close() {
+            ArrayList<AutoCloseable> resources = new ArrayList<>();
+            resources.add(features);
+            resources.addAll(owners);
+            Closeables.closeAll("Could not close composed encoding features", resources.toArray(AutoCloseable[]::new));
+        }
+    }
+
     private static AlgorithmMetadata resolveParameterIdentity(
             AlgorithmArtifactInspection inspection,
-            DownloadedAlgorithmParameters stagedParameters) {
+            ParameterArchiveLease stagedParameters) {
         AlgorithmMetadata configured = inspection.metadata;
         if (!configured.hasParameter() || configured.latestAlgorithmParameter() != null) {
             return configured;
@@ -278,6 +396,30 @@ final class AlgorithmRepository implements AutoCloseable {
                 Objects.requireNonNull(stagedParameters, "stagedParameters must not be null").file(),
                 true);
         return configured.withParameterId(embedded.parameterId());
+    }
+
+    private ParameterArchiveLease acquireParameterArchive(AlgorithmMetadata metadata) {
+        ParameterArchiveKey key = ParameterArchiveKey.from(metadata);
+        synchronized (lifecycleLock) {
+            requireOpen();
+            ParameterArchiveOwner cached = parameterArchives.get(key);
+            if (cached != null) {
+                cached.references++;
+                return new ParameterArchiveLease(cached);
+            }
+        }
+        ParameterArchiveLease loaded = new ParameterArchiveLease(new ParameterArchiveOwner(
+                key, algorithmDownloader.downloadAlgorithmParameters(metadata)));
+        try {
+            synchronized (lifecycleLock) {
+                requireOpen();
+                parameterArchives.put(key, loaded.owner);
+            }
+            return loaded;
+        } catch (RuntimeException | Error failure) {
+            Closeables.closeAfterFailure(failure, loaded);
+            throw failure;
+        }
     }
 
     private ArtifactLease acquireArtifact(AlgorithmMetadata algorithmMetadata) {
@@ -341,20 +483,22 @@ final class AlgorithmRepository implements AutoCloseable {
         }
     }
 
-    private AlgorithmAgeMetricLease registerAgeMetric(
-            AlgorithmInstance<?> algorithmInstance,
-            AlgorithmMetadata algorithmMetadata) {
+    private AlgorithmAgeMetricLease registerAgeMetric(AlgorithmInstance<?> algorithmInstance) {
         if (algorithmAgeMetrics == null) {
+            return AlgorithmAgeMetricLease.NOOP;
+        }
+        AlgorithmParameterMetadata parameter = algorithmInstance.algorithmParameterMetadata();
+        if (parameter == null) {
             return AlgorithmAgeMetricLease.NOOP;
         }
         String fullAlgorithmName = String.format(
                 "%s@%s",
-                algorithmMetadata.algorithmName(),
-                algorithmMetadata.algorithmVersion());
+                algorithmInstance.algorithmDefinition().algorithmId().algorithmName(),
+                algorithmInstance.algorithmDefinition().algorithmId().algorithmVersion());
         return algorithmAgeMetrics.acquire(
                 fullAlgorithmName,
-                algorithmMetadata.latestAlgorithmParameter(),
-                algorithmInstance.algorithmParameterMetadata().ranAt());
+                parameter.parameterId(),
+                parameter.ranAt());
     }
 
     private static GraphKey graphKey(
@@ -457,6 +601,309 @@ final class AlgorithmRepository implements AutoCloseable {
         }
     }
 
+    private Map<AlgorithmId, IncrementalSharedSelection> resolveIncrementalSharedStates(
+            Collection<AlgorithmArtifactInspection> inspections,
+            ExecutionContext executionContext,
+            ExperimentManagementStateSource stateSource,
+            Map<AlgorithmId, List<ParameterRevision>> parameterRevisions) {
+        boolean offline = executionContext.workloadMode() == WorkloadMode.BATCH
+                && executionContext.inputSemantic() == InputSemantic.OFFLINE;
+        Set<AlgorithmId> required = new LinkedHashSet<>();
+        inspections.forEach(inspection -> required.addAll(inspection.sharedDependencies));
+        LinkedHashMap<AlgorithmId, IncrementalSharedSelection> selections = new LinkedHashMap<>();
+        for (AlgorithmArtifactInspection inspection : inspections) {
+            AlgorithmId algorithmId = inspection.definition.algorithmId();
+            if (!required.contains(algorithmId) || !usesParameterPatches(inspection.definition)) {
+                continue;
+            }
+            if (selections.containsKey(algorithmId)) {
+                throw new IllegalArgumentException(
+                        "Incremental shared dependency has more than one selected artifact: " + algorithmId);
+            }
+            selections.put(algorithmId, offline
+                    ? resolveHistoricalSharedState(inspection, executionContext, stateSource, parameterRevisions.get(algorithmId))
+                    : resolveIncrementalSharedState(inspection, executionContext, parameterRevisions.get(algorithmId), stateSource == null));
+        }
+        return Map.copyOf(selections);
+    }
+
+    private IncrementalSharedSelection resolveIncrementalSharedState(
+            AlgorithmArtifactInspection inspection,
+            ExecutionContext executionContext,
+            List<ParameterRevision> parameterRevisions, boolean explicitHistory) {
+        AlgorithmMetadata metadata = inspection.metadata;
+        if (explicitHistory && parameterRevisions != null) {
+            var latest = ParameterRevision.latest(parameterRevisions);
+            metadata = new AlgorithmMetadata(metadata.algorithmName(), metadata.algorithmVersion(), latest.parameterId(),
+                    metadata.absoluteS3AlgorithmJarPath(), latest.uri());
+        }
+        AlgorithmDefinition definition = inspection.definition;
+        try {
+            StateKey key = StateKey.from(metadata);
+            IncrementalStateOwner current = incrementalStates.get(definition.algorithmId());
+            if (current != null && current.key.sameCode(key)
+                    && current.loaded.metadata().parameter().parameterId().equals(metadata.latestAlgorithmParameter())) {
+                return new IncrementalSharedSelection(current.loaded.metadata().parameter(), metadata, current.loaded::graph);
+            }
+            if (parameterRevisions == null) {
+                // A fixed composition pins its archive explicitly; local directories may supply its predecessors.
+                String path = metadata.absoluteS3AlgorithmParameterPath();
+                var pinned = ParameterStore.inspect(parameterArtifactMirror.materialize(path), definition);
+                ParameterStore store = "file".equals(URI.create(path).getScheme())
+                        ? mountedStore(metadata, definition)
+                        : new ParameterStore(List.of(pinned));
+                String parameterId = metadata.latestAlgorithmParameter() == null
+                        ? pinned.parameterId()
+                        : metadata.latestAlgorithmParameter();
+                var replacement = loadIncrementalState(inspection, executionContext, key, store.resolve(parameterId));
+                incrementalStates.put(definition.algorithmId(), replacement);
+                Closeables.closeAll("Failed to retire replaced incremental state", current);
+                return new IncrementalSharedSelection(replacement.loaded.metadata().parameter(), metadata, replacement.loaded::graph);
+            }
+            var index = new ParameterRevisionIndex(parameterRevisions);
+            ParameterRevision target = index.artifact(metadata.latestAlgorithmParameter());
+            List<ParameterRevision> changes = null;
+            if (current != null && current.key.sameCode(key)
+                    && target.trainingCutoffTime().isAfter(current.loaded.metadata().trainingCutoffTime())) {
+                changes = index.updatesTo(current.loaded.metadata().trainingCutoffTime(), target.parameterId()).orElse(null);
+            }
+            if (changes != null) {
+                advanceIncrementalState(current, materializeRevisions(definition, changes));
+            } else {
+                var selected = index.resolve(target.parameterId());
+                var chain = materializeRevisions(definition, selected);
+                IncrementalStateOwner replacement = loadIncrementalState(inspection, executionContext, key, chain);
+                incrementalStates.put(definition.algorithmId(), replacement);
+                Closeables.closeAll("Failed to retire replaced incremental state", current);
+                current = replacement;
+            }
+            return new IncrementalSharedSelection(
+                    current.loaded.metadata().parameter(),
+                    metadata,
+                    current.loaded::graph);
+        } catch (RuntimeException | Error failure) {
+            throw failure;
+        } catch (Exception failure) {
+            throw new IllegalStateException(
+                    "Could not resolve incremental shared state " + definition.algorithmId(),
+                    failure);
+        }
+    }
+
+    private IncrementalSharedSelection resolveHistoricalSharedState(
+            AlgorithmArtifactInspection inspection,
+            ExecutionContext executionContext,
+            ExperimentManagementStateSource stateSource,
+            List<ParameterRevision> suppliedRevisions) {
+        AlgorithmMetadata metadata = resolveExactSnapshotIdentity(inspection.metadata);
+        AlgorithmDefinition definition = inspection.definition;
+        try {
+            StateKey key = StateKey.from(metadata);
+            HistoricalStateOwner current = historicalStates.get(definition.algorithmId());
+            if (current == null) {
+                List<ParameterStore.HistoryStep> timeline = historicalTimeline(metadata, definition, stateSource, suppliedRevisions);
+                current = loadHistoricalState(
+                        inspection,
+                        executionContext,
+                        key,
+                        timeline,
+                        patchInterval(definition),
+                        assumedDelay(definition), (stateSource != null || suppliedRevisions == null)
+                                && !(stateSource instanceof FileExperimentManagementStateSource file
+                                    && file.overridesParameters(definition.algorithmId())));
+                historicalStates.put(definition.algorithmId(), current);
+            } else if (!current.key().equals(key)) {
+                throw new IllegalArgumentException(
+                        "One offline runtime cannot select two histories for " + definition.algorithmId());
+            }
+            return new IncrementalSharedSelection(
+                    current.metadata(),
+                    metadata,
+                    current.loaded()::graph);
+        } catch (RuntimeException | Error failure) {
+            throw failure;
+        } catch (Exception failure) {
+            throw new IllegalStateException(
+                    "Could not resolve historical shared state " + definition.algorithmId(),
+                    failure);
+        }
+    }
+
+    /** Offline compositions may identify the exact archive by URI without repeating its ID. */
+    private static AlgorithmMetadata resolveExactSnapshotIdentity(AlgorithmMetadata metadata) {
+        if (!metadata.hasParameter() || metadata.latestAlgorithmParameter() != null) return metadata;
+        String filename = Path.of(URI.create(metadata.absoluteS3AlgorithmParameterPath()).getPath())
+                .getFileName().toString();
+        String suffix = ParameterArtifactType.SNAPSHOT.suffix();
+        if (!filename.endsWith(suffix)) {
+            throw new IllegalArgumentException("Historical selection must name a complete parameter snapshot: "
+                    + metadata.absoluteS3AlgorithmParameterPath());
+        }
+        return metadata.withParameterId(filename.substring(0, filename.length() - suffix.length()));
+    }
+
+    private static ParameterStore mountedStore(AlgorithmMetadata metadata, AlgorithmDefinition definition) throws IOException {
+        return ParameterStore.discoverContaining(Path.of(URI.create(metadata.absoluteS3AlgorithmParameterPath())), definition);
+    }
+
+    private List<ParameterStore.HistoryStep> historicalTimeline(AlgorithmMetadata metadata, AlgorithmDefinition definition,
+            ExperimentManagementStateSource stateSource, List<ParameterRevision> suppliedRevisions) throws Exception {
+        if (stateSource == null && suppliedRevisions != null) {
+            var index = new ParameterRevisionIndex(suppliedRevisions);
+            var result = new ArrayList<ParameterStore.HistoryStep>();
+            for (var step : index.historyFrom(metadata.latestAlgorithmParameter())) {
+                result.add(new ParameterStore.HistoryStep(materializeRevision(definition, step.artifact()), step.parameterIds()));
+            }
+            return List.copyOf(result);
+        }
+        if (stateSource == null) {
+            return mountedStore(metadata, definition).historyFrom(metadata.latestAlgorithmParameter());
+        }
+        ParameterRevision first = stateSource.getParameterRevision(metadata.latestAlgorithmParameter());
+        if (first.artifactType().equals("patch")) {
+            // The binding preserves the selected target; replay starts from its bootstrap.
+            first = stateSource.getLatestSnapshot(definition.algorithmId(), first.baseTrainingCutoffTime());
+            if (first == null) {
+                throw new IllegalArgumentException("No bootstrap snapshot for " + definition.algorithmId()
+                        + " at or before the base of " + metadata.latestAlgorithmParameter());
+            }
+        }
+        var revisions = new ArrayList<ParameterRevision>();
+        revisions.add(first);
+        Instant historyThrough = Instant.now();
+        revisions.addAll(stateSource.getParameterRevisions(
+                definition.algorithmId(), first.trainingCutoffTime(), historyThrough));
+        var result = new ArrayList<ParameterStore.HistoryStep>();
+        for (var step : new ParameterRevisionIndex(revisions).historyFrom(first.parameterId())) {
+            result.add(new ParameterStore.HistoryStep(materializeRevision(definition, step.artifact()), step.parameterIds()));
+        }
+        return List.copyOf(result);
+    }
+
+    private List<ParameterStore.Artifact> materializeRevisions(AlgorithmDefinition definition, List<ParameterRevision> revisions)
+            throws IOException {
+        var artifacts = new ArrayList<ParameterStore.Artifact>();
+        for (ParameterRevision revision : revisions) artifacts.add(materializeRevision(definition, revision));
+        return List.copyOf(artifacts);
+    }
+
+    private ParameterStore.Artifact materializeRevision(AlgorithmDefinition definition, ParameterRevision revision) throws IOException {
+        return ParameterStore.inspect(parameterArtifactMirror.materialize(revision.uri()), definition);
+    }
+
+    private HistoricalStateOwner loadHistoricalState(
+            AlgorithmArtifactInspection inspection,
+            ExecutionContext executionContext,
+            StateKey key,
+            List<ParameterStore.HistoryStep> timeline,
+            Duration updateInterval,
+            Duration assumedDelay, boolean useRecordedParameters) throws Exception {
+        ArtifactLease artifact = inspection.artifact.retain();
+        try {
+            ParameterStateLoader<Object> loader = artifact.artifact()
+                    .asProvider(artifact.source(), null)
+                    .factory()
+                    .parameterStateLoader(inspection.definition, executionContext);
+            ParameterStateLoader.LoadedHistory<Object> loaded = loader.loadHistory(
+                    timeline, updateInterval, assumedDelay, useRecordedParameters);
+            return new HistoricalStateOwner(
+                    key,
+                    artifact,
+                    timeline.getLast().artifact().metadata().parameter(),
+                    loaded);
+        } catch (Exception | Error failure) {
+            Closeables.closeAfterFailure(failure, artifact);
+            throw failure;
+        }
+    }
+
+    private static Duration patchInterval(AlgorithmDefinition definition) {
+        var value = definition.rawAlgorithmDefinition().required("parameter_updates").required("patch_interval");
+        if (!value.isTextual()) {
+            throw new IllegalArgumentException("parameter_updates.patch_interval must be an ISO-8601 duration");
+        }
+        try {
+            Duration interval = Duration.parse(value.textValue());
+            if (interval.isNegative() || interval.isZero()) throw new IllegalArgumentException();
+            return interval;
+        } catch (RuntimeException error) {
+            throw new IllegalArgumentException(
+                    "parameter_updates.patch_interval must be a positive ISO-8601 duration", error);
+        }
+    }
+
+    private static Duration assumedDelay(AlgorithmDefinition definition) {
+        var updates = definition.rawAlgorithmDefinition().required("parameter_updates");
+        var value = updates.get("assumed_delay");
+        if (value == null) return Duration.ofMinutes(5);
+        if (!value.isTextual()) {
+            throw new IllegalArgumentException("parameter_updates.assumed_delay must be an ISO-8601 duration");
+        }
+        try {
+            Duration delay = Duration.parse(value.textValue());
+            if (delay.isNegative()) throw new IllegalArgumentException();
+            return delay;
+        } catch (RuntimeException error) {
+            throw new IllegalArgumentException(
+                    "parameter_updates.assumed_delay must be a non-negative ISO-8601 duration", error);
+        }
+    }
+
+    private static boolean usesParameterPatches(AlgorithmDefinition definition) {
+        var updates = definition.rawAlgorithmDefinition().get("parameter_updates");
+        return updates != null && updates.isObject() && updates.has("patch_interval");
+    }
+
+    private IncrementalStateOwner loadIncrementalState(
+            AlgorithmArtifactInspection inspection,
+            ExecutionContext executionContext,
+            StateKey key,
+            List<ParameterStore.Artifact> chain) throws Exception {
+        ArtifactLease artifact = inspection.artifact.retain();
+        try {
+            ParameterStateLoader<Object> loader = artifact.artifact()
+                    .asProvider(artifact.source(), null)
+                    .factory()
+                    .parameterStateLoader(inspection.definition, executionContext);
+            ParameterStateLoader.LoadedState<Object> loaded = loader.load(chain);
+            return new IncrementalStateOwner(key, artifact, loader, loaded);
+        } catch (Exception | Error failure) {
+            Closeables.closeAfterFailure(failure, artifact);
+            throw failure;
+        }
+    }
+
+    private static void advanceIncrementalState(
+            IncrementalStateOwner current, List<ParameterStore.Artifact> changes) throws Exception {
+        ParameterStateLoader.LoadedState<Object> candidate = current.loaded;
+        try {
+            for (ParameterStore.Artifact change : changes) {
+                var next = change.metadata().artifactType() == ParameterArtifactType.SNAPSHOT
+                        ? current.loader.snapshot(change) : current.loader.apply(candidate, change);
+                if (candidate != current.loaded) candidate.close();
+                candidate = next;
+            }
+        } catch (Exception | Error failure) {
+            if (candidate != current.loaded) Closeables.closeAfterFailure(failure, candidate);
+            throw failure;
+        }
+        var previous = current.loaded;
+        current.loaded = candidate;
+        previous.close();
+    }
+
+    private void retireUnselectedIncrementalStates(Set<AlgorithmId> selected) {
+        ArrayList<IncrementalStateOwner> retired = new ArrayList<>();
+        incrementalStates.entrySet().removeIf(entry -> {
+            if (selected.contains(entry.getKey())) return false;
+            retired.add(entry.getValue());
+            return true;
+        });
+        Closeables.closeAll(
+                "Failed to retire unselected incremental states",
+                retired.toArray(AutoCloseable[]::new));
+    }
+
     private CachedSharedNode acquireSharedNode(SharedNodeRevision revision) {
         synchronized (lifecycleLock) {
             requireOpen();
@@ -466,6 +913,26 @@ final class AlgorithmRepository implements AutoCloseable {
             }
             cached.references++;
             return new CachedSharedNode(cached);
+        }
+    }
+
+    private CachedSharedNode acquireIncrementalSharedNode(
+            SharedNodeRevision revision,
+            Supplier<AlgorithmGraph<?>> graphFactory) {
+        CachedSharedNode cached = acquireSharedNode(revision);
+        if (cached != null) {
+            return cached;
+        }
+        CachedSharedNode loaded = new CachedSharedNode(createSharedNode(revision, graphFactory, null));
+        try {
+            synchronized (lifecycleLock) {
+                requireOpen();
+                liveSharedNodes.put(revision, loaded.owner);
+            }
+            return loaded;
+        } catch (RuntimeException | Error failure) {
+            Closeables.closeAfterFailure(failure, loaded);
+            throw failure;
         }
     }
 
@@ -492,6 +959,7 @@ final class AlgorithmRepository implements AutoCloseable {
         private final ArtifactLease artifact;
         private final AlgorithmDefinition definition;
         private final Set<String> reachableSlotNames;
+        private final Set<String> optionalSlotNames;
         private final Map<AlgorithmId, AlgorithmDefinition> packagedDefinitions;
         private final Set<AlgorithmId> sharedDependencies;
 
@@ -500,6 +968,7 @@ final class AlgorithmRepository implements AutoCloseable {
                 ArtifactLease artifact,
                 AlgorithmDefinition definition,
                 Set<String> reachableSlotNames,
+                Set<String> optionalSlotNames,
                 Map<AlgorithmId, AlgorithmDefinition> packagedDefinitions,
                 Set<AlgorithmId> sharedDependencies) {
             this.metadata = Objects.requireNonNull(metadata, "metadata must not be null");
@@ -507,6 +976,8 @@ final class AlgorithmRepository implements AutoCloseable {
             this.definition = Objects.requireNonNull(definition, "definition must not be null");
             this.reachableSlotNames = Set.copyOf(
                     Objects.requireNonNull(reachableSlotNames, "reachableSlotNames must not be null"));
+            this.optionalSlotNames = Set.copyOf(
+                    Objects.requireNonNull(optionalSlotNames, "optionalSlotNames must not be null"));
             this.packagedDefinitions = Map.copyOf(
                     Objects.requireNonNull(packagedDefinitions, "packagedDefinitions must not be null"));
             this.sharedDependencies = Set.copyOf(
@@ -517,8 +988,21 @@ final class AlgorithmRepository implements AutoCloseable {
             return definition;
         }
 
+        ClassLoader artifactClassLoader() {
+            return artifact.artifact().asProvider(metadata.algorithmId().value(), null).classLoader();
+        }
+
         Set<String> reachableSlotNames() {
             return reachableSlotNames;
+        }
+
+        /** Reachable slots that are declared optional everywhere in this graph. */
+        Set<String> optionalSlotNames() {
+            return optionalSlotNames;
+        }
+
+        Set<AlgorithmId> sharedDependencies() {
+            return sharedDependencies;
         }
 
         @Override
@@ -527,7 +1011,7 @@ final class AlgorithmRepository implements AutoCloseable {
         }
     }
 
-    /** Snapshot-wide code and freshest-parameter selection for statically shared dependencies. */
+    /** Snapshot-wide fixed providers and independently published shared parameters. */
     static final class SharedArtifactCatalog implements AutoCloseable {
         private static final Comparator<AlgorithmId> BY_ALGORITHM_ID = Comparator
                 .comparing(AlgorithmId::algorithmName)
@@ -537,8 +1021,8 @@ final class AlgorithmRepository implements AutoCloseable {
         private final Map<AlgorithmId, ProviderSelection> providerSelections;
         private final Map<AlgorithmId, SharedNodeRevision> sharedNodeRevisions;
         private final Map<AlgorithmId, CachedSharedNode> retainedSharedNodes;
-        private final AlgorithmDownloader downloader;
-        private final Map<ParameterArchiveKey, DownloadedAlgorithmParameters> ownedParameterArchives;
+        private final Function<AlgorithmMetadata, ParameterArchiveLease> acquireParameters;
+        private final Map<ParameterArchiveKey, ParameterArchiveLease> ownedParameterArchives;
 
         private SharedArtifactCatalog(
                 Map<AlgorithmId, ArtifactLease> providers,
@@ -546,22 +1030,25 @@ final class AlgorithmRepository implements AutoCloseable {
                 Map<AlgorithmId, ProviderSelection> providerSelections,
                 Map<AlgorithmId, SharedNodeRevision> sharedNodeRevisions,
                 Map<AlgorithmId, CachedSharedNode> retainedSharedNodes,
-                AlgorithmDownloader downloader,
-                Map<ParameterArchiveKey, DownloadedAlgorithmParameters> ownedParameterArchives) {
+                Function<AlgorithmMetadata, ParameterArchiveLease> acquireParameters,
+                Map<ParameterArchiveKey, ParameterArchiveLease> ownedParameterArchives) {
             this.providers = retainProviders(providers);
             this.parameters = Collections.unmodifiableMap(new LinkedHashMap<>(parameters));
             this.providerSelections = immutableProviderSelections(providerSelections);
             this.sharedNodeRevisions = Map.copyOf(sharedNodeRevisions);
             this.retainedSharedNodes = Map.copyOf(retainedSharedNodes);
-            this.downloader = Objects.requireNonNull(downloader, "downloader must not be null");
+            this.acquireParameters = acquireParameters;
             this.ownedParameterArchives = new LinkedHashMap<>(ownedParameterArchives);
         }
 
         private static SharedArtifactCatalog create(
                 Collection<AlgorithmArtifactInspection> inspections,
-                AlgorithmDownloader downloader,
+                Function<AlgorithmMetadata, ParameterArchiveLease> acquireParameters,
                 SharedParameterMetadataCache metadataCache,
                 Function<SharedNodeRevision, CachedSharedNode> acquireSharedNode,
+                BiFunction<SharedNodeRevision, Supplier<AlgorithmGraph<?>>, CachedSharedNode>
+                        acquireIncrementalSharedNode,
+                Map<AlgorithmId, IncrementalSharedSelection> incrementalSelections,
                 AlgorithmDependencies applicationBindings) {
             ArrayList<ProviderCandidate> candidates = new ArrayList<>();
             java.util.TreeSet<AlgorithmId> required = new java.util.TreeSet<>(BY_ALGORITHM_ID);
@@ -572,8 +1059,7 @@ final class AlgorithmRepository implements AutoCloseable {
                         "inspections must not contain null");
                 resolvedInspections.add(resolved);
                 required.addAll(resolved.sharedDependencies);
-                resolved.packagedDefinitions.values().forEach(definition -> candidates.add(
-                        new ProviderCandidate(resolved.artifact, definition)));
+                candidates.add(new ProviderCandidate(resolved.artifact, resolved.definition));
             }
             candidates.sort(Comparator
                     .comparing((ProviderCandidate candidate) -> candidate.artifact().source())
@@ -587,12 +1073,13 @@ final class AlgorithmRepository implements AutoCloseable {
             }
 
             ArrayList<ParameterArchiveCandidate> parameterArchives = new ArrayList<>();
-            LinkedHashMap<ParameterArchiveKey, DownloadedAlgorithmParameters> stagedArchives = new LinkedHashMap<>();
+            LinkedHashMap<ParameterArchiveKey, ParameterArchiveLease> stagedArchives = new LinkedHashMap<>();
             LinkedHashMap<AlgorithmId, CachedSharedNode> retainedSharedNodes = new LinkedHashMap<>();
             LinkedHashSet<ParameterArchiveKey> activeParameterArchives = new LinkedHashSet<>();
             for (AlgorithmArtifactInspection inspection : resolvedInspections) {
                 if (inspection.metadata.hasParameter()
-                        && inspection.packagedDefinitions.keySet().stream().anyMatch(required::contains)) {
+                        && required.contains(inspection.definition.algorithmId())
+                        && !incrementalSelections.containsKey(inspection.definition.algorithmId())) {
                     activeParameterArchives.add(ParameterArchiveKey.from(inspection.metadata));
                 }
             }
@@ -600,13 +1087,14 @@ final class AlgorithmRepository implements AutoCloseable {
             try {
                 for (AlgorithmArtifactInspection inspection : resolvedInspections) {
                     if (inspection.metadata.hasParameter()
-                            && inspection.packagedDefinitions.keySet().stream().anyMatch(required::contains)) {
+                            && required.contains(inspection.definition.algorithmId())
+                            && !incrementalSelections.containsKey(inspection.definition.algorithmId())) {
                         ParameterArchiveKey key = ParameterArchiveKey.from(inspection.metadata);
                         ParameterArchiveInspection parameterInspection = metadataCache.getOrInspect(
                                 key,
                                 () -> {
-                                    DownloadedAlgorithmParameters archive =
-                                            downloader.downloadAlgorithmParameters(inspection.metadata);
+                                    ParameterArchiveLease archive =
+                                            acquireParameters.apply(inspection.metadata);
                                     stagedArchives.put(key, archive);
                                     return new ParameterArchiveInspection(
                                             inspectParameterMetadata(inspection, archive),
@@ -628,16 +1116,15 @@ final class AlgorithmRepository implements AutoCloseable {
                 LinkedHashMap<AlgorithmId, ProviderCandidate> selectedProviders = new LinkedHashMap<>();
                 for (AlgorithmId requiredId : required) {
                     List<ProviderCandidate> providersForAlgorithm = candidatesByAlgorithmId.get(requiredId);
-                    if (providersForAlgorithm == null || providersForAlgorithm.isEmpty()) {
-                        throw new IllegalArgumentException("No provider defines shared dependency " + requiredId);
+                    if (providersForAlgorithm == null || providersForAlgorithm.size() != 1) {
+                        throw new IllegalArgumentException(
+                                "Shared dependency requires exactly one independently selected artifact: " + requiredId);
                     }
-                    // Code is selected once by name@version from a deterministic provider. Parameter
-                    // selection is independent: every refresh chooses the newest logical data date,
-                    // then the latest rerun of that date, for this shared algorithm.
                     ProviderCandidate selectedProvider = providersForAlgorithm.getFirst();
-                    SharedParameterSelection selectedParameters = freshestParameters(
-                            requiredId,
-                            parameterArchives);
+                    IncrementalSharedSelection incremental = incrementalSelections.get(requiredId);
+                    SharedParameterSelection selectedParameters = incremental == null
+                            ? selectedParameters(requiredId, parameterArchives)
+                            : incremental.parameterSelection();
                     providers.put(requiredId, selectedProvider.artifact());
                     selectedProviders.put(requiredId, selectedProvider);
                     if (selectedParameters != null) {
@@ -658,7 +1145,10 @@ final class AlgorithmRepository implements AutoCloseable {
                 for (AlgorithmId requiredId : required) {
                     SharedParameterSelection selectedParameters = selectedParameterCandidates.get(requiredId);
                     SharedNodeRevision revision = sharedNodeRevisions.get(requiredId);
-                    CachedSharedNode retainedNode = acquireSharedNode.apply(revision);
+                    IncrementalSharedSelection incremental = incrementalSelections.get(requiredId);
+                    CachedSharedNode retainedNode = incremental == null
+                            ? acquireSharedNode.apply(revision)
+                            : acquireIncrementalSharedNode.apply(revision, incremental.graph());
                     if (retainedNode != null) {
                         retainedSharedNodes.put(requiredId, retainedNode);
                         if (selectedParameters != null) {
@@ -667,11 +1157,11 @@ final class AlgorithmRepository implements AutoCloseable {
                         continue;
                     }
                     if (selectedParameters != null) {
-                        DownloadedAlgorithmParameters selectedArchive = selectedParameters.archive();
+                        ParameterArchiveLease selectedArchive = selectedParameters.archive();
                         if (selectedArchive == null) {
                             selectedArchive = stagedArchives.computeIfAbsent(
                                     selectedParameters.key(),
-                                    ignored -> downloader.downloadAlgorithmParameters(
+                                    ignored -> acquireParameters.apply(
                                             selectedParameters.sourceMetadata()));
                         }
                         parameters.put(requiredId, selectedParameters.withArchive(selectedArchive));
@@ -683,11 +1173,11 @@ final class AlgorithmRepository implements AutoCloseable {
                         selections,
                         sharedNodeRevisions,
                         retainedSharedNodes,
-                        downloader,
+                        acquireParameters,
                         stagedArchives);
             } catch (RuntimeException | Error failure) {
                 closeAfterFailure(retainedSharedNodes.values(), failure);
-                closeParameterArchives(stagedArchives.values(), failure);
+                closeAfterFailure(stagedArchives.values(), failure);
                 throw failure;
             }
         }
@@ -772,7 +1262,7 @@ final class AlgorithmRepository implements AutoCloseable {
 
         private static Map<AlgorithmId, AlgorithmParameterMetadata> inspectParameterMetadata(
                 AlgorithmArtifactInspection inspection,
-                DownloadedAlgorithmParameters archive) {
+                ParameterArchiveLease archive) {
             LinkedHashMap<AlgorithmId, AlgorithmParameterMetadata> metadata = new LinkedHashMap<>();
             for (AlgorithmId algorithmId : inspection.packagedDefinitions.keySet()) {
                 if (containsParameterMetadata(archive.file(), algorithmId)) {
@@ -787,57 +1277,38 @@ final class AlgorithmRepository implements AutoCloseable {
             return Map.copyOf(metadata);
         }
 
-        private static SharedParameterSelection freshestParameters(
+        private static SharedParameterSelection selectedParameters(
                 AlgorithmId algorithmId,
                 List<ParameterArchiveCandidate> archives) {
-            Comparator<SharedParameterSelection> byFreshness = Comparator
-                    .comparing(SharedArtifactCatalog::lastTestTime)
-                    .thenComparing(selection -> selection.metadata().ranAt())
-                    .thenComparing(selection -> selection.metadata().parameterId())
-                    .thenComparing(selection -> selection.key().source());
-            SharedParameterSelection freshest = null;
             for (ParameterArchiveCandidate candidate : archives) {
-                AlgorithmParameterMetadata metadata = candidate.metadata().get(algorithmId);
-                if (metadata == null) {
+                if (!candidate.inspection().definition.algorithmId().equals(algorithmId)) {
                     continue;
                 }
-                SharedParameterSelection selection = new SharedParameterSelection(
+                AlgorithmParameterMetadata metadata = candidate.metadata().get(algorithmId);
+                if (metadata == null) {
+                    throw new IllegalArgumentException("Published shared parameter has no metadata for " + algorithmId);
+                }
+                String expectedId = candidate.inspection().metadata.latestAlgorithmParameter();
+                if (expectedId != null && !expectedId.equals(metadata.parameterId())) {
+                    throw new IllegalArgumentException("Published shared parameter identity differs from selection: " + algorithmId);
+                }
+                return new SharedParameterSelection(
                         metadata,
                         candidate.inspection().metadata,
                         candidate.archive(),
                         candidate.key());
-                lastTestTime(selection);
-                if (freshest == null || byFreshness.compare(selection, freshest) > 0) {
-                    freshest = selection;
-                }
             }
-            return freshest;
-        }
-
-        private static Instant lastTestTime(SharedParameterSelection selection) {
-            return selection.metadata().lastTestTime().orElseThrow(() -> new IllegalArgumentException(
-                    "Shared parameter metadata for " + selection.metadata().algorithmId()
-                            + " from " + selection.key().source()
-                            + " must contain last_test_time"));
+            return null;
         }
 
         private static boolean containsParameterMetadata(File archive, AlgorithmId algorithmId) {
+            if (archive.isDirectory()) {
+                return new File(archive, algorithmId.algorithmName() + "/algorithm-parameters.json").isFile();
+            }
             try (ZipFile zip = new ZipFile(archive)) {
                 return zip.getEntry(algorithmId.algorithmName() + "/algorithm-parameters.json") != null;
             } catch (IOException error) {
                 throw new MalformedAlgorithmException(error);
-            }
-        }
-
-        private static void closeParameterArchives(
-                Collection<DownloadedAlgorithmParameters> archives,
-                Throwable failure) {
-            for (DownloadedAlgorithmParameters archive : archives) {
-                try {
-                    archive.close();
-                } catch (Throwable closeFailure) {
-                    failure.addSuppressed(closeFailure);
-                }
             }
         }
 
@@ -865,14 +1336,14 @@ final class AlgorithmRepository implements AutoCloseable {
                     resources.toArray(AutoCloseable[]::new));
         }
 
-        private DownloadedAlgorithmParameters stagedParameters(
+        private ParameterArchiveLease stagedParameters(
                 AlgorithmArtifactInspection inspection) {
             if (!inspection.metadata.hasParameter()) {
                 return null;
             }
             return ownedParameterArchives.computeIfAbsent(
                     ParameterArchiveKey.from(inspection.metadata),
-                    ignored -> downloader.downloadAlgorithmParameters(inspection.metadata));
+                    ignored -> acquireParameters.apply(inspection.metadata));
         }
 
         private SelectedSharedArtifacts requiredBy(AlgorithmArtifactInspection inspection) {
@@ -957,7 +1428,7 @@ final class AlgorithmRepository implements AutoCloseable {
             AlgorithmArtifactInspection inspection,
             ParameterArchiveKey key,
             Map<AlgorithmId, AlgorithmParameterMetadata> metadata,
-            DownloadedAlgorithmParameters archive) {
+            ParameterArchiveLease archive) {
         private ParameterArchiveCandidate {
             Objects.requireNonNull(inspection, "inspection must not be null");
             Objects.requireNonNull(key, "key must not be null");
@@ -967,7 +1438,7 @@ final class AlgorithmRepository implements AutoCloseable {
 
     private record ParameterArchiveInspection(
             Map<AlgorithmId, AlgorithmParameterMetadata> metadata,
-            DownloadedAlgorithmParameters archive) {
+            ParameterArchiveLease archive) {
         private ParameterArchiveInspection {
             metadata = Map.copyOf(Objects.requireNonNull(metadata, "metadata must not be null"));
         }
@@ -994,7 +1465,7 @@ final class AlgorithmRepository implements AutoCloseable {
     private record SharedParameterSelection(
             AlgorithmParameterMetadata metadata,
             AlgorithmMetadata sourceMetadata,
-            DownloadedAlgorithmParameters archive,
+            ParameterArchiveLease archive,
             ParameterArchiveKey key) {
         private SharedParameterSelection {
             Objects.requireNonNull(metadata, "metadata must not be null");
@@ -1002,7 +1473,7 @@ final class AlgorithmRepository implements AutoCloseable {
             Objects.requireNonNull(key, "key must not be null");
         }
 
-        private SharedParameterSelection withArchive(DownloadedAlgorithmParameters stagedArchive) {
+        private SharedParameterSelection withArchive(ParameterArchiveLease stagedArchive) {
             return new SharedParameterSelection(
                     metadata,
                     sourceMetadata,
@@ -1021,19 +1492,91 @@ final class AlgorithmRepository implements AutoCloseable {
         private SharedParameterRevision revision() {
             return new SharedParameterRevision(
                     metadata.parameterId(),
-                    metadata.lastTestTime().orElseThrow(),
+                    metadata.trainingCutoffTime(),
                     metadata.ranAt());
         }
     }
 
     private record SharedParameterRevision(
             String parameterId,
-            Instant lastTestTime,
+            Optional<Instant> trainingCutoffTime,
             Instant ranAt) {
         private SharedParameterRevision {
             Objects.requireNonNull(parameterId, "parameterId must not be null");
-            Objects.requireNonNull(lastTestTime, "lastTestTime must not be null");
+            Objects.requireNonNull(trainingCutoffTime, "trainingCutoffTime must not be null");
             Objects.requireNonNull(ranAt, "ranAt must not be null");
+        }
+    }
+
+    /** Starting revision and code identity. Warm online advancement reuses the code across revisions. */
+    private record StateKey(
+            AlgorithmId algorithmId,
+            String jarSource,
+            String snapshotSource,
+            String snapshotParameterId) {
+        private boolean sameCode(StateKey other) {
+            return algorithmId.equals(other.algorithmId) && jarSource.equals(other.jarSource);
+        }
+
+        private static StateKey from(AlgorithmMetadata metadata) {
+            return new StateKey(
+                    metadata.algorithmId(),
+                    metadata.absoluteS3AlgorithmJarPath(),
+                    metadata.absoluteS3AlgorithmParameterPath(),
+                    metadata.latestAlgorithmParameter());
+        }
+    }
+
+    private static final class IncrementalStateOwner implements AutoCloseable {
+        private final StateKey key;
+        private final ArtifactLease artifact;
+        private final ParameterStateLoader<Object> loader;
+        private ParameterStateLoader.LoadedState<Object> loaded;
+
+        private IncrementalStateOwner(
+                StateKey key,
+                ArtifactLease artifact,
+                ParameterStateLoader<Object> loader,
+                ParameterStateLoader.LoadedState<Object> loaded) {
+            this.key = key;
+            this.artifact = artifact;
+            this.loader = loader;
+            this.loaded = loaded;
+        }
+
+        @Override
+        public void close() {
+            Closeables.closeAll("Failed to close incremental state", loaded, artifact);
+        }
+    }
+
+    Map<AlgorithmId, Set<String>> historicalParameterIds() {
+        Map<AlgorithmId, Set<String>> result = new HashMap<>();
+        historicalStates.forEach((id, owner) -> result.put(id, owner.loaded().parameterIds()));
+        return Map.copyOf(result);
+    }
+
+    private record HistoricalStateOwner(
+            StateKey key,
+            ArtifactLease artifact,
+            AlgorithmParameterMetadata metadata,
+            ParameterStateLoader.LoadedHistory<Object> loaded) implements AutoCloseable {
+        @Override
+        public void close() {
+            Closeables.closeAll("Failed to close historical state", loaded, artifact);
+        }
+    }
+
+    private record IncrementalSharedSelection(
+            AlgorithmParameterMetadata metadata,
+            AlgorithmMetadata sourceMetadata,
+            Supplier<AlgorithmGraph<?>> graph) {
+        private SharedParameterSelection parameterSelection() {
+            return new SharedParameterSelection(
+                    metadata,
+                    sourceMetadata,
+                    null,
+                    ParameterArchiveKey.from(sourceMetadata));
         }
     }
 
@@ -1123,18 +1666,16 @@ final class AlgorithmRepository implements AutoCloseable {
 
     /** Reuses live shared nodes across separate root resolvers. */
     private final class RuntimeSharedNodeInterner implements SharedNodeInterner {
-        private final Map<AlgorithmId, SharedNodeRevision> sharedNodeRevisions;
+        private final SelectedSharedArtifacts sharedArtifacts;
 
-        private RuntimeSharedNodeInterner(
-                Map<AlgorithmId, SharedNodeRevision> sharedNodeRevisions) {
-            this.sharedNodeRevisions = Map.copyOf(
-                    Objects.requireNonNull(sharedNodeRevisions, "sharedNodeRevisions must not be null"));
+        private RuntimeSharedNodeInterner(SelectedSharedArtifacts sharedArtifacts) {
+            this.sharedArtifacts = sharedArtifacts;
         }
 
         @Override
         public SharedNode intern(AlgorithmId algorithmId, Supplier<AlgorithmGraph<?>> graphFactory) {
             requireOpen();
-            SharedNodeRevision key = sharedNodeRevisions.get(algorithmId);
+            SharedNodeRevision key = sharedArtifacts.sharedNodeRevisions().get(algorithmId);
             if (key == null) {
                 throw new IllegalStateException("No provider selection for shared algorithm " + algorithmId);
             }
@@ -1145,7 +1686,9 @@ final class AlgorithmRepository implements AutoCloseable {
             Supplier<AlgorithmGraph<?>> factory = Objects.requireNonNull(
                     graphFactory,
                     "graphFactory must not be null");
-            CachedSharedNode loaded = new CachedSharedNode(createSharedNode(key, factory));
+            SharedParameterSelection parameters = sharedArtifacts.parameters().get(algorithmId);
+            CachedSharedNode loaded = new CachedSharedNode(createSharedNode(
+                    key, factory, parameters == null ? null : parameters.archive()));
             try {
                 synchronized (lifecycleLock) {
                     requireOpen();
@@ -1161,12 +1704,17 @@ final class AlgorithmRepository implements AutoCloseable {
 
     private GraphOwner createSharedNode(
             Object key,
-            Supplier<AlgorithmGraph<?>> graphFactory) {
+            Supplier<AlgorithmGraph<?>> graphFactory,
+            ParameterArchiveLease parameters) {
         AlgorithmGraph<?> graph = null;
+        ParameterArchiveLease retainedParameters = null;
+        AlgorithmAgeMetricLease ageMetricLease = AlgorithmAgeMetricLease.NOOP;
         try {
+            retainedParameters = parameters == null ? null : parameters.retain();
             graph = Objects.requireNonNull(
                     graphFactory.get(),
                     "graphFactory must not return null");
+            ageMetricLease = registerAgeMetric(graph.root());
             return new GraphOwner(
                     lifecycleLock,
                     liveSharedNodes,
@@ -1174,9 +1722,11 @@ final class AlgorithmRepository implements AutoCloseable {
                     graph,
                     List.of(),
                     List.of(),
-                    AlgorithmAgeMetricLease.NOOP);
+                    retainedParameters,
+                    ageMetricLease);
         } catch (RuntimeException | Error failure) {
-            Closeables.closeAfterFailure(failure, graph);
+            Closeables.closeAfterFailure(failure, ageMetricLease);
+            Closeables.closeAfterFailure(failure, graph, retainedParameters);
             throw failure;
         }
     }
@@ -1233,6 +1783,7 @@ final class AlgorithmRepository implements AutoCloseable {
         private int references = 1;
         private final List<CachedAlgorithmGraph> dependencies;
         private final List<ArtifactLease> artifacts;
+        private final ParameterArchiveLease parameters;
         private final AlgorithmAgeMetricLease ageMetricLease;
 
         private GraphOwner(
@@ -1242,6 +1793,7 @@ final class AlgorithmRepository implements AutoCloseable {
                 AlgorithmGraph<?> graph,
                 List<CachedAlgorithmGraph> dependencies,
                 List<ArtifactLease> artifacts,
+                ParameterArchiveLease parameters,
                 AlgorithmAgeMetricLease ageMetricLease) {
             this.lock = lock;
             this.registry = registry;
@@ -1251,6 +1803,7 @@ final class AlgorithmRepository implements AutoCloseable {
             this.runtimeId = graph.runtimeId();
             this.dependencies = List.copyOf(dependencies);
             this.artifacts = List.copyOf(artifacts);
+            this.parameters = parameters;
             this.ageMetricLease = ageMetricLease;
         }
 
@@ -1269,6 +1822,7 @@ final class AlgorithmRepository implements AutoCloseable {
             resources.add(ageMetricLease);
             resources.addAll(dependencies);
             resources.addAll(artifacts);
+            resources.add(parameters);
             try {
                 Closeables.closeAll(
                         "Failed to close algorithm graph " + identity,
@@ -1278,6 +1832,56 @@ final class AlgorithmRepository implements AutoCloseable {
                 LOG.error("Failed to close algorithm graph {}", identity, failure);
                 throw failure;
             }
+        }
+    }
+
+    /** Keeps the source ZIP reusable while a preparation or graph still owns it. */
+    private static final class ParameterArchiveOwner {
+        private final ParameterArchiveKey key;
+        private final DownloadedAlgorithmParameters archive;
+        private int references = 1;
+
+        private ParameterArchiveOwner(ParameterArchiveKey key, DownloadedAlgorithmParameters archive) {
+            this.key = key;
+            this.archive = archive;
+        }
+    }
+
+    private final class ParameterArchiveLease implements AutoCloseable {
+        private final ParameterArchiveOwner owner;
+        private boolean released;
+
+        private ParameterArchiveLease(ParameterArchiveOwner owner) {
+            this.owner = owner;
+        }
+
+        private File file() {
+            return owner.archive.file();
+        }
+
+        private ParameterArchiveLease retain() {
+            synchronized (lifecycleLock) {
+                if (released) {
+                    throw new IllegalStateException("Parameter archive lease is closed");
+                }
+                owner.references++;
+                return new ParameterArchiveLease(owner);
+            }
+        }
+
+        @Override
+        public void close() throws IOException {
+            synchronized (lifecycleLock) {
+                if (released) {
+                    return;
+                }
+                released = true;
+                if (--owner.references != 0) {
+                    return;
+                }
+                parameterArchives.remove(owner.key, owner);
+            }
+            owner.archive.close();
         }
     }
 

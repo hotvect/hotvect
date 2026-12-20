@@ -1,27 +1,7 @@
-import importlib.util
 import json
-import sys
-from importlib.machinery import SourceFileLoader
-from pathlib import Path
-from types import ModuleType
 
-
-def _load_hv_module(monkeypatch):
-    fake_hotvectjar = ModuleType("hotvect.hotvectjar")
-    fake_hotvectjar.HOTVECT_JAR_PATH = Path("/tmp/offline.jar")
-    fake_hotvectjar.HOTVECT_ALGORITHM_SERVE_JAR_PATH = Path("/tmp/serve.jar")
-    fake_hotvectjar.HOTVECT_ALGORITHM_DEMO_JAR_PATH = Path("/tmp/demo.jar")
-    monkeypatch.setitem(sys.modules, "hotvect.hotvectjar", fake_hotvectjar)
-    for parent in Path(__file__).resolve().parents:
-        candidate = parent / "bin" / "hv"
-        if candidate.exists():
-            loader = SourceFileLoader("hv_cli_status", str(candidate))
-            spec = importlib.util.spec_from_loader(loader.name, loader)
-            assert spec is not None
-            module = importlib.util.module_from_spec(spec)
-            loader.exec_module(module)
-            return module
-    raise FileNotFoundError("Could not locate bin/hv relative to test file")
+from hotvect.cli import main as cli_main
+from hotvect.cli import status as cli_status
 
 
 def _completed_status(job_name: str) -> dict:
@@ -45,8 +25,6 @@ def _completed_status(job_name: str) -> dict:
 
 
 def test_hv_status_sagemaker_json(monkeypatch, capsys):
-    hv = _load_hv_module(monkeypatch)
-
     class FakeReader:
         def __init__(self, *, session, region_name=None):
             assert session == "session"
@@ -56,11 +34,11 @@ def test_hv_status_sagemaker_json(monkeypatch, capsys):
             assert progress_start_time_ms is None
             return _completed_status(job_name)
 
-    monkeypatch.setattr(hv, "create_session", lambda role: "session")
-    monkeypatch.setattr(hv, "SageMakerStatusReader", FakeReader)
+    monkeypatch.setattr(cli_status, "create_session", lambda role: "session")
+    monkeypatch.setattr(cli_status, "SageMakerStatusReader", FakeReader)
 
     assert (
-        hv.main(
+        cli_main.main(
             [
                 "status",
                 "sagemaker",
@@ -80,7 +58,6 @@ def test_hv_status_sagemaker_json(monkeypatch, capsys):
 
 
 def test_hv_status_backtest_reads_submission(monkeypatch, tmp_path, capsys):
-    hv = _load_hv_module(monkeypatch)
     submission = tmp_path / "backtest_submission_manifest.json"
     submission.write_text(
         json.dumps({"jobs": [{"training_job_name": "job-a"}, {"training_job_name": "job-b"}]}),
@@ -94,10 +71,10 @@ def test_hv_status_backtest_reads_submission(monkeypatch, tmp_path, capsys):
         def read_job(self, job_name, *, progress_start_time_ms=None):
             return _completed_status(job_name)
 
-    monkeypatch.setattr(hv, "create_session", lambda role: "session")
-    monkeypatch.setattr(hv, "SageMakerStatusReader", FakeReader)
+    monkeypatch.setattr(cli_status, "create_session", lambda role: "session")
+    monkeypatch.setattr(cli_status, "SageMakerStatusReader", FakeReader)
 
-    assert hv.main(["status", "backtest", "--submission", str(submission)]) == 0
+    assert cli_main.main(["status", "backtest", "--submission", str(submission)]) == 0
     output = capsys.readouterr().out
     assert "Completed  job-a  stage=predict" in output
     assert "Completed  job-b  stage=predict" in output

@@ -9,6 +9,7 @@ import os
 import pathlib
 import platform
 import re
+import secrets
 import shutil
 import string
 import subprocess
@@ -22,13 +23,15 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 from urllib.parse import unquote, urlparse
 
 import boto3
 import psutil
 from boto3.s3.transfer import TransferConfig
 from pebble import ProcessFuture, ProcessPool
+
+from hotvect.dto import AlgorithmDefinition, DependencyStateMetadata
 
 if TYPE_CHECKING:
     from hotvect.pyhotvect import DataDependency
@@ -41,6 +44,8 @@ S3_DIRECTORY_TRANSFER_VCPUS_PER_WORKER = 1.5
 S3_DIRECTORY_TRANSFER_MAX_WORKERS = 32
 S3_DIRECTORY_TRANSFER_CONFIG = TransferConfig(use_threads=False)
 S3_DIRECTORY_TRANSFER_ACCELERATOR = "s5cmd"
+ALGORITHM_DEFINITION_FILENAME = "algorithm_definition.json"
+ALGORITHM_DEPENDENCIES_FILENAME = "algorithm_dependencies.json"
 
 logger = logging.getLogger(__name__)
 
@@ -65,7 +70,7 @@ class AlgorithmDefinitionProvider:
     """One deterministic provider selected from an algorithm-artifact set."""
 
     path: Path
-    definition: dict[str, Any]
+    definition: AlgorithmDefinition
     identity: AlgorithmProviderIdentity
 
 
@@ -135,7 +140,7 @@ class AlgorithmSpec(NamedTuple):
     git_commit_hash: str
 
 
-def write_data(data: dict[str, Any], dest: str) -> Path:
+def write_data(data: dict[str, Any] | AlgorithmDefinition, dest: str) -> Path:
     with open(dest, "w") as fp:
         json.dump(data, fp)
     return Path(dest)
@@ -219,8 +224,114 @@ def trydelete(file):
 
 
 def read_json(file) -> dict[Any, Any]:
-    with open(file) as f:
+    """Read a UTF-8 JSON file.
+
+    Args:
+        file: Filesystem path to the JSON file.
+
+    Returns:
+        The decoded JSON payload.
+
+    Raises:
+        OSError: If the file cannot be read.
+        json.JSONDecodeError: If the file contains invalid JSON.
+    """
+    with open(file, encoding="utf-8") as f:
         return json.load(f)
+
+
+def hotvect_algorithm_definition(algorithm_definition_path: str | os.PathLike[str]) -> AlgorithmDefinition:
+    """Read an effective JSON definition, preserving every field as written.
+
+    This reads a materialized file, rather than the definition embedded in a JAR.
+    The DTO describes fields consumed by trainers; it is not a runtime validator
+    for the complete algorithm-definition schema.
+
+    Args:
+        algorithm_definition_path: Filesystem path to the effective JSON definition.
+
+    Returns:
+        The effective definition with all JSON fields preserved.
+
+    Raises:
+        OSError: If the definition file cannot be read.
+        json.JSONDecodeError: If the file contains invalid JSON.
+        ValueError: If the decoded definition is not a JSON object.
+    """
+    definition = read_json(algorithm_definition_path)
+    if not isinstance(definition, dict):
+        raise ValueError(f"Hotvect algorithm definition must be a JSON object: {algorithm_definition_path}")
+    return cast(AlgorithmDefinition, definition)
+
+
+def hotvect_state_dependency_metadata(
+    algorithm_definition_path: str | os.PathLike[str],
+) -> dict[str, DependencyStateMetadata]:
+    """Read exact generate-state metadata for the definition's direct state dependencies.
+
+    The definition must use the metadata layout
+    ``<metadata-base>/<algorithm>@<version>[-<hyperparameter-version>]/<parameter-version>/algorithm_definition.json``
+    and sit next to the ``algorithm_dependencies.json`` that the pipeline writes with it. That file maps each direct
+    dependency to its artifact directory, selected parameter ID and whether it is a state. A dependency may use a
+    different version, hyperparameter version, or parameter ID from its parent. The pipeline materializes each state
+    dependency's ``generate-state/metadata.json`` whether the state was generated, taken from a cache, or reused from
+    a parameter package. Dependencies that are not states are omitted.
+
+    Args:
+        algorithm_definition_path: Filesystem path to the effective JSON definition
+            in the metadata layout described above.
+
+    Returns:
+        Metadata nodes keyed by direct state dependency name. Each node contains
+        the metadata file path and its complete JSON object.
+
+    Raises:
+        FileNotFoundError: If the dependency record or a state dependency's metadata is missing. Parameters and
+            state caches from before hotvect 12.2.0, and state caches of definitions that set
+            ``state_output_filename``, do not carry the metadata.
+        OSError: If the dependency record or a metadata file cannot be read.
+        json.JSONDecodeError: If the dependency record or metadata contains invalid JSON.
+        ValueError: If the path layout is malformed.
+    """
+    definition_path = Path(algorithm_definition_path)
+    if definition_path.name != ALGORITHM_DEFINITION_FILENAME:
+        raise ValueError(
+            f"Hotvect algorithm_definition_path must point to {ALGORITHM_DEFINITION_FILENAME}, got {definition_path}"
+        )
+
+    parameter_directory = definition_path.parent
+    algorithm_directory = parameter_directory.parent
+    metadata_base_dir = algorithm_directory.parent
+    if not parameter_directory.name or not algorithm_directory.name or not metadata_base_dir.name:
+        raise ValueError(
+            "Hotvect algorithm_definition_path must use "
+            f"<metadata-base>/<algorithm>@<version>/<parameter-version>/{ALGORITHM_DEFINITION_FILENAME}, "
+            f"got {definition_path}"
+        )
+    dependency_bindings: dict[str, dict[str, Any]] = read_json(parameter_directory / ALGORITHM_DEPENDENCIES_FILENAME)
+
+    dependency_metadata: dict[str, DependencyStateMetadata] = {}
+    for dependency_name, binding in dependency_bindings.items():
+        if not binding["is_state"]:
+            continue
+        metadata_path = (
+            metadata_base_dir / binding["artifact_slug"] / binding["parameter_id"] / "generate-state" / "metadata.json"
+        )
+        try:
+            generate_state_metadata = read_json(metadata_path)
+        except FileNotFoundError as error:
+            raise FileNotFoundError(
+                f"State dependency {dependency_name!r} has no generate-state metadata at {metadata_path}. "
+                "Parameters and state caches from before hotvect 12.2.0, and state caches of definitions that set "
+                "state_output_filename, do not carry it; regenerate the state."
+            ) from error
+
+        dependency_metadata[dependency_name] = DependencyStateMetadata(
+            generate_state_metadata_path=str(metadata_path),
+            generate_state_metadata=generate_state_metadata,
+        )
+
+    return dependency_metadata
 
 
 def beep():
@@ -424,29 +535,24 @@ def select_algorithm_definition_provider(
     if not jars:
         raise ValueError("algorithm_jar_paths must not be empty")
 
-    algo_def_filename = f"{algorithm_name}-algorithm-definition.json"
     providers: list[AlgorithmDefinitionProvider] = []
 
     for jar in jars:
         with zipfile.ZipFile(jar, "r") as zip_file:
-            matches = [entry for entry in zip_file.infolist() if entry.filename == algo_def_filename]
-            if len(matches) > 1:
-                raise MalformedAlgorithmException(
-                    f"Algorithm Definition {algo_def_filename} appears more than once in JAR: {jar}"
-                )
-            if not matches:
-                continue
-            definition = json.loads(zip_file.read(matches[0]).decode("utf8"))
+            definition = read_committed_definition(zip_file, algorithm_name)
+        if definition is not None:
             providers.append(
                 AlgorithmDefinitionProvider(
                     path=jar,
-                    definition=definition,
-                    identity=_algorithm_provider_identity(algorithm_name, definition, jar),
+                    definition=cast(AlgorithmDefinition, definition),
+                    identity=AlgorithmProviderIdentity(algorithm_name, definition["algorithm_version"]),
                 )
             )
 
     if not providers:
-        raise MalformedAlgorithmException(f"Algorithm Definition {algo_def_filename} not in any JAR: {jars}")
+        raise MalformedAlgorithmException(
+            f"Algorithm Definition {algorithm_name}-algorithm-definition.json not in any JAR: {jars}"
+        )
 
     canonical = providers[0]
     conflicts = [provider for provider in providers[1:] if provider.identity != canonical.identity]
@@ -461,65 +567,92 @@ def select_algorithm_definition_provider(
 def read_algorithm_definition_from_jars(
     algorithm_name: str,
     algorithm_jar_paths: list[Path] | tuple[Path, ...],
-) -> dict[str, Any]:
+) -> AlgorithmDefinition:
     """Read the definition from the canonical provider in an algorithm-artifact set."""
-    return select_algorithm_definition_provider(algorithm_name, algorithm_jar_paths).definition
+    from hotvect.algorithm_definition_overrides import normalize_training_definition
+
+    return normalize_training_definition(
+        select_algorithm_definition_provider(algorithm_name, algorithm_jar_paths).definition
+    )
 
 
 def read_algorithm_definition_from_jar(
     algorithm_name: str, algorithm_jar_path: Path, additional_jars: list[Path] | None = None
-) -> dict[str, Any]:
+) -> AlgorithmDefinition:
     """Read one definition while applying the common canonical-provider policy."""
     jars = [algorithm_jar_path] if additional_jars is None else [*additional_jars, algorithm_jar_path]
     return read_algorithm_definition_from_jars(algorithm_name, jars)
 
 
-def _algorithm_provider_identity(
-    expected_algorithm_name: str,
-    definition: Any,
-    provider_path: Path,
-) -> AlgorithmProviderIdentity:
+def read_committed_definition(
+    archive: zipfile.ZipFile, algorithm_name: str, *, source: str | None = None
+) -> dict[str, Any] | None:
+    """Read and validate the named definition as committed in the JAR. Return None when the entry is absent."""
+    filename = f"{algorithm_name}-algorithm-definition.json"
+    source = source or archive.filename or "<archive>"
+    matches = [entry for entry in archive.infolist() if entry.filename == filename]
+    if len(matches) > 1:
+        raise MalformedAlgorithmException(f"Algorithm Definition {filename} appears more than once in JAR: {source}")
+    if not matches:
+        return None
+    definition = json.loads(archive.read(matches[0]).decode("utf8"))
+    location = f"Algorithm Definition {filename} in {source}"
     if not isinstance(definition, dict):
-        raise MalformedAlgorithmException(
-            f"Algorithm Definition {expected_algorithm_name}-algorithm-definition.json in {provider_path} "
-            "must contain a JSON object"
-        )
-    algorithm_name = definition.get("algorithm_name")
-    if not isinstance(algorithm_name, str) or not algorithm_name.strip() or algorithm_name != expected_algorithm_name:
-        raise MalformedAlgorithmException(
-            f"Algorithm Definition {expected_algorithm_name}-algorithm-definition.json in {provider_path} "
-            f"declares algorithm_name {algorithm_name!r}"
-        )
+        raise MalformedAlgorithmException(f"{location} must contain a JSON object")
+    declared_name = definition.get("algorithm_name")
+    if not isinstance(declared_name, str) or not declared_name.strip() or declared_name != algorithm_name:
+        raise MalformedAlgorithmException(f"{location} declares algorithm_name {declared_name!r}")
     algorithm_version = definition.get("algorithm_version")
     if not isinstance(algorithm_version, str) or not algorithm_version.strip():
-        raise MalformedAlgorithmException(
-            f"Algorithm Definition {expected_algorithm_name}-algorithm-definition.json in {provider_path} "
-            "must declare a non-blank string algorithm_version"
-        )
+        raise MalformedAlgorithmException(f"{location} must declare a non-blank string algorithm_version")
     if "hyperparameter_version" in definition:
         raise MalformedAlgorithmException(
-            f"Algorithm Definition {expected_algorithm_name}-algorithm-definition.json in {provider_path} "
-            "must not contain offline-only hyperparameter_version; supply it through an explicit offline override"
+            f"{location} must not contain offline-only hyperparameter_version; supply it through an explicit offline override"
         )
-    algorithm_factory = definition.get("algorithm_factory_classname")
-    state_factory = definition.get("generator_factory_classname")
-    if not _non_blank_string(algorithm_factory) and not _non_blank_string(state_factory):
-        raise MalformedAlgorithmException(
-            f"Algorithm Definition {expected_algorithm_name}-algorithm-definition.json in {provider_path} "
-            "must declare algorithm_factory_classname or generator_factory_classname"
-        )
-    _validate_committed_dependencies(
-        definition.get("dependencies"),
-        f"Algorithm Definition {expected_algorithm_name}-algorithm-definition.json in {provider_path}",
-    )
-    return AlgorithmProviderIdentity(
-        algorithm_name=algorithm_name,
-        algorithm_version=algorithm_version,
-    )
+    _validate_committed_dependencies(definition.get("dependencies"), location)
+    return definition
 
 
 _algorithm_reference_pattern = re.compile(r"^([\w\-]+)(?:@([\w\-.]+))?$")
 _ems_slot_name_pattern = re.compile(r"^[a-z0-9-]+$")
+
+
+def validate_generation_entry_points(definition: dict) -> None:
+    """Snapshot and patch generation have separate entry points; patches require their own."""
+    if "generator_factory_classname" in definition:
+        raise ValueError(
+            "generator_factory_classname was renamed to snapshot_generator_factory_classname in Hotvect v12; "
+            "update the algorithm definition"
+        )
+    if definition.get("generator_runtime", "spark") != "spark":
+        raise ValueError(
+            f"declares generator_runtime {definition['generator_runtime']!r}; "
+            'use "spark" or omit it for the local JVM runner'
+        )
+    algorithm_factory = definition.get("algorithm_factory_classname")
+    if "patch_generator_factory_classname" in definition and not _non_blank_string(
+        definition["patch_generator_factory_classname"]
+    ):
+        raise ValueError("requires a nonblank patch_generator_factory_classname")
+    snapshot_entry = definition.get("snapshot_generator_factory_classname")
+    patch_entry = definition.get("patch_generator_factory_classname")
+    outcome_entry = definition.get("outcome_generator_factory_classname")
+    if "outcome_generator_factory_classname" in definition:
+        if not _non_blank_string(outcome_entry):
+            raise ValueError("requires a nonblank outcome_generator_factory_classname")
+        if algorithm_factory is not None:
+            raise ValueError("Cannot specify both algorithm_factory_classname and outcome_generator_factory_classname")
+    if not any(_non_blank_string(entry) for entry in (algorithm_factory, snapshot_entry, outcome_entry)):
+        raise ValueError(
+            "must declare algorithm_factory_classname or snapshot_generator_factory_classname or outcome_generator_factory_classname"
+        )
+    patches = "patch_interval" in (definition.get("parameter_updates") or {})
+    if patches and not patch_entry:
+        raise ValueError("declares parameter_updates.patch_interval and requires patch_generator_factory_classname")
+    if patch_entry and not (patches and snapshot_entry):
+        raise ValueError(
+            "declares a patch generator and requires parameter_updates.patch_interval and a snapshot generator"
+        )
 
 
 def _non_blank_string(value: Any) -> bool:
@@ -575,8 +708,13 @@ def _validate_committed_dependencies(dependencies: Any, location: str) -> None:
                 )
             continue
         if scope == "slot":
-            if set(declaration) != {"scope"}:
-                raise MalformedAlgorithmException(f"Slot-backed dependency {name} must contain only scope: slot")
+            if set(declaration) - {"scope", "optional"}:
+                raise MalformedAlgorithmException(
+                    f"Slot-backed dependency {name} must contain only scope: slot"
+                    " and optionally optional: true|false"
+                )
+            if not isinstance(declaration.get("optional", False), bool):
+                raise MalformedAlgorithmException(f"Slot-backed dependency {name} optional must be a boolean")
             if version is not None:
                 raise MalformedAlgorithmException(
                     f"Slot-backed dependency {name} must not declare an algorithm version"
@@ -653,25 +791,24 @@ def try_max(li):
         return "NA"
 
 
+def dt_directory_date(path: str) -> date:
+    # Get the last directory name and URL-decode it (converts %3A back to ':')
+    last_dir = pathlib.PurePath(path).name
+    decoded = unquote(last_dir)
+    # Capture the date part and then optionally match a separator (' ' or 'T')
+    # followed by any extra characters (which may be hours, minutes, timestamps etc.
+    if match := re.search(r"^dt=(\d{4}-\d{2}-\d{2})(?:[\sT].*)?$", decoded):
+        return date.fromisoformat(match.group(1))
+    else:
+        raise ValueError(r"Last directory must have the format ^dt=(\d{4}-\d{2}-\d{2})(?:[\sT].*)?$ but was " + path)
+
+
 def to_local_paths(data_base_dir: str, dates: list[date], fail_if_unavailable: bool = True) -> list[str]:
     # Retrieve all directories that start with "dt="
     all_available_date_paths = glob.glob(os.path.join(data_base_dir, "dt=*"))
 
-    def to_dt(path: str) -> date:
-        # Get the last directory name and URL-decode it (converts %3A back to ':')
-        last_dir = pathlib.PurePath(path).name
-        decoded = unquote(last_dir)
-        # Capture the date part and then optionally match a separator (' ' or 'T')
-        # followed by any extra characters (which may be hours, minutes, timestamps etc.
-        if match := re.search(r"^dt=(\d{4}-\d{2}-\d{2})(?:[\sT].*)?$", decoded):
-            return date.fromisoformat(match.group(1))
-        else:
-            raise ValueError(
-                r"Last directory must have the format ^dt=(\d{4}-\d{2}-\d{2})(?:[\sT].*)?$ but was " + path
-            )
-
     # Create a set of all dates available in the directory names.
-    all_available_dates = {to_dt(path) for path in all_available_date_paths}
+    all_available_dates = {dt_directory_date(path) for path in all_available_date_paths}
 
     # If fail_if_unavailable is True, ensure all requested dates are present.
     if fail_if_unavailable:
@@ -684,7 +821,7 @@ def to_local_paths(data_base_dir: str, dates: list[date], fail_if_unavailable: b
             )
 
     # Filter and return only the paths that correspond to the requested dates.
-    specified_dt_dirs = [x for x in all_available_date_paths if to_dt(x) in dates]
+    specified_dt_dirs = [x for x in all_available_date_paths if dt_directory_date(x) in dates]
     return sorted(specified_dt_dirs)
 
 
@@ -882,6 +1019,8 @@ def hexigest_as_alphanumeric(hex_digest: str) -> str:
     base = len(allowed_characters)
 
     h = int(hex_digest, 16)
+    if h == 0:
+        return allowed_characters[0]
 
     encoded = []
     while h:
@@ -889,6 +1028,10 @@ def hexigest_as_alphanumeric(hex_digest: str) -> str:
         encoded.append(allowed_characters[remainder])
 
     return "".join(encoded)
+
+
+def generate_runid() -> str:
+    return hexigest_as_alphanumeric(secrets.token_hex(4))
 
 
 async def _read_stream_and_display(stream, display, max_lines=1000):
@@ -1453,72 +1596,18 @@ def resolve_data_dependency_s3_uri(
     environment: str = "production",
     default_s3_base: str | None = None,
 ) -> str | None:
-    """
-    Resolve S3 URI for a data dependency from algorithm definition.
+    """Resolve the dependency's S3 location for the exact environment, or use an explicit default base."""
+    from hotvect.source_uri import reject_legacy_input_uri, resolved_source_uri
 
-    Resolution logic:
-    1. If s3_uri in additional_properties is a string → return it directly
-    2. If s3_uri is a dict → look for exact environment key (case-sensitive)
-       - If found, return the value
-       - If not found, FAIL with clear error (no silent fallbacks)
-    3. If no s3_uri → fallback to default_s3_base + data_prefix
-    4. If nothing works → return None
-
-    Args:
-        dependency: DataDependency with additional_properties containing s3_uri
-        environment: Environment to use ("production", "staging", "test").
-                     Default: "production". Must exist in s3_uri dict if specified.
-        default_s3_base: Fallback S3 base URI if no s3_uri in definition. Optional.
-
-    Returns:
-        Full S3 URI string (e.g., "s3://bucket/prefix/path/") or None
-
-    Raises:
-        ValueError: If environment not found in s3_uri dict
-
-    Examples:
-        # String form
-        >>> dep = DataDependency(..., additional_properties={"s3_uri": "s3://bucket/path/"})
-        >>> resolve_data_dependency_s3_uri(dep)
-        "s3://bucket/path/"
-
-        # Dict form with production
-        >>> dep = DataDependency(..., additional_properties={
-        ...     "s3_uri": {"production": "s3://prod/", "staging": "s3://stage/"}
-        ... })
-        >>> resolve_data_dependency_s3_uri(dep, environment="production")
-        "s3://prod/"
-
-        # Dict form - fails if environment not found
-        >>> resolve_data_dependency_s3_uri(dep, environment="test")
-        ValueError: Environment 'test' not found in s3_uri...
-    """
-    additional_props = dependency.additional_properties or {}
-    s3_uri_spec = additional_props.get("s3_uri")
-
-    # Case 1: String form - return directly
-    if isinstance(s3_uri_spec, str):
-        return s3_uri_spec
-
-    # Case 2: Dict form - look for exact environment, fail if not found
-    if isinstance(s3_uri_spec, dict):
-        if environment in s3_uri_spec:
-            return s3_uri_spec[environment]
-
-        # Environment not found - fail loudly
-        available_envs = list(s3_uri_spec.keys())
-        raise ValueError(
-            f"Environment '{environment}' not found in s3_uri. "
-            f"Available environments: {available_envs}. "
-            f"Dependency: {dependency.data_prefix}"
-        )
-
-    # Case 3: No s3_uri - try default base
+    spec = dependency.additional_properties or {}
+    if "uri" in spec:
+        uri = resolved_source_uri(spec, environment, dependency.data_prefix)
+        if not uri.startswith("s3://"):
+            raise ValueError(f"S3 input {dependency.data_prefix!r} requires an s3:// URI, got {uri!r}")
+        return uri
+    reject_legacy_input_uri(spec, dependency.data_prefix)
     if default_s3_base:
-        base = default_s3_base.rstrip("/") + "/"
-        return f"{base}{dependency.data_prefix}/"
-
-    # Case 4: Cannot resolve
+        return f"{default_s3_base.rstrip('/')}/{dependency.data_prefix}/"
     return None
 
 

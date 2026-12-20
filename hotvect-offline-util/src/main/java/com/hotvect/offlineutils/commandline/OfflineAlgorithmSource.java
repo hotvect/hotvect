@@ -1,5 +1,7 @@
 package com.hotvect.offlineutils.commandline;
 
+import com.fasterxml.jackson.core.JsonPointer;
+
 import java.io.File;
 import java.util.List;
 import java.util.Objects;
@@ -30,7 +32,8 @@ sealed interface OfflineAlgorithmSource
 
     record Fixed(
             File composition,
-            List<File> domainModelJars) implements OfflineAlgorithmSource {
+            List<File> domainModelJars,
+            Direct root) implements OfflineAlgorithmSource {
         public Fixed {
             composition = CommandlineUtility.expandTilde(
                     Objects.requireNonNull(composition, "composition must not be null"));
@@ -43,15 +46,29 @@ sealed interface OfflineAlgorithmSource
     record Ems(
             String rootSlot,
             File state,
+            File history,
             String assignmentKeyJsonPointer,
-            List<File> domainModelJars) implements OfflineAlgorithmSource {
+            String requestTimeJsonPointer,
+            String debugDataJsonPointer,
+            List<File> domainModelJars,
+            Direct root) implements OfflineAlgorithmSource {
         public Ems {
+            boolean replayServingSelection = history != null;
+            history = CommandlineUtility.expandTilde(history);
+            JsonPointer.compile(debugDataJsonPointer);
             if (rootSlot == null || rootSlot.isBlank()) {
                 throw new IllegalArgumentException("rootSlot must not be blank");
             }
-            state = CommandlineUtility.expandTilde(
-                    Objects.requireNonNull(state, "state must not be null"));
-            if (assignmentKeyJsonPointer == null || !assignmentKeyJsonPointer.startsWith("/")) {
+            state = CommandlineUtility.expandTilde(state);
+            if ((history == null) == (state == null)) {
+                throw new IllegalArgumentException("Choose one --ems-state or --ems-history");
+            }
+            if (history != null && requestTimeJsonPointer == null) {
+                throw new IllegalArgumentException("--ems-history requires --request-time-json-pointer");
+            }
+            if (requestTimeJsonPointer != null) JsonPointer.compile(requestTimeJsonPointer);
+            if (!replayServingSelection
+                    && (assignmentKeyJsonPointer == null || !assignmentKeyJsonPointer.startsWith("/"))) {
                 throw new IllegalArgumentException(
                         "assignmentKeyJsonPointer must be an RFC 6901 JSON Pointer");
             }
@@ -59,6 +76,8 @@ sealed interface OfflineAlgorithmSource
                     domainModelJars,
                     "domainModelJars must not be null"));
         }
+
+        boolean replayServingSelection() { return history != null; }
     }
 
     private static List<File> expandTilde(List<File> files) {

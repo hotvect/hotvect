@@ -7,7 +7,14 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hotvect.api.algodefinition.AlgorithmId;
+import com.hotvect.onlineutils.experimentmanagement.models.ParameterRevision;
+import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import com.fasterxml.jackson.databind.SerializationFeature;
+import java.util.List;
+import com.hotvect.api.algodefinition.AlgorithmDefinition;
+import com.hotvect.api.execution.InputSemantic;
 import com.hotvect.onlineutils.experimentmanagement.models.AlgorithmMetadata;
+import com.hotvect.utils.AlgorithmDefinitionReader;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.file.Files;
@@ -25,6 +32,8 @@ final class FixedAlgorithmComposition {
             .comparing(AlgorithmId::algorithmName)
             .thenComparing(AlgorithmId::algorithmVersion);
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper()
+            .registerModule(new JavaTimeModule())
+            .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS)
             .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
             .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, true)
             .configure(DeserializationFeature.FAIL_ON_TRAILING_TOKENS, true);
@@ -33,18 +42,31 @@ final class FixedAlgorithmComposition {
     private final AlgorithmId root;
     private final Map<AlgorithmId, AlgorithmMetadata> algorithms;
     private final Map<String, AlgorithmId> slotBindings;
+    private final AlgorithmDefinition rootDefinition;
+    private final Map<AlgorithmId, List<ParameterRevision>> parameterRevisions;
     private final ObjectNode canonicalDefinition;
 
     private FixedAlgorithmComposition(
             Path source,
             AlgorithmId root,
             Map<AlgorithmId, AlgorithmMetadata> algorithms,
-            Map<String, AlgorithmId> slotBindings) {
+            Map<String, AlgorithmId> slotBindings,
+            AlgorithmDefinition rootDefinition,
+            Map<AlgorithmId, List<ParameterRevision>> parameterRevisions) {
         this.source = source;
         this.root = root;
         this.algorithms = algorithms;
         this.slotBindings = slotBindings;
+        this.rootDefinition = rootDefinition;
+        this.parameterRevisions = Map.copyOf(parameterRevisions);
         this.canonicalDefinition = canonicalDefinition(root, algorithms, slotBindings);
+        if (!parameterRevisions.isEmpty()) {
+            ObjectNode revisions = this.canonicalDefinition.putObject("parameter_revisions");
+            parameterRevisions.forEach((id, values) -> revisions.set(id.value(), OBJECT_MAPPER.valueToTree(values)));
+        }
+        if (rootDefinition != null) {
+            this.canonicalDefinition.set("root_definition", rootDefinition.rawAlgorithmDefinition());
+        }
     }
 
     static FixedAlgorithmComposition read(Path source) throws IOException {
@@ -57,20 +79,57 @@ final class FixedAlgorithmComposition {
         }
 
         AlgorithmId root = parseAlgorithmId(document.root(), "root");
-        Map<AlgorithmId, AlgorithmMetadata> algorithms = parseAlgorithms(document.algorithms());
+        Map<AlgorithmId, List<ParameterRevision>> revisions = new TreeMap<>(BY_ALGORITHM_ID);
+        if (document.parameterRevisions() != null) {
+            document.parameterRevisions().forEach((id, values) ->
+                    revisions.put(parseAlgorithmId(id, "parameter_revisions key"), List.copyOf(values)));
+        }
+        Map<AlgorithmId, AlgorithmMetadata> algorithms = parseAlgorithms(document.algorithms(), revisions);
         if (!algorithms.containsKey(root)) {
             throw new IllegalArgumentException("Composition root " + root + " is missing from algorithms");
         }
         Map<String, AlgorithmId> slotBindings = parseSlotBindings(document.slotBindings(), algorithms);
-        return new FixedAlgorithmComposition(resolvedSource, root, algorithms, slotBindings);
+        AlgorithmDefinition rootDefinition = document.rootDefinition() == null
+                ? null
+                : new AlgorithmDefinitionReader(InputSemantic.OFFLINE).parse(document.rootDefinition());
+        if (rootDefinition != null && !rootDefinition.algorithmId().equals(root)) {
+            throw new IllegalArgumentException("Composition root_definition must describe " + root);
+        }
+        return new FixedAlgorithmComposition(resolvedSource, root, algorithms, slotBindings, rootDefinition, revisions);
     }
 
     Path source() {
         return source;
     }
 
+    FixedAlgorithmComposition withRoot(OfflineRoot selected) {
+        Map<AlgorithmId, AlgorithmMetadata> catalog = new TreeMap<>(BY_ALGORITHM_ID);
+        catalog.putAll(algorithms);
+        catalog.put(selected.definition().algorithmId(), selected.metadata());
+        return new FixedAlgorithmComposition(source, selected.definition().algorithmId(), catalog,
+                slotBindings, selected.definition(), parameterRevisions);
+    }
+
+    FixedAlgorithmComposition reachable(Set<AlgorithmId> algorithmIds, Set<String> slots) {
+        Map<AlgorithmId, AlgorithmMetadata> catalog = new TreeMap<>(BY_ALGORITHM_ID);
+        algorithmIds.forEach(id -> catalog.put(id, algorithm(id)));
+        Map<String, AlgorithmId> bindings = new TreeMap<>();
+        slots.forEach(slot -> bindings.put(slot, slotBinding(slot)));
+        Map<AlgorithmId, List<ParameterRevision>> revisions = new TreeMap<>(BY_ALGORITHM_ID);
+        parameterRevisions.forEach((id, values) -> { if (algorithmIds.contains(id)) revisions.put(id, values); });
+        return new FixedAlgorithmComposition(source, root, catalog, bindings, rootDefinition, revisions);
+    }
+
+    Map<AlgorithmId, List<ParameterRevision>> parameterRevisions() {
+        return parameterRevisions;
+    }
+
     AlgorithmId root() {
         return root;
+    }
+
+    AlgorithmDefinition rootDefinition() {
+        return rootDefinition;
     }
 
     JsonNode canonicalDefinition() {
@@ -102,7 +161,7 @@ final class FixedAlgorithmComposition {
     }
 
     private static Map<AlgorithmId, AlgorithmMetadata> parseAlgorithms(
-            Map<String, ArtifactDocument> configured) {
+            Map<String, ArtifactDocument> configured, Map<AlgorithmId, List<ParameterRevision>> revisions) {
         if (configured == null || configured.isEmpty()) {
             throw new IllegalArgumentException("Composition algorithms must not be empty");
         }
@@ -119,12 +178,16 @@ final class FixedAlgorithmComposition {
                         selected.parameter().uri(),
                         "Parameter URI for " + algorithmId);
             }
+            String selectedUri = parameterUri;
+            String parameterId = revisions.getOrDefault(algorithmId, List.of()).stream()
+                    .filter(revision -> revision.uri().equals(selectedUri))
+                    .map(ParameterRevision::parameterId).findFirst().orElse(null);
             AlgorithmMetadata previous = algorithms.put(
                     algorithmId,
                     new AlgorithmMetadata(
                             algorithmId.algorithmName(),
                             algorithmId.algorithmVersion(),
-                            null,
+                            parameterId,
                             jarUri,
                             parameterUri));
             if (previous != null) {
@@ -209,7 +272,9 @@ final class FixedAlgorithmComposition {
     private record CompositionDocument(
             @JsonProperty(value = "root", required = true) String root,
             @JsonProperty(value = "algorithms", required = true) Map<String, ArtifactDocument> algorithms,
-            @JsonProperty(value = "slot_bindings", required = true) Map<String, String> slotBindings) {
+            @JsonProperty(value = "slot_bindings", required = true) Map<String, String> slotBindings,
+            @JsonProperty("root_definition") JsonNode rootDefinition,
+            @JsonProperty("parameter_revisions") Map<String, List<ParameterRevision>> parameterRevisions) {
     }
 
     private record ArtifactDocument(

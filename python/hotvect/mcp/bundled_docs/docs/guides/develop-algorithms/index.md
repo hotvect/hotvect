@@ -37,7 +37,7 @@ algorithm project
 ├── application data types       # shared request data, candidate data, outcomes
 ├── decoder factory              # external example data → typed offline examples
 ├── feature code                 # optional transformation or vectorization
-├── algorithm factory            # creates the public Ranker, BulkScorer, or TopK
+├── algorithm factory            # creates the public algorithm implementation
 ├── child algorithms             # optional reusable capabilities
 ├── algorithm definition JSON    # identity, factories, dependencies, data, stages
 └── tests                        # policy, decoding, features, packaging, parity
@@ -68,14 +68,16 @@ Choose the shape application code will call:
 | `Ranker` | Receives candidate actions and returns an ordered decision for them |
 | `BulkScorer` | Receives candidates and returns scores without owning final ordering policy |
 | `TopK` | Selects items without receiving a candidate list in the request |
-| `ThemedTopK` | Adds an action-list ID and string metadata to a TopK response |
+| `ThemedTopK` | Selects one named list with structured metadata |
+| `MultiThemedTopK` | Selects ordered themes and the actions in each theme |
+| `Search`, `InteractiveSearch` | Answer a query, return eligible counts and filters, and optionally propose a next search |
 
 `Scorer` is useful as a narrow child capability, but the built-in task and local-serving surfaces do not dispatch it
 directly. State generation is an offline lifecycle role configured with a generator factory, not a new public use of
 the deprecated `State` marker.
 
 The offline task, performance, and local debug surfaces do not expose every shape in exactly the same way. Check the
-[surface matrix](../../concepts/complete-algorithm/index.md#public-algorithm-shapes) before choosing a shape for a new
+[surface matrix](../../concepts/complete-algorithm/index.md#which-surfaces-execute-each-shape) before choosing a shape for a new
 host integration.
 
 ## 2. Make the data boundary explicit

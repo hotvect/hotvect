@@ -1,0 +1,1 @@
+"""Hotvect command-line interface."""

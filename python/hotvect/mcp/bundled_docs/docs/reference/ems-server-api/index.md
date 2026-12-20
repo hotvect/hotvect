@@ -8,7 +8,7 @@ tags: [reference, ems, api, openapi]
 
 This is a complete static export of the standalone EMS OpenAPI contract. It is bundled with the Hotvect
 docsite for convenient, version-matched reference; it does not move server implementation, release, or
-deployment ownership from the EMS server repository.
+deployment ownership from the Experiment Management Service repository.
 
 - OpenAPI version: `3.1.0`
 - EMS API version: `2.0.0`
@@ -18,16 +18,14 @@ deployment ownership from the EMS server repository.
 A deployed EMS instance remains authoritative for its own API identity, server URLs, OAuth scopes, and exact
 runtime contract.
 
-Hotvect's Python and Java EMS clients ignore additional response fields, including fields in nested
-objects, so additive server changes do not require a client upgrade. Known fields still follow this
-contract's validation rules. Ignored fields are not retained or sent back in requests.
+Hotvect clients validate known fields and ignore additional fields in responses, including nested objects.
 Python models used only for request bodies continue to reject unknown fields.
 
-Refresh this static export from the generated EMS `api.yaml` whenever the server API changes:
+To verify this reference and the client bindings against the bundled contract:
 
 ```shell
 cd python
-python scripts/export_ems_openapi_docs.py /path/to/ems-server/docs/api.yaml
+make ems-contract-check
 ```
 
 ## Service endpoints
@@ -166,6 +164,61 @@ Promote an algorithm for a specific slot
 | `204` | Algorithm promoted for the specified slot | `*/*`: `object` |
 | `404` | Algorithm not found | `application/json`: `Problem` |
 
+## `GET /algorithms/{algorithmName}/{algorithmVersion}/definitions`
+
+Retrieve the algorithm definitions registered for an algorithm. definitions is null when none were registered.
+
+| Property | Value |
+| --- | --- |
+| Operation ID | `getDefinitions` |
+| Tags | `Algorithms` |
+| Security | `OAuth2` (`uid`) |
+
+### Parameters
+
+| Name | In | Required | Schema | Description |
+| --- | --- | --- | --- | --- |
+| `algorithmName` | `path` | Yes | `string` | Algorithm Name |
+| `algorithmVersion` | `path` | Yes | `string` | Algorithm Version |
+
+### Responses
+
+| Status | Description | Content |
+| --- | --- | --- |
+| `200` | Algorithm definitions retrieved | `application/json`: `AlgorithmDefinitions` |
+| `404` | Algorithm not found | `application/json`: `Problem` |
+
+## `PUT /algorithms/{algorithmName}/{algorithmVersion}/definitions`
+
+Replace the algorithm definitions of an algorithm
+
+| Property | Value |
+| --- | --- |
+| Operation ID | `putDefinitions` |
+| Tags | `Algorithms` |
+| Security | `OAuth2` (`uid`) |
+
+### Parameters
+
+| Name | In | Required | Schema | Description |
+| --- | --- | --- | --- | --- |
+| `algorithmName` | `path` | Yes | `string` | Algorithm Name |
+| `algorithmVersion` | `path` | Yes | `string` | Algorithm Version |
+
+### Request body
+
+| Required | Content | Description |
+| --- | --- | --- |
+| Yes | `application/json`: `AlgorithmDefinitions` | — |
+
+### Responses
+
+| Status | Description | Content |
+| --- | --- | --- |
+| `204` | Algorithm definitions stored | — |
+| `400` | definitions is missing or not an object of objects | `application/json`: `Problem` |
+| `404` | Algorithm not found | `application/json`: `Problem` |
+
 ## `GET /slots`
 
 Retrieve a list of all slots
@@ -269,7 +322,7 @@ Retrieve all algorithms
 
 | Status | Description | Content |
 | --- | --- | --- |
-| `200` | All algorithms retrieved | `application/json`: array of `AlgorithmWithLatestParameter` |
+| `200` | All algorithms retrieved | `application/json`: `AlgorithmResponse` |
 
 ## `POST /algorithms`
 
@@ -291,7 +344,7 @@ Add one single algorithm
 
 | Status | Description | Content |
 | --- | --- | --- |
-| `201` | Algorithm created | `application/json`: `AlgorithmWithLatestParameter` |
+| `201` | Algorithm created; Location identifies the new algorithm | — |
 
 ## `GET /algorithm-parameters`
 
@@ -307,11 +360,11 @@ Retrieve all algorithm parameters
 
 | Status | Description | Content |
 | --- | --- | --- |
-| `200` | All algorithm parameters retrieved | `application/json`: array of `AlgorithmParameter` |
+| `200` | All algorithm parameters retrieved | `application/json`: `AlgorithmParameterResponse` |
 
 ## `POST /algorithm-parameters`
 
-Add one single algorithm parameter
+Register an immutable parameter. V12 writers supply training_cutoff_time; legacy writers may omit it. EMS then infers the following midnight UTC for YYYY-MM-DD-<8 lowercase hex characters> IDs and uses the registration time for other IDs. An identical retry returns the saved parameter; a conflicting ID returns 409.
 
 | Property | Value |
 | --- | --- |
@@ -323,13 +376,15 @@ Add one single algorithm parameter
 
 | Required | Content | Description |
 | --- | --- | --- |
-| Yes | `application/json`: `AlgorithmParameter` | — |
+| Yes | `application/json`: `AlgorithmParameterCreate` | — |
 
 ### Responses
 
 | Status | Description | Content |
 | --- | --- | --- |
-| `201` | Algorithm parameter created | `application/json`: `AlgorithmParameter` |
+| `201` | Algorithm parameter created | `application/json`: `AlgorithmParameterRegistrationResponse` |
+| `400` | Invalid registration fields | `*/*`: `object` |
+| `409` | Parameter ID conflicts with an existing artifact, or the algorithm does not accept parameters | `*/*`: `object` |
 
 ## `PATCH /slots/{slotName}/variants/{variantId}/updateAlgorithm`
 
@@ -514,7 +569,7 @@ Retrieve a list of all variants for a specific slot
 
 | Status | Description | Content |
 | --- | --- | --- |
-| `200` | All variants for specified slot retrieved | `application/json`: array of `Variant` |
+| `200` | All variants for specified slot retrieved | `application/json`: `VariantResponse` |
 
 ## `GET /slots/{slotName}/variants/{variantId}`
 
@@ -559,7 +614,7 @@ Retrieve a list of active variants for a specific slot
 
 | Status | Description | Content |
 | --- | --- | --- |
-| `200` | All non-terminated variants for specified slot retrieved | `application/json`: array of `Variant` |
+| `200` | All non-terminated variants for specified slot retrieved | `application/json`: `VariantResponse` |
 
 ## `GET /slots/{slotName}/variantAlgorithmLogs`
 
@@ -581,7 +636,7 @@ Retrieve a list of variant algorithm logs for a specific slot
 
 | Status | Description | Content |
 | --- | --- | --- |
-| `200` | All variant algorithm logs for the specified slot retrieved | `application/json`: array of `VariantAlgorithmLog` |
+| `200` | All variant algorithm logs for the specified slot retrieved | `application/json`: `VariantAlgorithmLogResponse` |
 
 ## `GET /slots/{slotName}/userForcedAssignments`
 
@@ -625,7 +680,7 @@ Retrieve a list of shards for a specific slot
 
 | Status | Description | Content |
 | --- | --- | --- |
-| `200` | All shards retrieved for the specified slot | `application/json`: array of `Shard` |
+| `200` | All shards retrieved for the specified slot | `application/json`: `ShardResponse` |
 
 ## `GET /slots/{slotName}/shards/{shardId}`
 
@@ -671,7 +726,7 @@ Retrieve a list of shard logs for a specific slot
 
 | Status | Description | Content |
 | --- | --- | --- |
-| `200` | All shard logs for the specified slot retrieved | `application/json`: array of `ShardLog` |
+| `200` | All shard logs for the specified slot retrieved | `application/json`: `ShardLogResponse` |
 
 ## `GET /slots/{slotName}/salts`
 
@@ -693,8 +748,32 @@ Retrieve all salts for a specific slot
 
 | Status | Description | Content |
 | --- | --- | --- |
-| `200` | All salts retrieved for specified slot | `application/json`: array of `SlotSalt` |
+| `200` | All salts retrieved for specified slot | `application/json`: `SlotSaltResponse` |
 | `404` | Specified slot not found | `application/json`: `Problem` |
+
+## `GET /slots/{slotName}/history`
+
+Recorded configuration for [from, through), including the entries effective at from. Parameter registration time determines availability; cutoff and ID determine latest among available parameters. Historical forced user assignments are not retained.
+
+| Property | Value |
+| --- | --- |
+| Operation ID | `getSlotHistory` |
+| Tags | `Slots` |
+| Security | `OAuth2` (`uid`) |
+
+### Parameters
+
+| Name | In | Required | Schema | Description |
+| --- | --- | --- | --- | --- |
+| `slotName` | `path` | Yes | `string` | — |
+| `from` | `query` | Yes | `string` (`date-time`) | — |
+| `through` | `query` | Yes | `string` (`date-time`) | — |
+
+### Responses
+
+| Status | Description | Content |
+| --- | --- | --- |
+| `200` | OK | `application/json`: `SlotHistory` |
 
 ## `GET /slots/{slotName}/experiments/{experimentId}`
 
@@ -740,7 +819,7 @@ Retrieve a list of experiment and its rampup logs for a specific slot
 
 | Status | Description | Content |
 | --- | --- | --- |
-| `200` | All experiment ramp up logs for the specified experiment retrieved | `application/json`: array of `ExperimentRampUpLog` |
+| `200` | All experiment ramp up logs for the specified experiment retrieved | `application/json`: `ExperimentRampUpLogResponse` |
 
 ## `GET /slots/{slotName}/experimentRampUpLog/experiments/{experimentId}`
 
@@ -763,7 +842,7 @@ Retrieve ramp up logs for a specific experiment
 
 | Status | Description | Content |
 | --- | --- | --- |
-| `200` | All ramp up logs for the specified experiment retrieved | `application/json`: array of `ExperimentRampUpLog` |
+| `200` | All ramp up logs for the specified experiment retrieved | `application/json`: `ExperimentRampUpLogResponse` |
 
 ## `GET /slots/{slotName}/defaultVariantAndActiveExperiments`
 
@@ -788,9 +867,89 @@ Retrieve all running experiments and the default variant for the specified slot.
 | `200` | Active experiments and default variant retrieved for specified slot | `application/json`: `SlotActiveInfo` |
 | `404` | Slot not found | `application/json`: `Problem` |
 
+## `GET /algorithms/{algorithmName}/{algorithmVersion}/parameter-revisions`
+
+Retrieve all published revisions with from < training_cutoff_time <= through, ordered by cutoff then bytewise parameter ID ascending. Includes snapshots and patches, duplicate productions and gaps; Hotvect selects a reconstruction chain. Bounds are logical cutoffs, not registration times.
+
+| Property | Value |
+| --- | --- |
+| Operation ID | `getParameterRevisions` |
+| Tags | `Algorithms` |
+| Security | `OAuth2` (`uid`) |
+
+### Parameters
+
+| Name | In | Required | Schema | Description |
+| --- | --- | --- | --- | --- |
+| `algorithmName` | `path` | Yes | `string` | — |
+| `algorithmVersion` | `path` | Yes | `string` | — |
+| `from` | `query` | Yes | `string` (`date-time`) | Exclusive lower UTC cutoff bound; an ISO-8601 timestamp with an offset |
+| `through` | `query` | Yes | `string` (`date-time`) | Inclusive upper UTC cutoff bound; an ISO-8601 timestamp with an offset |
+
+### Responses
+
+| Status | Description | Content |
+| --- | --- | --- |
+| `200` | Bounded revision inventory; may be empty | `application/json`: `AlgorithmParameterResponse` |
+| `400` | Invalid or missing cutoff bounds | — |
+| `404` | Algorithm not found | — |
+
+## `GET /algorithms/{algorithmName}/{algorithmVersion}/parameter-history`
+
+Compact parameter registration history for [from, through): the logical latest registered by from, plus registrations after from and before through. Registration time determines availability; cutoff then bytewise parameter ID selects latest. Evaluation results are omitted.
+
+| Property | Value |
+| --- | --- |
+| Operation ID | `getParameterHistory` |
+| Tags | `Algorithms` |
+| Security | `OAuth2` (`uid`) |
+
+### Parameters
+
+| Name | In | Required | Schema | Description |
+| --- | --- | --- | --- | --- |
+| `algorithmName` | `path` | Yes | `string` | — |
+| `algorithmVersion` | `path` | Yes | `string` | — |
+| `from` | `query` | Yes | `string` (`date-time`) | — |
+| `through` | `query` | Yes | `string` (`date-time`) | — |
+
+### Responses
+
+| Status | Description | Content |
+| --- | --- | --- |
+| `200` | Initial parameter and subsequent registrations; may be empty | `application/json`: array of `HistoryParameter` |
+| `400` | Invalid or missing time bounds | — |
+| `404` | Algorithm not found | — |
+
+## `GET /algorithms/{algorithmName}/{algorithmVersion}/latest-snapshot`
+
+Retrieve the snapshot with the greatest training_cutoff_time at or before through, breaking ties by bytewise parameter ID. This supplies a bootstrap candidate; Hotvect resolves the chain to its pinned target.
+
+| Property | Value |
+| --- | --- |
+| Operation ID | `getLatestSnapshot` |
+| Tags | `Algorithms` |
+| Security | `OAuth2` (`uid`) |
+
+### Parameters
+
+| Name | In | Required | Schema | Description |
+| --- | --- | --- | --- | --- |
+| `algorithmName` | `path` | Yes | `string` | — |
+| `algorithmVersion` | `path` | Yes | `string` | — |
+| `through` | `query` | Yes | `string` (`date-time`) | Inclusive UTC cutoff bound; an ISO-8601 timestamp with an offset |
+
+### Responses
+
+| Status | Description | Content |
+| --- | --- | --- |
+| `200` | Complete snapshot retrieved | `application/json`: `AlgorithmParameter` |
+| `204` | No eligible snapshot, including parameter_mode=NONE | — |
+| `404` | Algorithm not found | — |
+
 ## `GET /algorithms/{algorithmName}/{algorithmVersion}/latest-algorithm-parameter`
 
-Retrieve the latest algorithm parameter. Algorithms with parameter_mode=NONE return no content.
+Retrieve the published snapshot or patch with the greatest training_cutoff_time, breaking ties by bytewise parameter ID. Includes available bootstrap and revisions; registration does not establish chain completeness. Algorithms with parameter_mode=NONE return no content.
 
 | Property | Value |
 | --- | --- |
@@ -809,7 +968,7 @@ Retrieve the latest algorithm parameter. Algorithms with parameter_mode=NONE ret
 
 | Status | Description | Content |
 | --- | --- | --- |
-| `200` | Algorithm parameter retrieved | `application/json`: `AlgorithmParameter` |
+| `200` | Algorithm parameter retrieved | `application/json`: `LatestAlgorithmParameter` |
 | `204` | The algorithm has parameter_mode=NONE; no parameter applies | — |
 | `404` | Algorithm not found, or a REQUIRED algorithm has no parameter | `application/json`: `Problem` |
 
@@ -827,7 +986,7 @@ Retrieve a list of algorithms that have an active variant.
 
 | Status | Description | Content |
 | --- | --- | --- |
-| `200` | List of algorithms with the ids of its active variants. | `application/json`: array of `AlgorithmWithActiveVariantsResponse` |
+| `200` | List of algorithms with the ids of its active variants. | `application/json`: `AlgorithmWithActiveVariantsResponse` |
 
 ## `GET /algorithms/active`
 
@@ -843,7 +1002,7 @@ Retrieve a list of active algorithms
 
 | Status | Description | Content |
 | --- | --- | --- |
-| `200` | All active algorithms retrieved | `application/json`: array of `AlgorithmWithLatestParameter` |
+| `200` | All active algorithms retrieved | `application/json`: `AlgorithmResponse` |
 
 ## `GET /algorithm-state-logs`
 
@@ -859,7 +1018,7 @@ Retrieve all algorithm state logs
 
 | Status | Description | Content |
 | --- | --- | --- |
-| `200` | All algorithm state logs retrieved | `application/json`: array of `AlgorithmStateLog` |
+| `200` | All algorithm state logs retrieved | `application/json`: `AlgorithmStateLogResponse` |
 
 ## `GET /algorithm-parameters/{algorithmParameterId}`
 
@@ -886,7 +1045,7 @@ Retrieve algorithm parameter by ID
 
 ## `GET /algorithm-parameters/by-algorithm/{algorithmName}/{algorithmVersion}`
 
-Retrieve algorithm parameters for a specific algorithm
+Retrieve registration history, newest registration first. minCreatedAt filters registration time, not logical data cutoff. Use the algorithm's latest-algorithm-parameter endpoint for serving selection.
 
 | Property | Value |
 | --- | --- |
@@ -907,7 +1066,7 @@ Retrieve algorithm parameters for a specific algorithm
 
 | Status | Description | Content |
 | --- | --- | --- |
-| `200` | Algorithm parameters retrieved | `application/json`: array of `AlgorithmParameter` |
+| `200` | Algorithm parameters retrieved | `application/json`: `AlgorithmParameterResponse` |
 
 ## Schemas
 
@@ -930,9 +1089,9 @@ Type: `object`
 | `instance` | `string` (`uri`) | No | — | — |
 | `type` | `string` (`uri`) | No | — | — |
 | `parameters` | `object` | No | — | — |
+| `status` | `StatusType` | No | — | — |
 | `title` | `string` | No | — | — |
 | `detail` | `string` | No | — | — |
-| `status` | `StatusType` | No | — | — |
 
 ### Schema: StatusType
 
@@ -955,6 +1114,14 @@ Type: `object`
 | `num_shards` | `integer` (`int32`) | Yes | `maximum` = `100` | — |
 | `algorithm_name` | `string` | Yes | `minLength` = `1` | — |
 | `algorithm_version` | `string` | Yes | `minLength` = `1` | — |
+
+### Schema: AlgorithmDefinitions
+
+Type: `object`
+
+| Property | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `definitions` | `['object', 'null']` | Yes | — | Parsed <name>-algorithm-definition.json files keyed by algorithm name. Null in responses for algorithms registered without definitions; required in requests. |
 
 ### Schema: Slot
 
@@ -1043,30 +1210,6 @@ Type: `object`
 | `is_control` | `boolean` | Yes | — | — |
 | `shard_allocation_ratio` | `integer` (`int32`) | Yes | — | — |
 
-### Schema: AlgorithmParameterSummary
-
-Type: `object`
-
-| Property | Type | Required | Constraints | Description |
-| --- | --- | --- | --- | --- |
-| `algorithm_parameter_id` | `string` | Yes | — | — |
-| `absolute_s3_algorithm_parameter_path` | `string` | Yes | — | — |
-
-### Schema: AlgorithmWithLatestParameter
-
-Type: `object`
-
-| Property | Type | Required | Constraints | Description |
-| --- | --- | --- | --- | --- |
-| `algorithm_name` | `string` | Yes | `minLength` = `1` | — |
-| `algorithm_version` | `string` | Yes | `minLength` = `1` | — |
-| `state` | `string` | No | — | — |
-| `absolute_s3_jar_path` | `string` | Yes | `minLength` = `1` | — |
-| `created_at` | `string` (`date-time`) | No | — | — |
-| `algorithm_training_image_name` | `string` | Yes | — | — |
-| `parameter_mode` | `string` — `REQUIRED`, `NONE` | Yes | — | — |
-| `latest_algorithm_parameter` | `any` | Yes | — | — |
-
 ### Schema: AlgorithmCreate
 
 Algorithm to be added
@@ -1078,10 +1221,11 @@ Type: `object`
 | `algorithm_name` | `string` | Yes | `minLength` = `0`, `maxLength` = `255` | — |
 | `algorithm_version` | `string` | Yes | `minLength` = `0`, `maxLength` = `255` | — |
 | `absolute_s3_jar_path` | `string` | Yes | `minLength` = `1` | — |
-| `algorithm_training_image_name` | `string` | Yes | `minLength` = `0`, `maxLength` = `255` | — |
+| `algorithm_training_image_name` | `string` | No | `minLength` = `0`, `maxLength` = `255` | Deprecated: the algorithm JAR definition is the source of truth for the training container. Defaults to an empty string when omitted. |
 | `parameter_mode` | `string` — `REQUIRED`, `NONE` | No | — | Defaults to REQUIRED when omitted by legacy clients. |
+| `definitions` | `['object', 'null']` | No | — | Parsed <name>-algorithm-definition.json files keyed by algorithm name. Stored as null when omitted. |
 
-### Schema: AlgorithmParameter
+### Schema: AlgorithmParameterRegistrationResponse
 
 Type: `object`
 
@@ -1089,9 +1233,36 @@ Type: `object`
 | --- | --- | --- | --- | --- |
 | `algorithm_parameter_id` | `string` | Yes | — | — |
 | `algorithm` | `Algorithm` | Yes | — | — |
-| `evaluation_results` | `string` | No | — | — |
-| `created_at` | `string` (`date-time`) | No | — | — |
+| `evaluation_results` | `string` | Yes | — | — |
+| `created_at` | `string` (`date-time`) | Yes | — | — |
+| `absolute_s3_path` | `string` | Yes | — | — |
+| `training_cutoff_time` | `string` (`date-time`) | No | — | Stored UTC training-generation cutoff. Omitted when the registration omitted training_cutoff_time, preserving the legacy POST response. |
+| `artifact_type` | `string` — `snapshot`, `patch` | No | — | Stored artifact kind when the writer supplied a training cutoff. |
+| `base_training_cutoff_time` | `string` (`date-time`) | No | — | Logical predecessor cutoff for a patch. |
+
+### Schema: AlgorithmParameterCreate
+
+Algorithm parameter to be added
+
+Type: `object`
+
+| Property | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `algorithm_parameter_id` | `string` | Yes | `minLength` = `1` | — |
+| `algorithm` | `AlgorithmReference` | Yes | — | — |
 | `absolute_s3_path` | `string` | Yes | `minLength` = `1` | — |
+| `training_cutoff_time` | `['string', 'null']` (`date-time`) | No | — | UTC training-generation cutoff from v12 artifacts. Patches require it. If a snapshot omits it, EMS infers the following midnight UTC for YYYY-MM-DD-<8 lowercase hex characters> IDs and uses the registration time for other IDs. |
+| `artifact_type` | `string` — `snapshot`, `patch` | No | — | Artifact kind. Existing complete-parameter writers may omit this field; patch writers must send patch explicitly. |
+| `base_training_cutoff_time` | `['string', 'null']` (`date-time`) | No | — | Logical predecessor cutoff, required only for patches and strictly before training_cutoff_time. |
+
+### Schema: AlgorithmReference
+
+Type: `object`
+
+| Property | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `algorithm_name` | `string` | Yes | `minLength` = `1` | — |
+| `algorithm_version` | `string` | Yes | `minLength` = `1` | — |
 
 ### Schema: VariantUpdateAlgorithmInput
 
@@ -1124,6 +1295,14 @@ Type: `object`
 | --- | --- | --- | --- | --- |
 | `state` | `string` | Yes | `pattern` = `ACTIVE\|INACTIVE` | — |
 
+### Schema: VariantResponse
+
+Type: `object`
+
+| Property | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `variants` | array of `Variant` | No | — | — |
+
 ### Schema: VariantAlgorithmLog
 
 Type: `object`
@@ -1134,6 +1313,14 @@ Type: `object`
 | `variant` | `Variant` | Yes | — | — |
 | `algorithm` | `Algorithm` | Yes | — | — |
 | `created_at` | `string` (`date-time`) | No | — | — |
+
+### Schema: VariantAlgorithmLogResponse
+
+Type: `object`
+
+| Property | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `variant_algorithm_logs` | array of `VariantAlgorithmLog` | No | — | — |
 
 ### Schema: UserForcedAssignment
 
@@ -1165,6 +1352,14 @@ Type: `object`
 | `experiment` | `Experiment` | No | — | — |
 | `created_at` | `string` (`date-time`) | No | — | — |
 
+### Schema: ShardResponse
+
+Type: `object`
+
+| Property | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `shards` | array of `Shard` | No | — | — |
+
 ### Schema: ShardLog
 
 Type: `object`
@@ -1175,6 +1370,133 @@ Type: `object`
 | `shard` | `Shard` | Yes | — | — |
 | `experiment` | `Experiment` | No | — | — |
 | `created_at` | `string` (`date-time`) | No | — | — |
+
+### Schema: ShardLogResponse
+
+Type: `object`
+
+| Property | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `shard_logs` | array of `ShardLog` | No | — | — |
+
+### Schema: SlotSaltResponse
+
+Type: `object`
+
+| Property | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `slot_salts` | array of `SlotSalt` | No | — | — |
+
+### Schema: HistoryAlgorithm
+
+Type: `object`
+
+| Property | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `algorithm_name` | `string` | Yes | — | — |
+| `algorithm_version` | `string` | Yes | — | — |
+| `absolute_s3_jar_path` | `string` | Yes | — | — |
+| `parameter_mode` | `string` — `REQUIRED`, `NONE` | Yes | — | — |
+
+### Schema: HistoryAlgorithmChange
+
+Type: `object`
+
+| Property | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `variant_id` | `integer` (`int32`) | No | — | — |
+| `algorithm_name` | `string` | Yes | — | — |
+| `algorithm_version` | `string` | Yes | — | — |
+| `created_at` | `string` (`date-time`) | Yes | — | — |
+
+### Schema: HistoryExperiment
+
+Type: `object`
+
+| Property | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `experiment_id` | `integer` (`int32`) | No | — | — |
+| `experiment_name` | `string` | Yes | — | — |
+| `created_at` | `string` (`date-time`) | Yes | — | — |
+| `terminated_at` | `['string', 'null']` (`date-time`) | No | — | — |
+
+### Schema: HistoryParameter
+
+Type: `object`
+
+| Property | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `algorithm_parameter_id` | `string` | Yes | — | — |
+| `algorithm_name` | `string` | Yes | — | — |
+| `algorithm_version` | `string` | Yes | — | — |
+| `created_at` | `string` (`date-time`) | Yes | — | — |
+| `training_cutoff_time` | `string` (`date-time`) | Yes | — | — |
+| `artifact_type` | `string` — `snapshot`, `patch` | Yes | — | — |
+| `base_training_cutoff_time` | `['string', 'null']` (`date-time`) | No | — | — |
+| `absolute_s3_path` | `string` | Yes | — | — |
+
+### Schema: HistoryRampUp
+
+Type: `object`
+
+| Property | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `experiment_id` | `integer` (`int32`) | No | — | — |
+| `ramp_up_percentage` | `integer` (`int32`) | No | — | — |
+| `created_at` | `string` (`date-time`) | Yes | — | — |
+
+### Schema: HistorySalt
+
+Type: `object`
+
+| Property | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `salt` | `string` | Yes | — | — |
+| `created_at` | `string` (`date-time`) | Yes | — | — |
+| `terminated_at` | `['string', 'null']` (`date-time`) | No | — | — |
+
+### Schema: HistoryShardChange
+
+Type: `object`
+
+| Property | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `shard_id` | `integer` (`int32`) | No | — | — |
+| `experiment_id` | `['integer', 'null']` (`int32`) | No | — | — |
+| `created_at` | `string` (`date-time`) | Yes | — | — |
+
+### Schema: HistoryVariant
+
+Type: `object`
+
+| Property | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `variant_id` | `integer` (`int32`) | No | — | — |
+| `experiment_id` | `['integer', 'null']` (`int32`) | No | — | — |
+| `created_at` | `string` (`date-time`) | Yes | — | — |
+| `terminated_at` | `['string', 'null']` (`date-time`) | No | — | — |
+| `is_default` | `boolean` | No | — | — |
+| `is_control` | `boolean` | No | — | — |
+| `shard_allocation_ratio` | `['integer', 'null']` (`int32`) | No | — | — |
+
+### Schema: SlotHistory
+
+Type: `object`
+
+| Property | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `slot_name` | `string` | Yes | — | — |
+| `from` | `string` (`date-time`) | Yes | — | — |
+| `through` | `string` (`date-time`) | Yes | — | — |
+| `total_number_of_shards` | `integer` (`int32`) | No | — | — |
+| `salts` | array of `HistorySalt` | Yes | — | — |
+| `variants` | array of `HistoryVariant` | Yes | — | — |
+| `experiments` | array of `HistoryExperiment` | Yes | — | — |
+| `algorithm_changes` | array of `HistoryAlgorithmChange` | Yes | — | — |
+| `shard_changes` | array of `HistoryShardChange` | Yes | — | — |
+| `ramp_ups` | array of `HistoryRampUp` | Yes | — | — |
+| `algorithms` | array of `HistoryAlgorithm` | Yes | — | — |
+| `parameters` | array of `HistoryParameter` | Yes | — | — |
 
 ### Schema: ExperimentWithVariantDetails
 
@@ -1221,6 +1543,14 @@ Type: `object`
 | `terminated_at` | `string` (`date-time`) | No | — | — |
 | `ramp_up_percentage` | `integer` (`int32`) | Yes | — | — |
 | `created_at` | `string` (`date-time`) | No | — | — |
+
+### Schema: ExperimentRampUpLogResponse
+
+Type: `object`
+
+| Property | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `experiment_ramp_up_log` | array of `ExperimentRampUpLog` | No | — | — |
 
 ### Schema: SlotActiveInfo
 
@@ -1290,6 +1620,77 @@ Type: `object`
 | `is_control` | `boolean` | No | — | — |
 | `shard_allocation_ratio` | `integer` (`int32`) | No | — | — |
 
+### Schema: AlgorithmParameterSummary
+
+Type: `object`
+
+| Property | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `algorithm_parameter_id` | `string` | Yes | — | — |
+| `absolute_s3_algorithm_parameter_path` | `string` | Yes | — | — |
+
+### Schema: AlgorithmResponse
+
+Type: `object`
+
+| Property | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `algorithms` | array of `AlgorithmWithLatestParameter` | No | — | — |
+
+### Schema: AlgorithmWithLatestParameter
+
+Type: `object`
+
+| Property | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `algorithm_name` | `string` | Yes | `minLength` = `1` | — |
+| `algorithm_version` | `string` | Yes | `minLength` = `1` | — |
+| `state` | `string` | No | — | — |
+| `absolute_s3_jar_path` | `string` | Yes | `minLength` = `1` | — |
+| `created_at` | `string` (`date-time`) | No | — | — |
+| `algorithm_training_image_name` | `string` | Yes | — | — |
+| `parameter_mode` | `string` — `REQUIRED`, `NONE` | Yes | — | — |
+| `latest_algorithm_parameter` | `any` | Yes | — | — |
+
+### Schema: AlgorithmParameter
+
+Type: `object`
+
+| Property | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `algorithm_parameter_id` | `string` | Yes | — | — |
+| `algorithm` | `Algorithm` | Yes | — | — |
+| `evaluation_results` | `string` | No | — | — |
+| `created_at` | `string` (`date-time`) | No | — | — |
+| `training_cutoff_time` | `string` (`date-time`) | Yes | — | UTC training-generation cutoff, supplied explicitly or inferred for legacy registrations. Always stored and returned on reads. |
+| `artifact_type` | `string` — `snapshot`, `patch` | Yes | — | Whether this artifact is a complete snapshot or a patch requiring a predecessor. |
+| `base_training_cutoff_time` | `['string', 'null']` (`date-time`) | No | — | Logical predecessor cutoff for a patch; omitted for a snapshot. |
+| `absolute_s3_path` | `string` | Yes | `minLength` = `1` | — |
+
+### Schema: AlgorithmParameterResponse
+
+Type: `object`
+
+| Property | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `algorithm_parameters` | array of `AlgorithmParameter` | No | — | — |
+
+### Schema: LatestAlgorithmParameter
+
+Type: `object`
+
+| Property | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `algorithm_parameter_id` | `string` | Yes | — | — |
+| `algorithm` | `Algorithm` | Yes | — | — |
+| `evaluation_results` | `string` | No | — | — |
+| `created_at` | `string` (`date-time`) | No | — | — |
+| `training_cutoff_time` | `string` (`date-time`) | Yes | — | — |
+| `artifact_type` | `string` — `snapshot`, `patch` | Yes | — | — |
+| `base_training_cutoff_time` | `['string', 'null']` (`date-time`) | No | — | Logical predecessor cutoff for a patch; null for a snapshot. |
+| `absolute_s3_path` | `string` | Yes | `minLength` = `1` | — |
+| `parameter_revisions` | array of `AlgorithmParameter` | Yes | — | — |
+
 ### Schema: AlgorithmWithActiveVariantsResponse
 
 Type: `object`
@@ -1334,6 +1735,14 @@ Type: `object`
 | `state` | `string` | Yes | `minLength` = `1` | — |
 | `created_at` | `string` (`date-time`) | No | — | — |
 
+### Schema: AlgorithmStateLogResponse
+
+Type: `object`
+
+| Property | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `algorithm_state_logs` | array of `AlgorithmStateLog` | No | — | — |
+
 ## Security schemes
 
 ### OAuth2
@@ -1344,6 +1753,6 @@ Token URL: `https://auth.example.com/oauth2/token`
 
 | Scope | Description |
 | --- | --- |
-| `ems.read_all` | Grants read access for the Experiment Management Service |
-| `ems.write_all` | Grants write access for the Experiment Management Service |
+| `ems.read_all` | Grants read access |
+| `ems.write_all` | Grants write access |
 | `uid` | Provides the caller's user identity |

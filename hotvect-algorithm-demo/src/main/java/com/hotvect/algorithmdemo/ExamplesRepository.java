@@ -53,7 +53,7 @@ public final class ExamplesRepository {
         }
 
         List<ExampleRecord> examples = new ArrayList<>();
-        int nextId = 0;
+        int nextIndex = 0;
 
         load:
         for (Path file : files) {
@@ -77,7 +77,7 @@ public final class ExamplesRepository {
                         String exampleId = extractTopLevelExampleIdOrNull(file + ":" + lineNumber, line);
                         String source = root.relativize(file).toString() + ":" + lineNumber;
 
-                        examples.add(new ExampleRecord(nextId++, exampleId, source, line));
+                        examples.add(new ExampleRecord(nextIndex++, exampleId, source, line));
                         if (examples.size() >= maxExamples) {
                             break load;
                         }
@@ -92,7 +92,7 @@ public final class ExamplesRepository {
 
                 String exampleId = nonEmptyStringField(obj, "example_id").orElse(null);
                 String source = root.relativize(file).toString() + ":1";
-                examples.add(new ExampleRecord(nextId++, exampleId, source, raw));
+                examples.add(new ExampleRecord(nextIndex++, exampleId, source, raw));
                 if (examples.size() >= maxExamples) {
                     break;
                 }
@@ -106,14 +106,14 @@ public final class ExamplesRepository {
         return examples.size();
     }
 
-    public ExampleRecord getById(int exampleIndex) {
+    public ExampleRecord getByIndex(int exampleIndex) {
         if (exampleIndex < 0 || exampleIndex >= examples.size()) {
             return null;
         }
         ExampleRecord record = examples.get(exampleIndex);
-        if (record.id != exampleIndex) {
+        if (record.exampleIndex != exampleIndex) {
             // Should never happen, but fail fast if we ever reorder/modify storage
-            throw new IllegalStateException("Example index mismatch: expected " + exampleIndex + " but got " + record.id);
+            throw new IllegalStateException("Example index mismatch: expected " + exampleIndex + " but got " + record.exampleIndex);
         }
         return record;
     }
@@ -123,7 +123,7 @@ public final class ExamplesRepository {
         return examples.stream().limit(n).map(ExampleSummary::from).toList();
     }
 
-    public record ExampleRecord(int id, String exampleId, String source, String rawJson) {
+    public record ExampleRecord(int exampleIndex, String exampleId, String source, String rawJson) {
         public ExampleRecord {
             Objects.requireNonNull(source);
             Objects.requireNonNull(rawJson);
@@ -136,7 +136,7 @@ public final class ExamplesRepository {
         }
 
         static ExampleSummary of(ExampleRecord record, String exampleIdOrNull) {
-            return new ExampleSummary(record.id, exampleIdOrNull, record.source, previewOf(record.rawJson));
+            return new ExampleSummary(record.exampleIndex, exampleIdOrNull, record.source, previewOf(record.rawJson));
         }
     }
 

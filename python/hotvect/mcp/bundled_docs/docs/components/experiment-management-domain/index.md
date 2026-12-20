@@ -37,7 +37,8 @@ An **algorithm record** identifies a named, versioned algorithm JAR and its immu
 can belong to one algorithm version.
 
 For an algorithm whose parameter mode is `REQUIRED`, the active slot response resolves each variant to its algorithm
-and the latest registered parameter record for that algorithm version. A parameterless algorithm has parameter mode
+and the parameter with the greatest `training_cutoff_time` for that algorithm version, breaking ties by bytewise
+parameter ID. Registration time does not determine latest. A parameterless algorithm has parameter mode
 `NONE` and omits both parameter fields.
 
 A variant does not pin a parameter ID. Registering a newer parameter therefore changes the runtime resolved for every
@@ -58,8 +59,11 @@ A **slot** is a stable decision point in a containing application, such as one r
 - zero or more active experiments;
 - explicit user forced assignments.
 
-The slot name is the integration contract used by the serving application. Its total shard count defines the
-assignment hash space and is treated as immutable by a running online refresher.
+On a global EMS deployment, the serving application identifies a slot by name. On a deployment supporting
+project slots, two projects can have the same slot name with independent defaults, experiments and dependency-slot
+assignments. Both can reference the same globally registered algorithm version and parameters.
+The slot's total shard count defines its assignment hash space. See
+[Choose the EMS slot namespace](../../guides/connect-online-runtime-to-ems/index.md#choose-the-ems-slot-namespace).
 
 ## Variants
 

@@ -50,6 +50,7 @@ final class AlgorithmGraphResolver {
     private final boolean requireSlotBindings;
     private final boolean traverseSharedNodes;
     private final Set<String> encounteredSlotNames = new LinkedHashSet<>();
+    private final Set<String> requiredSlotNames = new LinkedHashSet<>();
     private final Set<String> usedSlotBindings = new LinkedHashSet<>();
     private final LinkedHashMap<NodeAddress, String> activePath = new LinkedHashMap<>();
     private final Map<AlgorithmId, PlannedNode> sharedNodes = new HashMap<>();
@@ -69,27 +70,11 @@ final class AlgorithmGraphResolver {
         this.traverseSharedNodes = traverseSharedNodes;
     }
 
-    /** Inspects declarations through the same traversal used to plan graph construction. */
+    /**
+     * Inspects declarations reachable through the root and its private nodes with the planning traversal.
+     * Shared dependencies are recorded without entering their subgraphs.
+     */
     static AlgorithmGraphInspection inspect(
-            ProviderCatalog providerCatalog,
-            AlgorithmDefinition rootDefinition,
-            AlgorithmDependencies hostBindings) {
-        GraphPlan plan = plan(
-                providerCatalog,
-                rootDefinition,
-                hostBindings,
-                AlgorithmGraphDependencies.empty(),
-                false,
-                true);
-        return new AlgorithmGraphInspection(
-                plan.root().definition(),
-                plan.reachableSlotNames(),
-                plan.packagedDefinitions(),
-                plan.sharedDependencies());
-    }
-
-    /** Inspects shared declarations reachable through private nodes without entering shared subgraphs. */
-    static AlgorithmGraphInspection inspectSharedDependencies(
             ProviderCatalog providerCatalog,
             AlgorithmDefinition rootDefinition,
             AlgorithmDependencies hostBindings) {
@@ -103,6 +88,7 @@ final class AlgorithmGraphResolver {
         return new AlgorithmGraphInspection(
                 plan.root().definition(),
                 plan.reachableSlotNames(),
+                plan.optionalSlotNames(),
                 plan.packagedDefinitions(),
                 plan.sharedDependencies());
     }
@@ -133,17 +119,19 @@ final class AlgorithmGraphResolver {
             ProviderCatalog providerCatalog,
             AlgorithmDefinition rootDefinition,
             AlgorithmDependencies hostBindings,
+            AlgorithmGraphDependencies slotBindings,
+            SharedNodeInterner sharedNodeInterner,
             ExecutionContext executionContext) {
         GraphPlan plan = plan(
                 providerCatalog,
                 rootDefinition,
                 hostBindings,
-                AlgorithmGraphDependencies.empty(),
+                slotBindings,
                 true,
                 true);
         RuntimeGraphBuilder graphBuilder = new RuntimeGraphBuilder();
         try {
-            GraphConstructor constructor = new GraphConstructor(null, hostBindings, executionContext);
+            GraphConstructor constructor = new GraphConstructor(sharedNodeInterner, hostBindings, executionContext);
             ResolvedDependencies dependencies = constructor.constructDependencies(plan.root(), graphBuilder);
             DEPENDENCY dependency = plan.root().provider().factory().constructFeatureExtractionDependency(
                     plan.root().definition(),
@@ -185,13 +173,16 @@ final class AlgorithmGraphResolver {
                 requireSlotBindings,
                 traverseSharedNodes);
         planner.packagedDefinitions.put(resolvedRoot.algorithmId(), resolvedRoot);
-        PlannedNode root = planner.planNode(resolvedRoot, rootProvider, null);
+        PlannedNode root = planner.planNode(resolvedRoot, rootProvider, null, false);
         if (requireSlotBindings) {
             planner.requireEverySlotBindingWasUsed(resolvedRoot);
         }
+        Set<String> optionalSlotNames = new LinkedHashSet<>(planner.encounteredSlotNames);
+        optionalSlotNames.removeAll(planner.requiredSlotNames);
         return new GraphPlan(
                 root,
                 Collections.unmodifiableSet(new LinkedHashSet<>(planner.encounteredSlotNames)),
+                Collections.unmodifiableSet(optionalSlotNames),
                 Collections.unmodifiableMap(new LinkedHashMap<>(planner.packagedDefinitions)),
                 Collections.unmodifiableSet(new LinkedHashSet<>(planner.sharedDependencies)));
     }
@@ -199,9 +190,11 @@ final class AlgorithmGraphResolver {
     private PlannedNode planNode(
             AlgorithmDefinition definition,
             Provider provider,
-            AlgorithmId sharedIdentity) {
+            AlgorithmId sharedIdentity,
+            boolean privateDependency) {
         Objects.requireNonNull(definition, "definition must not be null");
         Objects.requireNonNull(provider, "provider must not be null");
+        provider.factory().validateStateContract(definition, privateDependency);
         String algorithmName = definition.algorithmId().algorithmName();
         NodeAddress address = new NodeAddress(provider, algorithmName);
         enter(address, algorithmName);
@@ -238,9 +231,12 @@ final class AlgorithmGraphResolver {
                                 + " is supplied both by the application and EMS slot " + slotDeclaration.name());
             }
             encounteredSlotNames.add(slotDeclaration.name());
+            if (!slotDeclaration.optional()) {
+                requiredSlotNames.add(slotDeclaration.name());
+            }
             AlgorithmGraphDependencies.Binding slotBinding = slotBindings.asMap().get(slotDeclaration.name());
             if (slotBinding == null) {
-                if (requireSlotBindings) {
+                if (requireSlotBindings && !slotDeclaration.optional()) {
                     throw slotDependencyRequiresExternalSelection(
                             parentAlgorithmName,
                             declaration.name(),
@@ -265,21 +261,20 @@ final class AlgorithmGraphResolver {
                 AlgorithmDefinition effectiveDefinition = privateDeclaration.algorithmDefinitionOverride()
                         .map(override -> childProvider.factory().applyDefinitionOverride(childDefinition, override))
                         .orElse(childDefinition);
-                PlannedNode child = planNode(effectiveDefinition, childProvider, null);
+                PlannedNode child = planNode(effectiveDefinition, childProvider, null, true);
                 yield Optional.of(new OwnedSelection(child));
             }
             case AlgorithmDependencyDeclaration.Shared sharedDeclaration -> {
-                Provider childProvider = providerCatalog.sharedProvider(sharedDeclaration);
-                AlgorithmDefinition childDefinition = childProvider.readDefinition(sharedDeclaration.name());
-                requireMatchingSharedAlgorithmId(sharedDeclaration, childDefinition.algorithmId());
-                packagedDefinitions.putIfAbsent(childDefinition.algorithmId(), childDefinition);
                 sharedDependencies.add(sharedDeclaration.algorithmId());
                 if (!traverseSharedNodes) {
                     yield Optional.empty();
                 }
+                Provider childProvider = providerCatalog.sharedProvider(sharedDeclaration);
+                AlgorithmDefinition childDefinition = childProvider.readDefinition(sharedDeclaration.name());
+                requireMatchingSharedAlgorithmId(sharedDeclaration, childDefinition.algorithmId());
                 PlannedNode child = sharedNodes.get(sharedDeclaration.algorithmId());
                 if (child == null) {
-                    child = planNode(childDefinition, childProvider, sharedDeclaration.algorithmId());
+                    child = planNode(childDefinition, childProvider, sharedDeclaration.algorithmId(), false);
                     sharedNodes.put(sharedDeclaration.algorithmId(), child);
                 }
                 yield Optional.of(new OwnedSelection(child));
@@ -346,6 +341,7 @@ final class AlgorithmGraphResolver {
     private record GraphPlan(
             PlannedNode root,
             Set<String> reachableSlotNames,
+            Set<String> optionalSlotNames,
             Map<AlgorithmId, AlgorithmDefinition> packagedDefinitions,
             Set<AlgorithmId> sharedDependencies) {
     }
@@ -562,8 +558,11 @@ final class AlgorithmGraphResolver {
         }
 
         private static boolean hasNoAlgorithmFactory(AlgorithmInstance<?> instance) {
-            String factoryName = instance.algorithmDefinition().algorithmFactoryName();
-            return factoryName == null || factoryName.isBlank();
+            AlgorithmDefinition def = instance.algorithmDefinition();
+            String factoryName = def.algorithmFactoryName();
+            String outcomeFactoryName = def.outcomeGeneratorFactoryName();
+            return (factoryName == null || factoryName.isBlank())
+                    && (outcomeFactoryName == null || outcomeFactoryName.isBlank());
         }
     }
 

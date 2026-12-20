@@ -60,7 +60,7 @@ Algorithm and runtime dependencies intentionally meet at a classloader boundary.
 | Hotvect public API and runtime-owned utility classes | `provided` | No |
 | Offline-only runner contracts used by algorithm code | `provided` | No |
 | `hotvect-core` | compile/runtime | Yes, when used |
-| Backend modules such as `hotvect-catboost`, `hotvect-tensorflow`, or Java `hotvect-python` | compile/runtime | Yes, when used |
+| Backend modules such as `hotvect-catboost`, `hotvect-onnx`, `hotvect-tensorflow`, or Java `hotvect-python` | compile/runtime | Yes, when used |
 | Algorithm-specific libraries | compile/runtime | Yes, unless explicitly owned by the host |
 | EMS server | Not a dependency | No |
 

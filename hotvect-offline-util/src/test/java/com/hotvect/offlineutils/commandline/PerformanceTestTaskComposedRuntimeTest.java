@@ -23,7 +23,10 @@ import com.hotvect.api.execution.InputSemantic;
 import com.hotvect.api.execution.WorkloadMode;
 import com.hotvect.onlineutils.experimentmanagement.ExperimentManagementStateSource;
 import com.hotvect.onlineutils.experimentmanagement.algodownload.ArtifactUriAlgorithmDownloadClient;
+import com.hotvect.onlineutils.experimentmanagement.httpclient.EmsStateSnapshotDocument;
 import com.hotvect.onlineutils.experimentmanagement.models.AlgorithmMetadata;
+import com.hotvect.onlineutils.experimentmanagement.models.AlgorithmWithRevisions;
+import com.hotvect.onlineutils.experimentmanagement.models.ParameterRevision;
 import com.hotvect.onlineutils.experimentmanagement.models.Slot;
 import com.hotvect.onlineutils.experimentmanagement.models.Variant;
 import com.hotvect.onlineutils.serving.EmsPredictionRuntime;
@@ -66,6 +69,29 @@ class PerformanceTestTaskComposedRuntimeTest {
     }
 
     @Test
+    void historyPerformancePinsTheNewestFeatureRevisionWithoutChangingTheReplayBootstrap() {
+        var cutoff = Instant.parse("2000-09-24T00:00:00Z");
+        var snapshot = new ParameterRevision("training_cutoff_time_20000924T000000Z-base", cutoff,
+                "snapshot", null, "file:/snapshot.zip");
+        var patch = new ParameterRevision("training_cutoff_time_20000924T001500Z-a", cutoff.plusSeconds(900),
+                "patch", cutoff, "file:/patch-a.zip");
+        var alternative = new ParameterRevision("training_cutoff_time_20000924T001500Z-Z", patch.trainingCutoffTime(),
+                "patch", cutoff, "file:/patch-Z.zip");
+        var feature = new AlgorithmMetadata("feature", "1", snapshot.parameterId(), "file:/feature.jar", snapshot.uri());
+        var model = new AlgorithmMetadata("model", "1", "model-parameter", "file:/model.jar", "file:/model.zip");
+        var history = new EmsStateSnapshotDocument(Map.of(), Map.of("feature@1", feature, "model@1", model),
+                Map.of("feature@1", List.of(patch, snapshot, alternative)), null, java.util.Set.of());
+
+        var pinned = Main.pinLatestFeatureRevisions(history);
+
+        assertEquals(patch.parameterId(), pinned.algorithms().get("feature@1").latestAlgorithmParameter());
+        assertEquals(patch.uri(), pinned.algorithms().get("feature@1").absoluteS3AlgorithmParameterPath());
+        assertEquals(model, pinned.algorithms().get("model@1"));
+        assertEquals(snapshot.parameterId(), history.algorithms().get("feature@1").latestAlgorithmParameter());
+        assertEquals(history.parameterRevisions(), pinned.parameterRevisions());
+    }
+
+    @Test
     void fixedCompositionPerformanceTestInvokesTheManagedRuntime() throws Exception {
         Path algorithmJar = writeAlgorithmJar();
         Path composition = writeComposition(algorithmJar);
@@ -79,11 +105,10 @@ class PerformanceTestTaskComposedRuntimeTest {
                      .executionContext(REALTIME_OFFLINE)
                      .meterRegistry(new SimpleMeterRegistry())
                      .build();
-             OfflineTaskContext context = OfflineTaskContext.forFixedComposition(
+             OfflineTaskContext context = OfflineTaskContext.forFixedPrediction(
                      new SimpleMeterRegistry(),
                      options,
-                     runtime.rootDefinition(),
-                     runtime,
+                      runtime,
                      null)) {
             Map<String, Object> result = new PerformanceTestTask<>(context).perform();
 
@@ -109,7 +134,7 @@ class PerformanceTestTaskComposedRuntimeTest {
         Slot slot = new Slot(
                 "performance-slot-salt",
                 1,
-                new Variant(1, algorithm, Instant.parse("2026-08-17T00:00:00Z"), false, true, 100),
+                new Variant(1, algorithm, Instant.parse("2000-08-17T00:00:00Z"), false, true, 100),
                 List.of(),
                 List.of());
         Options options = performanceOptions("ems-input.jsonl", "{\"customer_id\":\"customer-1\"}\n");
@@ -129,11 +154,12 @@ class PerformanceTestTaskComposedRuntimeTest {
                      new SimpleMeterRegistry(),
                      options,
                      runtime.rootDefinitions().get(0),
-                     runtime,
+                     List.of(runtime), runtime,
                      null,
-                     "test://performance-state",
+                     List.of("test://performance-state"),
                      rootSlot,
-                     assignmentKeyJsonPointer)) {
+                     assignmentKeyJsonPointer,
+                     false, "", java.util.List.of(), null, false)) {
             Map<String, Object> result = new PerformanceTestTask<>(context).perform();
 
             assertEquals("realtime", result.get("workload_mode"));
@@ -145,6 +171,121 @@ class PerformanceTestTaskComposedRuntimeTest {
         assertEquals(1, CountingRankerFactory.constructions.get());
         assertEquals(REALTIME_OFFLINE, CountingRankerFactory.executionContext.get());
         assertTrue(CountingRankerFactory.localStateStorageAvailable.get());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"false,true,false", "true,true,false", "false,false,false", "true,false,false",
+            "false,true,true", "false,false,true"})
+    void recordedReplayWritesOnlyCoveredExamplesAndReportsEmptyCoverage(boolean allUncovered, boolean ordered,
+            boolean nestedDebug) throws Exception {
+        Path jar = writeAlgorithmJarWithDecoder(",\"reward_function_factory_classname\":\""
+                + ParityFixtureAlgorithm.TestRewardFunctionFactory.class.getName() + "\"",
+                StrictJsonFixtureDecoderFactory.class.getName());
+        AlgorithmMetadata algorithm = new AlgorithmMetadata(ALGORITHM_NAME, ALGORITHM_VERSION, null, jar.toUri().toString(), null);
+        Slot slot = new Slot("salt", 1,
+                new Variant(1, algorithm, Instant.EPOCH, false, true, 100), List.of(), List.of());
+        String rootSlot = "replay-slot";
+        try (EmsPredictionRuntime runtime = EmsPredictionRuntime.builder().rootSlot(rootSlot)
+                .stateSource(new StaticStateSource(rootSlot, slot))
+                .downloadClient(new ArtifactUriAlgorithmDownloadClient())
+                .scratchDirectory(tempDir.resolve("replay-scratch"))
+                .algorithmParentClassLoader(getClass().getClassLoader())
+                .executionContext(BATCH_OFFLINE).meterRegistry(new SimpleMeterRegistry()).build()) {
+            var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+            var selection = runtime.preparedCompositions().getFirst().selection();
+            String covered = mapper.writeValueAsString(nestedDebug
+                    ? Map.of("debug", mapper.writeValueAsString(Map.of(ServingSelectionReplay.PROPERTY, selection)),
+                            "payload", "fixture")
+                    : Map.of(ServingSelectionReplay.PROPERTY, selection, "payload", "fixture"));
+            Options options = performanceOptions("replay-input.jsonl", allUncovered ? "{}\n{}\n" : covered + "\n{}\n");
+            options.destinationFile = tempDir.resolve("replay-output").toFile();
+            options.ordered = ordered;
+            options.unordered = !ordered;
+            try (OfflineTaskContext context = OfflineTaskContext.forEmsPrediction(new SimpleMeterRegistry(), options,
+                    runtime.rootDefinitions().getFirst(), List.of(runtime), runtime, null, List.of("test://pinned"), rootSlot, null, true,
+                    nestedDebug ? "/debug" : "", java.util.List.of(), null, false)) {
+                Map<String, Object> result = new PredictTask<>(context).perform();
+                Map<?, ?> coverage = (Map<?, ?>) result.get("serving_selection_replay");
+                assertEquals(2L, coverage.get("input_record_count"));
+                assertEquals(allUncovered ? 0L : 1L, coverage.get("selected_record_count"));
+                assertEquals(allUncovered ? 0L : 1L, coverage.get("retained_example_count"));
+                assertEquals(allUncovered ? 2L : 1L, coverage.get("skipped_record_count"));
+                assertEquals(allUncovered ? 0 : 1, CountingRankerFactory.invocations.get());
+                assertEquals(allUncovered ? 0L : 1L, ((Number) result.get("total_record_count")).longValue());
+                try (var paths = Files.walk(options.destinationFile.toPath())) {
+                    long rows = 0;
+                    for (Path path : paths.filter(Files::isRegularFile).filter(p -> p.toString().endsWith(".jsonl")).toList()) {
+                        for (String line : Files.readAllLines(path)) {
+                            rows++;
+                            assertEquals(mapper.valueToTree(selection), mapper.readTree(line).get("replayed_selection"));
+                        }
+                    }
+                    assertEquals(allUncovered ? 0 : 1, rows);
+                }
+            }
+        }
+    }
+
+    @Test
+    void recordedReplayUnionsSelectionsFromMultiplePinnedStates() throws Exception {
+        Path jar = writeAlgorithmJarWithDecoder(",\"reward_function_factory_classname\":\""
+                + ParityFixtureAlgorithm.TestRewardFunctionFactory.class.getName() + "\"",
+                StrictJsonFixtureDecoderFactory.class.getName());
+        AlgorithmMetadata algorithm = new AlgorithmMetadata(ALGORITHM_NAME, ALGORITHM_VERSION, null, jar.toUri().toString(), null);
+        String rootSlot = "replay-slot";
+        Slot firstSlot = new Slot("salt", 1,
+                new Variant(1, algorithm, Instant.EPOCH, false, true, 100), List.of(), List.of());
+        Slot secondSlot = new Slot("salt", 1,
+                new Variant(2, algorithm, Instant.EPOCH, false, true, 100), List.of(), List.of());
+        try (EmsPredictionRuntime first = EmsPredictionRuntime.builder().rootSlot(rootSlot)
+                .stateSource(new StaticStateSource(rootSlot, firstSlot))
+                .downloadClient(new ArtifactUriAlgorithmDownloadClient())
+                .scratchDirectory(tempDir.resolve("first-replay-scratch"))
+                .algorithmParentClassLoader(getClass().getClassLoader())
+                .executionContext(BATCH_OFFLINE).build();
+             EmsPredictionRuntime second = EmsPredictionRuntime.builder().rootSlot(rootSlot)
+                .stateSource(new StaticStateSource(rootSlot, secondSlot))
+                .downloadClient(new ArtifactUriAlgorithmDownloadClient())
+                .scratchDirectory(tempDir.resolve("second-replay-scratch"))
+                .algorithmParentClassLoader(getClass().getClassLoader())
+                .executionContext(BATCH_OFFLINE).build()) {
+            var timeline = List.of(
+                    new com.hotvect.onlineutils.experimentmanagement.httpclient.EmsHistoryDocument.Period(
+                            Instant.EPOCH, Instant.ofEpochSecond(10), null),
+                    new com.hotvect.onlineutils.experimentmanagement.httpclient.EmsHistoryDocument.Period(
+                            Instant.ofEpochSecond(20), Instant.ofEpochSecond(30), null));
+            var routing = PredictTask.timeSelection(new OfflineTaskContext.EmsRuntime(List.of(first, second),
+                    first.rootDefinitions().getFirst(), List.of("first", "second"), rootSlot,
+                    "/key", true, "", timeline, "/at", false));
+            var firstSelection = first.select("key").selection();
+            var secondSelection = second.select("key").selection();
+            assertEquals(firstSelection, routing.select(Instant.EPOCH, firstSelection, null));
+            assertEquals(secondSelection, routing.select(Instant.ofEpochSecond(20), firstSelection, "key"));
+            for (long at : List.of(-1L, 10L, 19L, 30L)) {
+                org.junit.jupiter.api.Assertions.assertNull(routing.select(Instant.ofEpochSecond(at), firstSelection, "key"));
+            }
+            var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+            String input = mapper.writeValueAsString(Map.of(
+                    ServingSelectionReplay.PROPERTY, first.preparedCompositions().getFirst().selection(), "payload", "fixture"))
+                    + "\n" + mapper.writeValueAsString(Map.of(
+                    ServingSelectionReplay.PROPERTY, second.preparedCompositions().getFirst().selection(), "payload", "fixture"))
+                    + "\n";
+            Options options = performanceOptions("replay-two-states.jsonl", input);
+            options.destinationFile = tempDir.resolve("replay-two-states-output").toFile();
+            options.unordered = true;
+            try (OfflineTaskContext context = OfflineTaskContext.forEmsPrediction(new SimpleMeterRegistry(), options,
+                    first.rootDefinitions().getFirst(), List.of(first, second), null, null,
+                    List.of("test://first", "test://second"), rootSlot, null, true, "", java.util.List.of(), null, false)) {
+                Map<String, Object> result = new PredictTask<>(context).perform();
+                Map<?, ?> coverage = (Map<?, ?>) result.get("serving_selection_replay");
+                assertEquals(2L, coverage.get("input_record_count"));
+                assertEquals(2L, coverage.get("selected_record_count"));
+                assertEquals(2L, coverage.get("retained_example_count"));
+                assertEquals(2, ((List<?>) coverage.get("compositions")).size());
+                assertEquals(List.of("test://first", "test://second"), result.get("ems_state_sources"));
+                assertEquals(2, CountingRankerFactory.invocations.get());
+            }
+        }
     }
 
     @Test
@@ -160,11 +301,10 @@ class PerformanceTestTaskComposedRuntimeTest {
                      .algorithmParentClassLoader(getClass().getClassLoader())
                      .executionContext(BATCH_OFFLINE)
                      .build();
-             OfflineTaskContext context = OfflineTaskContext.forFixedComposition(
+             OfflineTaskContext context = OfflineTaskContext.forFixedPrediction(
                      new SimpleMeterRegistry(),
                      predictOptions,
-                     runtime.rootDefinition(),
-                     runtime,
+                      runtime,
                      null)) {
             Map<String, Object> result = new PredictTask<>(context).perform();
 
@@ -178,11 +318,10 @@ class PerformanceTestTaskComposedRuntimeTest {
                      .algorithmParentClassLoader(getClass().getClassLoader())
                      .executionContext(REALTIME_OFFLINE)
                      .build();
-             OfflineTaskContext context = OfflineTaskContext.forFixedComposition(
+             OfflineTaskContext context = OfflineTaskContext.forFixedPrediction(
                      new SimpleMeterRegistry(),
                      performanceOptions,
-                     runtime.rootDefinition(),
-                     runtime,
+                      runtime,
                      null)) {
             Map<String, Object> result = new PerformanceTestTask<>(context).perform();
 
@@ -203,7 +342,7 @@ class PerformanceTestTaskComposedRuntimeTest {
         Slot slot = new Slot(
                 "bulk-scorer-slot-salt",
                 1,
-                new Variant(1, algorithm, Instant.parse("2026-08-17T00:00:00Z"), false, true, 100),
+                new Variant(1, algorithm, Instant.parse("2000-08-17T00:00:00Z"), false, true, 100),
                 List.of(),
                 List.of());
 
@@ -222,11 +361,12 @@ class PerformanceTestTaskComposedRuntimeTest {
                      new SimpleMeterRegistry(),
                      predictOptions,
                      runtime.rootDefinitions().getFirst(),
-                     runtime,
+                     List.of(runtime), runtime,
                      null,
-                     "test://bulk-scorer-state",
+                     List.of("test://bulk-scorer-state"),
                      rootSlot,
-                     "/customer_id")) {
+                     "/customer_id",
+                     false, "", java.util.List.of(), null, false)) {
             Map<String, Object> result = new PredictTask<>(context).perform();
 
             assertEquals(1L, result.get("lines_written"));
@@ -247,11 +387,12 @@ class PerformanceTestTaskComposedRuntimeTest {
                      new SimpleMeterRegistry(),
                      performanceOptions,
                      runtime.rootDefinitions().getFirst(),
-                     runtime,
+                     List.of(runtime), runtime,
                      null,
-                     "test://bulk-scorer-state",
+                     List.of("test://bulk-scorer-state"),
                      rootSlot,
-                     "/customer_id")) {
+                     "/customer_id",
+                     false, "", java.util.List.of(), null, false)) {
             Map<String, Object> result = new PerformanceTestTask<>(context).perform();
 
             assertEquals("realtime", result.get("workload_mode"));
@@ -290,7 +431,7 @@ class PerformanceTestTaskComposedRuntimeTest {
         Slot slot = new Slot(
                 "performance-slot-salt",
                 1,
-                new Variant(1, algorithm, Instant.parse("2026-08-17T00:00:00Z"), false, true, 100),
+                new Variant(1, algorithm, Instant.parse("2000-08-17T00:00:00Z"), false, true, 100),
                 List.of(),
                 List.of());
 
@@ -310,30 +451,28 @@ class PerformanceTestTaskComposedRuntimeTest {
     }
 
     @Test
-    void fixedCompositionRejectsOrderedPredictionWhenUnorderedOutputIsRequired() throws Exception {
+    void fixedCompositionHonorsExplicitUnorderedOutput() throws Exception {
         Path algorithmJar = writeOrderedPredictionAlgorithmJar();
         Path composition = writeComposition(algorithmJar);
         Options options = parallelPredictionOptions();
 
-        IllegalArgumentException failure = assertThrows(
-                IllegalArgumentException.class,
-                () -> FixedCompositionRuntime.builder()
-                        .composition(composition)
-                        .downloadClient(new ArtifactUriAlgorithmDownloadClient())
-                        .algorithmParentClassLoader(getClass().getClassLoader())
-                        .executionContext(BATCH_OFFLINE)
-                        .resolveExecutionContext(definitions -> {
-                            Main.applyManagedExecutionOptions(options, definitions, "predict");
-                            return BATCH_OFFLINE;
-                        })
-                        .meterRegistry(new SimpleMeterRegistry())
-                        .build());
-
-        assertTrue(failure.getMessage().contains("hotvect_execution_parameters.predict.ordered=true"));
+        try (var ignored = FixedCompositionRuntime.builder()
+                .composition(composition)
+                .downloadClient(new ArtifactUriAlgorithmDownloadClient())
+                .algorithmParentClassLoader(getClass().getClassLoader())
+                .executionContext(BATCH_OFFLINE)
+                .resolveExecutionContext(definitions -> {
+                    Main.applyManagedExecutionOptions(options, definitions, "predict");
+                    return BATCH_OFFLINE;
+                })
+                .meterRegistry(new SimpleMeterRegistry())
+                .build()) {
+            assertTrue(options.unordered);
+        }
     }
 
     @Test
-    void emsCompositionRejectsOrderedPredictionWhenUnorderedOutputIsRequired() throws Exception {
+    void emsCompositionHonorsExplicitUnorderedOutput() throws Exception {
         Path algorithmJar = writeOrderedPredictionAlgorithmJar();
         AlgorithmMetadata algorithm = new AlgorithmMetadata(
                 ALGORITHM_NAME,
@@ -345,27 +484,25 @@ class PerformanceTestTaskComposedRuntimeTest {
         Slot slot = new Slot(
                 "prediction-slot-salt",
                 1,
-                new Variant(1, algorithm, Instant.parse("2026-08-17T00:00:00Z"), false, true, 100),
+                new Variant(1, algorithm, Instant.parse("2000-08-17T00:00:00Z"), false, true, 100),
                 List.of(),
                 List.of());
         Options options = parallelPredictionOptions();
 
-        IllegalArgumentException failure = assertThrows(
-                IllegalArgumentException.class,
-                () -> EmsPredictionRuntime.builder()
-                        .rootSlot(rootSlot)
-                        .stateSource(new StaticStateSource(rootSlot, slot))
-                        .downloadClient(new ArtifactUriAlgorithmDownloadClient())
-                        .algorithmParentClassLoader(getClass().getClassLoader())
-                        .executionContext(BATCH_OFFLINE)
-                        .resolveExecutionContext(definitions -> {
-                            Main.applyManagedExecutionOptions(options, definitions, "predict");
-                            return BATCH_OFFLINE;
-                        })
-                        .meterRegistry(new SimpleMeterRegistry())
-                        .build());
-
-        assertTrue(failure.getMessage().contains("hotvect_execution_parameters.predict.ordered=true"));
+        try (var ignored = EmsPredictionRuntime.builder()
+                .rootSlot(rootSlot)
+                .stateSource(new StaticStateSource(rootSlot, slot))
+                .downloadClient(new ArtifactUriAlgorithmDownloadClient())
+                .algorithmParentClassLoader(getClass().getClassLoader())
+                .executionContext(BATCH_OFFLINE)
+                .resolveExecutionContext(definitions -> {
+                    Main.applyManagedExecutionOptions(options, definitions, "predict");
+                    return BATCH_OFFLINE;
+                })
+                .meterRegistry(new SimpleMeterRegistry())
+                .build()) {
+            assertTrue(options.unordered);
+        }
     }
 
     private Options performanceOptions(String fileName, String input) throws IOException {
@@ -436,6 +573,10 @@ class PerformanceTestTaskComposedRuntimeTest {
     }
 
     private Path writeAlgorithmJar(String executionParameters) throws IOException {
+        return writeAlgorithmJarWithDecoder(executionParameters, JsonFixtureDecoderFactory.class.getName());
+    }
+
+    private Path writeAlgorithmJarWithDecoder(String executionParameters, String decoderFactory) throws IOException {
         Path jar = tempDir.resolve(ALGORITHM_NAME + ".jar");
         String definition = """
                 {
@@ -447,7 +588,7 @@ class PerformanceTestTaskComposedRuntimeTest {
                 """.formatted(
                 ALGORITHM_NAME,
                 ALGORITHM_VERSION,
-                JsonFixtureDecoderFactory.class.getName(),
+                decoderFactory,
                 CountingRankerFactory.class.getName(),
                 executionParameters);
         try (JarOutputStream output = new JarOutputStream(Files.newOutputStream(jar))) {
@@ -487,6 +628,11 @@ class PerformanceTestTaskComposedRuntimeTest {
 
     private record StaticStateSource(String rootSlot, Slot slot) implements ExperimentManagementStateSource {
         @Override
+        public AlgorithmWithRevisions getAlgorithm(com.hotvect.api.algodefinition.AlgorithmId id) {
+            throw new IllegalArgumentException("No shared algorithm in this fixture: " + id);
+        }
+
+        @Override
         public Slot getDefaultVariantAndActiveExperiments(String requestedSlot) {
             if (!rootSlot.equals(requestedSlot)) {
                 throw new IllegalArgumentException("Unexpected EMS slot: " + requestedSlot);
@@ -514,6 +660,33 @@ class PerformanceTestTaskComposedRuntimeTest {
                     ParityFixtureAlgorithm.ActionContext,
                     Double> fixtureDecoder = new ParityFixtureAlgorithm.ExampleDecoderFactory().apply(hyperparameter);
             return input -> fixtureDecoder.apply("fixture|1.0");
+        }
+    }
+
+    public static final class StrictJsonFixtureDecoderFactory implements RankingExampleDecoderFactory<
+            ParityFixtureAlgorithm.SharedContext,
+            ParityFixtureAlgorithm.ActionContext,
+            Double> {
+        @Override
+        @SuppressWarnings("removal")
+        public RankingExampleDecoder<
+                ParityFixtureAlgorithm.SharedContext,
+                ParityFixtureAlgorithm.ActionContext,
+                Double> apply(Optional<JsonNode> hyperparameter) {
+            var fixtureDecoder = new ParityFixtureAlgorithm.ExampleDecoderFactory().apply(hyperparameter);
+            return input -> {
+                final JsonNode row;
+                try {
+                    row = new com.fasterxml.jackson.databind.ObjectMapper().readTree(input);
+                } catch (com.fasterxml.jackson.core.JsonProcessingException error) {
+                    throw new IllegalArgumentException("Invalid fixture JSON", error);
+                }
+                if (!row.isObject() || row.size() != (row.has("debug") ? 2 : 1)
+                        || !"fixture".equals(row.path("payload").asText())) {
+                    throw new IllegalArgumentException("Unexpected replay decoder input: " + input);
+                }
+                return fixtureDecoder.apply("fixture|1.0");
+            };
         }
     }
 
@@ -553,7 +726,10 @@ class PerformanceTestTaskComposedRuntimeTest {
                         ParityFixtureAlgorithm.SharedContext,
                         ParityFixtureAlgorithm.ActionContext> request) {
             CountingRankerFactory.invocations.incrementAndGet();
-            return RankingResponse.newResponse(List.of());
+            return RankingResponse.newResponse(java.util.stream.IntStream.range(0, request.actions().size())
+                    .mapToObj(i -> com.hotvect.api.data.ranking.RankingDecision.builder(
+                            request.actions().get(i).actionId(), i, request.actions().get(i).action()).build())
+                    .toList());
         }
     }
 

@@ -16,9 +16,9 @@ hide:
 <section class="hv-band hv-hero">
   <div class="hv-band__inner hv-hero__grid">
     <div class="hv-hero__copy">
-      <a class="hv-announcement" href="whats-new/v10/">
-        <span class="hv-announcement__badge">Hotvect 10</span>
-        <span>Search and recommendation, from training to serving</span>
+      <a class="hv-announcement" href="whats-new/v12-9/">
+        <span class="hv-announcement__badge">Hotvect 12.9</span>
+        <span>Upgrade from 12.2 and explore the new workflows</span>
         <span aria-hidden="true">→</span>
       </a>
       <h1>Build the whole retrieval and ranking algorithm. <span>Run it from training to serving.</span></h1>
@@ -99,7 +99,7 @@ hide:
     <div class="hv-code-card" aria-label="Selected fields from the example product scorer definition">
       <div class="hv-code-card__bar"><span>example-product-scorer-algorithm-definition.json</span><span>ABBREVIATED</span></div>
       <pre><code>{
-  <span class="hv-code-accent">"hotvect_version"</span>: "10.44.11",
+  <span class="hv-code-accent">"hotvect_version"</span>: "12.9.0",
   <span class="hv-code-accent">"algorithm_name"</span>: "example-product-scorer",
   <span class="hv-code-accent">"algorithm_version"</span>: "1.2.3",
   <span class="hv-code-accent">"decoder_factory_classname"</span>: "com.hotvect.example.product.ProductRankingDecoderFactory",

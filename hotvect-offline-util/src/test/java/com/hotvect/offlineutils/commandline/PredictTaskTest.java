@@ -2,6 +2,7 @@ package com.hotvect.offlineutils.commandline;
 
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.core.JsonPointer;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -143,9 +144,9 @@ public class PredictTaskTest {
         List<Map<String, Object>> metadata = PredictTask.emsCompositionMetadata(counts);
 
         assertEquals(10L, metadata.get(0).get("record_count"));
-        assertEquals(Map.of("root-slot", new SlotAssignment("1", rootAlgorithm)), metadata.get(0).get("assignments"));
+        assertEquals(new ObjectMapper().valueToTree(first), metadata.get(0).get("selection"));
         assertEquals(20L, metadata.get(1).get("record_count"));
-        assertEquals(Map.of("root-slot", new SlotAssignment("2", rootAlgorithm)), metadata.get(1).get("assignments"));
+        assertEquals(new ObjectMapper().valueToTree(second), metadata.get(1).get("selection"));
     }
 
     private static AlgorithmDefinition algorithmDefinition() {
@@ -212,13 +213,11 @@ public class PredictTaskTest {
         Path tempDir = Files.createTempDirectory("predict-no-parameters");
         options.destinationFile = tempDir.resolve("prediction").toFile();
 
-        try {
-            OfflineTaskContext offlineTaskContext = new OfflineTaskContext(
+        try (OfflineTaskContext offlineTaskContext = OfflineTaskContext.forDirect("predict",
                     new URLClassLoader(new URL[0], this.getClass().getClassLoader()),
                     new SimpleMeterRegistry(),
                     options,
-                    algorithmDefinition()
-            );
+                    algorithmDefinition(), null)) {
 
             PredictTask<? extends Example<?, ?>, Ranker<String, String>, String> testSubject = new PredictTask<>(offlineTaskContext) {
                 @Override
@@ -227,7 +226,7 @@ public class PredictTaskTest {
                 }
 
                 @Override
-                protected Map<String, Object> callUnorderedFileMapper(UnorderedFileMapper<String> processor) {
+                protected Map<String, Object> callUnorderedFileMapper(UnorderedFileMapper<?> processor) {
                     return Map.of("lines_written", 1L);
                 }
             };
@@ -250,14 +249,14 @@ public class PredictTaskTest {
         options.destinationFile = tempDir.resolve("prediction").toFile();
         ObjectNode definition = JsonNodeFactory.instance.objectNode();
 
-        try (OfflineTaskContext offlineTaskContext = new OfflineTaskContext(
+        try (OfflineTaskContext offlineTaskContext = OfflineTaskContext.forDirect("predict",
                 new URLClassLoader(new URL[0], this.getClass().getClassLoader()),
                 new SimpleMeterRegistry(),
                 options,
-                algorithmDefinition(definition))) {
+                algorithmDefinition(definition), null)) {
             PredictTask<? extends Example<?, ?>, Ranker<String, String>, String> testSubject = new PredictTask<>(offlineTaskContext) {
                 @Override
-                protected Map<String, Object> callUnorderedFileMapper(UnorderedFileMapper<String> processor) {
+                protected Map<String, Object> callUnorderedFileMapper(UnorderedFileMapper<?> processor) {
                     return Map.of("lines_written", 1L);
                 }
             };
@@ -277,8 +276,7 @@ public class PredictTaskTest {
         Path tempDir = Files.createTempDirectory("predict-no-sampling");
         options.destinationFile = tempDir.resolve("prediction").toFile();
 
-        try{
-            OfflineTaskContext offlineTaskContext = new OfflineTaskContext(new URLClassLoader(new URL[0], this.getClass().getClassLoader()), new SimpleMeterRegistry(), options, algorithmDefinition());
+        try (OfflineTaskContext offlineTaskContext = OfflineTaskContext.forDirect("predict", new URLClassLoader(new URL[0], this.getClass().getClassLoader()), new SimpleMeterRegistry(), options, algorithmDefinition(), null)) {
 
             PredictTask<? extends Example<?, ?>, Ranker<String, String>, String> testSubject = new PredictTask<>(offlineTaskContext);
 
@@ -298,8 +296,7 @@ public class PredictTaskTest {
         options.destinationFile = tempDir.resolve("prediction").toFile();
         options.samples = 1987;
 
-        try{
-            OfflineTaskContext offlineTaskContext = new OfflineTaskContext(new URLClassLoader(new URL[0], this.getClass().getClassLoader()), new SimpleMeterRegistry(), options, algorithmDefinition());
+        try (OfflineTaskContext offlineTaskContext = OfflineTaskContext.forDirect("predict", new URLClassLoader(new URL[0], this.getClass().getClassLoader()), new SimpleMeterRegistry(), options, algorithmDefinition(), null)) {
 
             PredictTask<? extends Example<?, ?>, Ranker<String, String>, String> testSubject = new PredictTask<>(offlineTaskContext);
 
@@ -319,12 +316,11 @@ public class PredictTaskTest {
         Path tempDir = Files.createTempDirectory("predict-default-unordered");
         options.destinationFile = tempDir.resolve("prediction").toFile();
 
-        OfflineTaskContext offlineTaskContext = new OfflineTaskContext(
+        OfflineTaskContext offlineTaskContext = OfflineTaskContext.forDirect("predict",
                 new URLClassLoader(new URL[0], this.getClass().getClassLoader()),
                 new SimpleMeterRegistry(),
                 options,
-                algorithmDefinition()
-        );
+                algorithmDefinition(), null);
 
         PredictTask<? extends Example<?, ?>, Ranker<String, String>, String> testSubject = new PredictTask<>(offlineTaskContext) {
             @Override
@@ -333,7 +329,7 @@ public class PredictTaskTest {
             }
 
             @Override
-            protected Map<String, Object> callUnorderedFileMapper(UnorderedFileMapper<String> processor) {
+            protected Map<String, Object> callUnorderedFileMapper(UnorderedFileMapper<?> processor) {
                 return Map.of("lines_written", 1L);
             }
         };
@@ -355,8 +351,7 @@ public class PredictTaskTest {
         options.unordered = true;
         options.writerNumShards = 2;
 
-        try {
-            OfflineTaskContext offlineTaskContext = new OfflineTaskContext(new URLClassLoader(new URL[0], this.getClass().getClassLoader()), new SimpleMeterRegistry(), options, algorithmDefinition());
+        try (OfflineTaskContext offlineTaskContext = OfflineTaskContext.forDirect("predict", new URLClassLoader(new URL[0], this.getClass().getClassLoader()), new SimpleMeterRegistry(), options, algorithmDefinition(), null)) {
 
             PredictTask<? extends Example<?, ?>, Ranker<String, String>, String> testSubject = new PredictTask<>(offlineTaskContext);
 
@@ -410,12 +405,11 @@ public class PredictTaskTest {
                 .put("ordered", false)
                 .put("writer_num_shards", 2);
 
-        OfflineTaskContext offlineTaskContext = new OfflineTaskContext(
+        OfflineTaskContext offlineTaskContext = OfflineTaskContext.forDirect("predict",
                 new URLClassLoader(new URL[0], this.getClass().getClassLoader()),
                 new SimpleMeterRegistry(),
                 options,
-                algorithmDefinition(rawAlgorithmDefinition)
-        );
+                algorithmDefinition(rawAlgorithmDefinition), null);
 
         PredictTask<? extends Example<?, ?>, Ranker<String, String>, String> testSubject = new PredictTask<>(offlineTaskContext) {
             @Override
@@ -424,7 +418,7 @@ public class PredictTaskTest {
             }
 
             @Override
-            protected Map<String, Object> callUnorderedFileMapper(UnorderedFileMapper<String> processor) {
+            protected Map<String, Object> callUnorderedFileMapper(UnorderedFileMapper<?> processor) {
                 return Map.of("lines_written", 1L);
             }
         };
@@ -444,13 +438,11 @@ public class PredictTaskTest {
         options.destinationFile = destinationPath.toFile();
         options.ordered = true;
 
-        try {
-            OfflineTaskContext offlineTaskContext = new OfflineTaskContext(
+        try (OfflineTaskContext offlineTaskContext = OfflineTaskContext.forDirect("predict",
                     new URLClassLoader(new URL[0], this.getClass().getClassLoader()),
                     new SimpleMeterRegistry(),
                     options,
-                    algorithmDefinition()
-            );
+                    algorithmDefinition(), null)) {
 
             PredictTask<? extends Example<?, ?>, Ranker<String, String>, String> testSubject = new PredictTask<>(offlineTaskContext);
             var result = testSubject.perform();
@@ -484,12 +476,11 @@ public class PredictTaskTest {
                 .putObject("predict")
                 .put("ordered", false);
 
-        OfflineTaskContext offlineTaskContext = new OfflineTaskContext(
+        OfflineTaskContext offlineTaskContext = OfflineTaskContext.forDirect("predict",
                 new URLClassLoader(new URL[0], this.getClass().getClassLoader()),
                 new SimpleMeterRegistry(),
                 options,
-                algorithmDefinition(rawAlgorithmDefinition)
-        );
+                algorithmDefinition(rawAlgorithmDefinition), null);
 
         PredictTask<? extends Example<?, ?>, Ranker<String, String>, String> testSubject = new PredictTask<>(offlineTaskContext) {
             @Override
@@ -498,7 +489,7 @@ public class PredictTaskTest {
             }
 
             @Override
-            protected Map<String, Object> callUnorderedFileMapper(UnorderedFileMapper<String> processor) {
+            protected Map<String, Object> callUnorderedFileMapper(UnorderedFileMapper<?> processor) {
                 return Map.of("lines_written", 1L);
             }
         };
@@ -519,17 +510,15 @@ public class PredictTaskTest {
         options.unordered = true;
         options.queueLength = 777;
 
-        try {
-            OfflineTaskContext offlineTaskContext = new OfflineTaskContext(
+        try (OfflineTaskContext offlineTaskContext = OfflineTaskContext.forDirect("predict",
                     new URLClassLoader(new URL[0], this.getClass().getClassLoader()),
                     new SimpleMeterRegistry(),
                     options,
-                    algorithmDefinition()
-            );
+                    algorithmDefinition(), null)) {
 
             PredictTask<? extends Example<?, ?>, Ranker<String, String>, String> testSubject = new PredictTask<>(offlineTaskContext) {
                 @Override
-                protected Map<String, Object> callUnorderedFileMapper(UnorderedFileMapper<String> processor) throws Exception {
+                protected Map<String, Object> callUnorderedFileMapper(UnorderedFileMapper<?> processor) throws Exception {
                     assertEquals(777, readPrivateInt(processor, "readQueueSize"));
                     assertEquals(777, readPrivateInt(processor, "writeQueueSize"));
                     return Map.of("lines_written", 1L);
@@ -555,18 +544,16 @@ public class PredictTaskTest {
         options.maxThreads = 3;
         options.batchSize = 5;
 
-        try {
-            OfflineTaskContext offlineTaskContext = new OfflineTaskContext(
+        try (OfflineTaskContext offlineTaskContext = OfflineTaskContext.forDirect("predict",
                     new URLClassLoader(new URL[0], this.getClass().getClassLoader()),
                     new SimpleMeterRegistry(),
                     options,
-                    algorithmDefinition()
-            );
+                    algorithmDefinition(), null)) {
 
-            final UnorderedFileMapper<String>[] captured = new UnorderedFileMapper[1];
+            final UnorderedFileMapper<?>[] captured = new UnorderedFileMapper[1];
             PredictTask<? extends Example<?, ?>, Ranker<String, String>, String> testSubject = new PredictTask<>(offlineTaskContext) {
                 @Override
-                protected Map<String, Object> callUnorderedFileMapper(UnorderedFileMapper<String> processor) {
+                protected Map<String, Object> callUnorderedFileMapper(UnorderedFileMapper<?> processor) {
                     captured[0] = processor;
                     return Map.of("lines_written", 1L);
                 }
@@ -595,18 +582,16 @@ public class PredictTaskTest {
         options.maxThreads = 3;
         options.batchSize = 5;
 
-        try {
-            OfflineTaskContext offlineTaskContext = new OfflineTaskContext(
+        try (OfflineTaskContext offlineTaskContext = OfflineTaskContext.forDirect("predict",
                     new URLClassLoader(new URL[0], this.getClass().getClassLoader()),
                     new SimpleMeterRegistry(),
                     options,
-                    algorithmDefinition()
-            );
+                    algorithmDefinition(), null)) {
 
-            final UnorderedFileMapper<String>[] captured = new UnorderedFileMapper[1];
+            final UnorderedFileMapper<?>[] captured = new UnorderedFileMapper[1];
             PredictTask<? extends Example<?, ?>, Ranker<String, String>, String> testSubject = new PredictTask<>(offlineTaskContext) {
                 @Override
-                protected Map<String, Object> callUnorderedFileMapper(UnorderedFileMapper<String> processor) {
+                protected Map<String, Object> callUnorderedFileMapper(UnorderedFileMapper<?> processor) {
                     captured[0] = processor;
                     return Map.of("lines_written", 1L);
                 }
@@ -631,18 +616,16 @@ public class PredictTaskTest {
         options.unordered = true;
         options.maxThreads = 31;
 
-        try {
-            OfflineTaskContext offlineTaskContext = new OfflineTaskContext(
+        try (OfflineTaskContext offlineTaskContext = OfflineTaskContext.forDirect("predict",
                     new URLClassLoader(new URL[0], this.getClass().getClassLoader()),
                     new SimpleMeterRegistry(),
                     options,
-                    algorithmDefinition()
-            );
+                    algorithmDefinition(), null)) {
 
-            final UnorderedFileMapper<String>[] captured = new UnorderedFileMapper[1];
+            final UnorderedFileMapper<?>[] captured = new UnorderedFileMapper[1];
             PredictTask<? extends Example<?, ?>, Ranker<String, String>, String> testSubject = new PredictTask<>(offlineTaskContext) {
                 @Override
-                protected Map<String, Object> callUnorderedFileMapper(UnorderedFileMapper<String> processor) {
+                protected Map<String, Object> callUnorderedFileMapper(UnorderedFileMapper<?> processor) {
                     captured[0] = processor;
                     return Map.of("lines_written", 1L);
                 }
@@ -668,18 +651,16 @@ public class PredictTaskTest {
         options.unordered = true;
         options.maxThreads = 0;
 
-        try {
-            OfflineTaskContext offlineTaskContext = new OfflineTaskContext(
+        try (OfflineTaskContext offlineTaskContext = OfflineTaskContext.forDirect("predict",
                     new URLClassLoader(new URL[0], this.getClass().getClassLoader()),
                     new SimpleMeterRegistry(),
                     options,
-                    algorithmDefinition()
-            );
+                    algorithmDefinition(), null)) {
 
-            final UnorderedFileMapper<String>[] captured = new UnorderedFileMapper[1];
+            final UnorderedFileMapper<?>[] captured = new UnorderedFileMapper[1];
             PredictTask<? extends Example<?, ?>, Ranker<String, String>, String> testSubject = new PredictTask<>(offlineTaskContext) {
                 @Override
-                protected Map<String, Object> callUnorderedFileMapper(UnorderedFileMapper<String> processor) {
+                protected Map<String, Object> callUnorderedFileMapper(UnorderedFileMapper<?> processor) {
                     captured[0] = processor;
                     return Map.of("lines_written", 1L);
                 }
@@ -706,17 +687,15 @@ public class PredictTaskTest {
         options.unordered = true;
         options.maxThreads = 2;
 
-        try {
-            OfflineTaskContext offlineTaskContext = new OfflineTaskContext(
+        try (OfflineTaskContext offlineTaskContext = OfflineTaskContext.forDirect("predict",
                     new URLClassLoader(new URL[0], this.getClass().getClassLoader()),
                     new SimpleMeterRegistry(),
                     options,
-                    algorithmDefinition()
-            );
+                    algorithmDefinition(), null)) {
 
             PredictTask<? extends Example<?, ?>, Ranker<String, String>, String> testSubject = new PredictTask<>(offlineTaskContext) {
                 @Override
-                protected Map<String, Object> callUnorderedFileMapper(UnorderedFileMapper<String> processor) {
+                protected Map<String, Object> callUnorderedFileMapper(UnorderedFileMapper<?> processor) {
                     return Map.of("lines_written", 1L);
                 }
             };
@@ -742,17 +721,15 @@ public class PredictTaskTest {
                 .putObject("predict")
                 .put("reader_threads", 9);
 
-        try {
-            OfflineTaskContext offlineTaskContext = new OfflineTaskContext(
+        try (OfflineTaskContext offlineTaskContext = OfflineTaskContext.forDirect("predict",
                     new URLClassLoader(new URL[0], this.getClass().getClassLoader()),
                     new SimpleMeterRegistry(),
                     options,
-                    algorithmDefinition(rawAlgorithmDefinition)
-            );
+                    algorithmDefinition(rawAlgorithmDefinition), null)) {
 
             PredictTask<? extends Example<?, ?>, Ranker<String, String>, String> testSubject = new PredictTask<>(offlineTaskContext) {
                 @Override
-                protected Map<String, Object> callUnorderedFileMapper(UnorderedFileMapper<String> processor) throws Exception {
+                protected Map<String, Object> callUnorderedFileMapper(UnorderedFileMapper<?> processor) throws Exception {
                     assertEquals(9, readPrivateInt(processor, "nReaderThreads"));
                     return Map.of("lines_written", 1L);
                 }
@@ -775,8 +752,7 @@ public class PredictTaskTest {
         options.destinationFile = tempDir.resolve("prediction").toFile();
         options.ordered = true;
 
-        try {
-            OfflineTaskContext offlineTaskContext = new OfflineTaskContext(new URLClassLoader(new URL[0], this.getClass().getClassLoader()), new SimpleMeterRegistry(), options, algorithmDefinition());
+        try (OfflineTaskContext offlineTaskContext = OfflineTaskContext.forDirect("predict", new URLClassLoader(new URL[0], this.getClass().getClassLoader()), new SimpleMeterRegistry(), options, algorithmDefinition(), null)) {
 
             PredictTask<? extends Example<?, ?>, Ranker<String, String>, String> testSubject = new PredictTask<>(offlineTaskContext) {
                 @Override
@@ -800,12 +776,11 @@ public class PredictTaskTest {
         options.destinationFile = tempDir.resolve("prediction").toFile();
         options.unordered = true;
 
-        try {
-            OfflineTaskContext offlineTaskContext = new OfflineTaskContext(new URLClassLoader(new URL[0], this.getClass().getClassLoader()), new SimpleMeterRegistry(), options, algorithmDefinition());
+        try (OfflineTaskContext offlineTaskContext = OfflineTaskContext.forDirect("predict", new URLClassLoader(new URL[0], this.getClass().getClassLoader()), new SimpleMeterRegistry(), options, algorithmDefinition(), null)) {
 
             PredictTask<? extends Example<?, ?>, Ranker<String, String>, String> testSubject = new PredictTask<>(offlineTaskContext) {
                 @Override
-                protected Map<String, Object> callUnorderedFileMapper(UnorderedFileMapper<String> processor) {
+                protected Map<String, Object> callUnorderedFileMapper(UnorderedFileMapper<?> processor) {
                     return Map.of("lines_written", 0L);
                 }
             };
@@ -826,8 +801,7 @@ public class PredictTaskTest {
         options.ordered = true;
         options.writerNumShards = 2;
 
-        try {
-            OfflineTaskContext offlineTaskContext = new OfflineTaskContext(new URLClassLoader(new URL[0], this.getClass().getClassLoader()), new SimpleMeterRegistry(), options, algorithmDefinition());
+        try (OfflineTaskContext offlineTaskContext = OfflineTaskContext.forDirect("predict", new URLClassLoader(new URL[0], this.getClass().getClassLoader()), new SimpleMeterRegistry(), options, algorithmDefinition(), null)) {
 
             PredictTask<? extends Example<?, ?>, Ranker<String, String>, String> testSubject = new PredictTask<>(offlineTaskContext);
 

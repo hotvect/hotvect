@@ -1,0 +1,8 @@
+{
+  "algorithm_id": "example-algorithm@1.1.1",
+  "algorithm_definition": {
+    "algorithm_name": "example-algorithm",
+    "algorithm_version": "1.1.1"
+  },
+  "test_data_time": "2000-01-02T01:02:03.123456+00:00"
+}

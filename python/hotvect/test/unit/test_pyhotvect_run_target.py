@@ -7,9 +7,15 @@ import pytest
 
 
 def _make_run_all_pipeline(tmp_path: Path):
-    from hotvect.pyhotvect import AlgorithmPipeline
+    from hotvect.pyhotvect import AlgorithmPipeline, AlgorithmPipelineContext
 
     pipeline = AlgorithmPipeline.__new__(AlgorithmPipeline)
+    pipeline._inputs_prepared = True
+    pipeline.input_generation = None
+    pipeline.shared_dependencies = set()
+    pipeline.algorithm_pipeline_context = AlgorithmPipelineContext(
+        tmp_path / "algo.jar", tmp_path / "data", tmp_path / "metadata", tmp_path / "output"
+    )
     pipeline.algorithm_definition = {"algorithm_factory_classname": "example.Factory"}
     pipeline.algorithm_definition_override = None
     pipeline.algorithm_override_metadata = None
@@ -17,7 +23,7 @@ def _make_run_all_pipeline(tmp_path: Path):
     pipeline.algorithm_version = "55.7.0"
     pipeline.hyper_parameter_version = ""
     pipeline.parameter_version = "last_test_date_2000-02-17"
-    pipeline.last_test_time = datetime(2000, 2, 17, tzinfo=timezone.utc)
+    pipeline.training_cutoff_time = datetime(2000, 2, 17, tzinfo=timezone.utc)
     pipeline.ran_at = "2000-02-17T00:00:00Z"
     pipeline.hyperparameter_slug = MagicMock(return_value="algo@55.7.0")
     pipeline.clean = MagicMock()
@@ -31,10 +37,11 @@ def _make_run_all_pipeline(tmp_path: Path):
     pipeline.test_data_paths = MagicMock(return_value=[str(tmp_path / "test.jsonl")])
     pipeline.prediction_data_paths = MagicMock(return_value=[str(tmp_path / "predict.jsonl")])
     pipeline._require_prediction_spec = MagicMock(
-        return_value={"data_prefix": "predict", "output_uri": "s3://example-bucket/out"}
+        return_value={"data_prefix": "predict", "output_uri": "s3://bucket/out"}
     )
-    pipeline._prediction_dates = MagicMock(return_value=[datetime(2000, 2, 17, tzinfo=timezone.utc).date()])
-    pipeline.prediction_output_uri = MagicMock(return_value="s3://example-bucket/out/dt=2000-02-17/")
+    pipeline._prediction_window = MagicMock()
+    pipeline._prediction_window.return_value.to_dict.return_value = {"start": "2000-02-17T00:00:00+00:00"}
+    pipeline.prediction_output_uri = MagicMock(return_value="s3://bucket/out/dt=2000-02-17/")
     pipeline._write_data = MagicMock()
     pipeline.metadata_path = MagicMock(return_value=str(tmp_path / "metadata"))
     pipeline.output_path = MagicMock(return_value=str(tmp_path / "output"))
@@ -65,7 +72,7 @@ def test_predict_parameter_cache_reuses_dependency_source(tmp_path: Path, monkey
 
     pipeline = _make_run_all_pipeline(tmp_path)
     pipeline.available_predict_parameter_cache_path.return_value = str(tmp_path / "params.zip")
-    dependency_pipeline = MagicMock()
+    dependency_pipeline = MagicMock(shared_dependencies=set())
     dependency_pipeline._target_when_used_as_dependency.return_value = "parameters"
     pipeline.dependency_pipelines = {"dep": dependency_pipeline}
 
@@ -156,7 +163,7 @@ def test_dependency_preparation_uses_parameters_target_by_default(tmp_path: Path
     from hotvect import pyhotvect as pyhotvect_module
 
     pipeline = _make_run_all_pipeline(tmp_path)
-    dependency_pipeline = MagicMock()
+    dependency_pipeline = MagicMock(shared_dependencies=set())
     dependency_pipeline._target_when_used_as_dependency = MagicMock(return_value="parameters")
     dependency_pipeline.algorithm_is_state = False
     dependency_pipeline.run_all = MagicMock(return_value={"ok": True})
@@ -178,8 +185,8 @@ def test_dependency_preparation_does_not_materialize_state_parameter_package(tmp
     from hotvect import pyhotvect as pyhotvect_module
 
     pipeline = _make_run_all_pipeline(tmp_path)
-    dependency_pipeline = MagicMock()
-    dependency_pipeline.algorithm_is_state = "generator_factory_classname"
+    dependency_pipeline = MagicMock(shared_dependencies=set())
+    dependency_pipeline.algorithm_is_state = "snapshot_generator_factory_classname"
     dependency_pipeline._target_when_used_as_dependency = MagicMock(return_value="parameters")
     dependency_pipeline.run_all = MagicMock(return_value={"ok": True})
     pipeline.dependency_pipelines = {"dep": dependency_pipeline}
@@ -200,7 +207,7 @@ def test_dependency_preparation_uses_inferred_dependency_target(tmp_path: Path, 
     from hotvect import pyhotvect as pyhotvect_module
 
     pipeline = _make_run_all_pipeline(tmp_path)
-    dependency_pipeline = MagicMock()
+    dependency_pipeline = MagicMock(shared_dependencies=set())
     dependency_pipeline.algorithm_is_state = False
     dependency_pipeline._target_when_used_as_dependency = MagicMock(return_value="evaluate")
     dependency_pipeline.run_all = MagicMock(return_value={"ok": True})
@@ -223,7 +230,7 @@ def test_dependency_preparation_uses_encode_cache_target_for_encode_cache_root(t
 
     pipeline = _make_run_all_pipeline(tmp_path)
     pipeline.run_target = "encode-cache"
-    dependency_pipeline = MagicMock()
+    dependency_pipeline = MagicMock(shared_dependencies=set())
     dependency_pipeline.algorithm_is_state = False
     dependency_pipeline._target_when_used_as_dependency = MagicMock(return_value="parameters")
     dependency_pipeline.run_all = MagicMock(return_value={"ok": True})
@@ -246,8 +253,8 @@ def test_encode_cache_root_prepares_state_dependency_as_parameter_source(tmp_pat
 
     pipeline = _make_run_all_pipeline(tmp_path)
     pipeline.run_target = "encode-cache"
-    dependency_pipeline = MagicMock()
-    dependency_pipeline.algorithm_is_state = "generator_factory_classname"
+    dependency_pipeline = MagicMock(shared_dependencies=set())
+    dependency_pipeline.algorithm_is_state = "snapshot_generator_factory_classname"
     dependency_pipeline._target_when_used_as_dependency = MagicMock(return_value="parameters")
     dependency_pipeline.run_all = MagicMock(return_value={"ok": True})
     pipeline.dependency_pipelines = {"state": dependency_pipeline}
@@ -272,7 +279,7 @@ def test_dependency_preparation_uses_evaluate_target_for_hotvect_9_training_imag
         "algorithm_factory_classname": "example.Factory",
         "training_container": ("123456789012.dkr.ecr.eu-central-1.amazonaws.com/example-namespace/hotvect:9.34.0"),
     }
-    dependency_pipeline = MagicMock()
+    dependency_pipeline = MagicMock(shared_dependencies=set())
     dependency_pipeline.algorithm_is_state = False
     dependency_pipeline._target_when_used_as_dependency = MagicMock(return_value="parameters")
     dependency_pipeline.run_all = MagicMock(return_value={"ok": True})

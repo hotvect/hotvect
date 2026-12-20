@@ -13,10 +13,14 @@ final class RetainedResource implements AutoCloseable {
         this.resource = Objects.requireNonNull(resource, "resource must not be null");
     }
 
-    synchronized Lease acquire() {
+    synchronized void requireOpen() {
         if (ownerReleased || closed) {
-            throw new IllegalStateException("Cannot acquire a lease from a retired resource");
+            throw new IllegalStateException("Resource has been retired");
         }
+    }
+
+    synchronized Lease acquire() {
+        requireOpen();
         referenceCount++;
         return new Lease(this);
     }

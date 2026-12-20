@@ -5,7 +5,7 @@
     <parent>
         <groupId>com.hotvect</groupId>
         <artifactId>hotvect-parent</artifactId>
-        <version>11.2.4</version>
+        <version>${revision}${changelist}</version>
     </parent>
 
     <artifactId>hotvect-offline-util</artifactId>
@@ -102,6 +102,40 @@
             <version>12.1.7</version>
         </dependency>
 
+        <!-- Use the TFRecord framing codec and generated Example messages without native ML libraries. -->
+        <dependency>
+            <groupId>com.hotvect</groupId>
+            <artifactId>hotvect-tensorflow</artifactId>
+            <version>${project.version}</version>
+            <exclusions>
+                <exclusion><groupId>org.tensorflow</groupId><artifactId>tensorflow-core-api</artifactId></exclusion>
+            </exclusions>
+        </dependency>
+        <dependency>
+            <groupId>org.tensorflow</groupId>
+            <artifactId>tensorflow-core-native</artifactId>
+            <version>1.1.0</version>
+            <exclusions>
+                <exclusion><groupId>org.bytedeco</groupId><artifactId>*</artifactId></exclusion>
+            </exclusions>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.parquet</groupId>
+            <artifactId>parquet-hadoop</artifactId>
+            <version>1.15.2</version>
+            <exclusions>
+                <exclusion><groupId>org.xerial.snappy</groupId><artifactId>snappy-java</artifactId></exclusion>
+            </exclusions>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.hadoop</groupId>
+            <artifactId>hadoop-client-api</artifactId>
+            <version>3.4.1</version>
+            <exclusions>
+                <exclusion><groupId>org.xerial.snappy</groupId><artifactId>snappy-java</artifactId></exclusion>
+            </exclusions>
+        </dependency>
+
         <!-- Test dependencies -->
         <dependency>
             <groupId>org.junit.jupiter</groupId>
@@ -128,9 +162,9 @@
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-assembly-plugin</artifactId>
                 <configuration>
-                    <descriptorRefs>
-                        <descriptorRef>jar-with-dependencies</descriptorRef>
-                    </descriptorRefs>
+                    <descriptors>
+                        <descriptor>${project.basedir}/../scripts/maven/jar-with-dependencies.xml</descriptor>
+                    </descriptors>
                 </configuration>
                 <executions>
                     <execution>

@@ -35,118 +35,123 @@ public class EncodeTask<EXAMPLE extends Example<? extends OfflineRequest, ?>> ex
 
     @Override
     protected Map<String, Object> perform() throws Exception {
-        try (AlgorithmOfflineSupporterFactory algorithmSupporterFactory =
-                     new AlgorithmOfflineSupporterFactory(this.offlineTaskContext.classLoader())) {
-            return perform(algorithmSupporterFactory);
+        Options options = offlineTaskContext.options();
+        var encoding = offlineTaskContext.encodingRuntime();
+        var definition = encoding.representativeDefinition();
+        try (var factory = new AlgorithmOfflineSupporterFactory(encoding.classLoader())) {
+            ExampleEncoder<EXAMPLE> exampleEncoder = factory.createTrainEncoder(definition, encoding.dependency());
+            ExampleDecoder<EXAMPLE> trainDecoder = factory.getTrainDecoder(definition);
+            String extension = resolveEncodedFileExtension(exampleEncoder);
+
+            Optional<String> schemaDescription = exampleEncoder.schemaDescription();
+            if (schemaDescription.isPresent()) {
+                checkArgument(
+                        options.schemaDescriptionFile != null,
+                        "Your algorithm needs a schema description, but your script did not provide --schema file location. This is e.g. column_description.tsv"
+                );
+                Files.writeString(
+                        options.schemaDescriptionFile.toPath(),
+                        schemaDescription.get(),
+                        StandardCharsets.UTF_8);
+            }
+
+            Function<String, List<ByteBuffer>> transformation = trainDecoder.andThen(
+                    s -> ListTransform.map(s, exampleEncoder));
+
+            Optional<String> orderingSpec = definition.trainDecoderParameter()
+                    .flatMap(hp -> Optional.ofNullable(hp.get("ordering")).map(JsonNode::asText));
+
+            int writerNumShardsFromAlgoDef = definition.transformerParameter()
+                    .flatMap(hp -> Optional.ofNullable(hp.get("writer_num_shards")).map(JsonNode::asInt))
+                    .orElse(-1);
+
+            int writerNumShards = options.writerNumShards != -1
+                    ? options.writerNumShards
+                    : writerNumShardsFromAlgoDef;
+
+            boolean orderedOutput = resolveOrderedOutput(
+                    orderingSpec.map("ordered"::equalsIgnoreCase).orElse(false),
+                    "encode"
+            );
+
+            boolean mappingsMode = !options.sourceDestMappings.isEmpty();
+            List<SourceDestMapping> mappings;
+            if (mappingsMode) {
+                mappings = options.sourceDestMappings;
+            } else {
+                checkState(
+                        options.sourceFiles.size() == 1 && options.sourceFiles.containsKey("default"),
+                        "Only one source file type is supported for encode tasks"
+                );
+                mappings = List.of(new SourceDestMapping(
+                        options.sourceFiles.get("default"),
+                        options.destinationFile
+                ));
+            }
+
+            Map<String, Object> metadata = new LinkedHashMap<>();
+            List<Map<String, Object>> mappingResults = new ArrayList<>();
+            long recordsWritten = 0;
+            for (SourceDestMapping mapping : mappings) {
+                Map<String, Object> encodeMetadata = encode(
+                        mapping.sources(),
+                        mapping.dest(),
+                        transformation,
+                        extension,
+                        orderedOutput,
+                        writerNumShards
+                );
+                recordsWritten += (long) encodeMetadata.getOrDefault(
+                        orderedOutput ? "total_record_count" : "lines_written", 0L);
+                if (mappingsMode) {
+                    Map<String, Object> result = new LinkedHashMap<>();
+                    result.put("sources", mapping.sources().stream().map(File::toString).toList());
+                    result.put("dest", mapping.dest().toString());
+                    result.put("metadata", encodeMetadata);
+                    mappingResults.add(result);
+                } else {
+                    metadata = encodeMetadata;
+                }
+            }
+            // A committed partition may be empty; require data across the complete encoding run.
+            if (recordsWritten == 0) {
+                throw new Exception("No rows have been written.");
+            }
+            if (mappingsMode) {
+                metadata.put("source_dest_mappings", mappingResults);
+            }
+            metadata.put("example_decoder", implementationClassName(trainDecoder));
+            metadata.put("example_encoder", implementationClassName(exampleEncoder));
+            offlineTaskContext.addSourceMetadata(metadata, "BATCH/OFFLINE");
+            return metadata;
         }
     }
 
-    private Map<String, Object> perform(
-            AlgorithmOfflineSupporterFactory algorithmSupporterFactory) throws Exception {
-        ExampleDecoder<EXAMPLE> scoringExampleDecoder = algorithmSupporterFactory.getTrainDecoder(offlineTaskContext.algorithmDefinition());
-
-        ExampleEncoder<EXAMPLE> exampleEncoder = algorithmSupporterFactory.prepareTrainEncoder(
-                offlineTaskContext.algorithmDefinition(),
-                this.offlineTaskContext.directRuntime().algorithmSource().parameters());
-
+    private String resolveEncodedFileExtension(ExampleEncoder<?> encoder) {
         String extension;
         try {
-            extension = exampleEncoder.encodedFileExtension();
+            extension = encoder.encodedFileExtension();
         } catch (UnsupportedOperationException e) {
             LOGGER.warn(
                     "Legacy encoder {} does not implement encodedFileExtension(); writing part files without an extension.",
-                    exampleEncoder.getClass().getName()
+                    encoder.getClass().getName()
             );
             extension = "";
         }
         if (extension == null) {
             throw new IllegalStateException(
-                    "Encoder " + exampleEncoder.getClass().getName() + " returned null from encodedFileExtension(). "
+                    "Encoder " + encoder.getClass().getName() + " returned null from encodedFileExtension(). "
                             + "Return \"\" or a leading dot, e.g. \".tfrecord\", \".tsv\", \".jsonl\""
             );
         }
         if (!extension.isEmpty() && !extension.startsWith(".")) {
             throw new IllegalStateException(
-                    "Encoder " + exampleEncoder.getClass().getName()
+                    "Encoder " + encoder.getClass().getName()
                             + " returned an invalid file extension from encodedFileExtension(): "
                             + extension + ". Expected \"\" or a leading dot, e.g. \".tfrecord\", \".tsv\", \".jsonl\""
             );
         }
-
-        Optional<String> schemaDescription = exampleEncoder.schemaDescription();
-        if (schemaDescription.isPresent()) {
-            checkArgument(
-                    this.offlineTaskContext.options().schemaDescriptionFile != null,
-                    "Your algorithm needs a schema description, but your script did not provide --schema file location. This is e.g. column_description.tsv"
-            );
-            Files.writeString(
-                    this.offlineTaskContext.options().schemaDescriptionFile.toPath(),
-                    schemaDescription.get(),
-                    StandardCharsets.UTF_8);
-        }
-
-        Function<String, List<ByteBuffer>> transformation = scoringExampleDecoder.andThen(
-                s -> ListTransform.map(s, exampleEncoder));
-
-        Optional<String> orderingSpec = this.offlineTaskContext.algorithmDefinition().trainDecoderParameter()
-                .flatMap(hp -> Optional.ofNullable(hp.get("ordering")).map(JsonNode::asText));
-
-        int writerNumShardsFromAlgoDef = this.offlineTaskContext.algorithmDefinition().transformerParameter()
-                .flatMap(hp -> Optional.ofNullable(hp.get("writer_num_shards")).map(JsonNode::asInt))
-                .orElse(-1);
-
-        int writerNumShards = this.offlineTaskContext.options().writerNumShards != -1
-                ? this.offlineTaskContext.options().writerNumShards
-                : writerNumShardsFromAlgoDef;
-
-        boolean orderedOutput = resolveOrderedOutput(
-                orderingSpec.map("ordered"::equalsIgnoreCase).orElse(false),
-                "encode"
-        );
-
-        boolean mappingsMode = !this.offlineTaskContext.options().sourceDestMappings.isEmpty();
-        List<SourceDestMapping> mappings;
-        if (mappingsMode) {
-            mappings = this.offlineTaskContext.options().sourceDestMappings;
-        } else {
-            checkState(
-                    this.offlineTaskContext.options().sourceFiles.size() == 1
-                            && this.offlineTaskContext.options().sourceFiles.keySet().iterator().next().equals("default"),
-                    "Only one source file type is supported for encode tasks"
-            );
-            mappings = List.of(new SourceDestMapping(
-                    this.offlineTaskContext.options().sourceFiles.values().iterator().next(),
-                    this.offlineTaskContext.options().destinationFile
-            ));
-        }
-
-        Map<String, Object> metadata = new LinkedHashMap<>();
-        List<Map<String, Object>> mappingResults = new ArrayList<>();
-        for (SourceDestMapping mapping : mappings) {
-            Map<String, Object> encodeMetadata = encode(
-                    mapping.sources(),
-                    mapping.dest(),
-                    transformation,
-                    extension,
-                    orderedOutput,
-                    writerNumShards
-            );
-            if (mappingsMode) {
-                Map<String, Object> result = new LinkedHashMap<>();
-                result.put("sources", mapping.sources().stream().map(File::toString).toList());
-                result.put("dest", mapping.dest().toString());
-                result.put("metadata", encodeMetadata);
-                mappingResults.add(result);
-            } else {
-                metadata = encodeMetadata;
-            }
-        }
-        if (mappingsMode) {
-            metadata.put("source_dest_mappings", mappingResults);
-        }
-        metadata.put("example_decoder", implementationClassName(scoringExampleDecoder));
-        metadata.put("example_encoder", implementationClassName(exampleEncoder));
-        return metadata;
+        return extension;
     }
 
     private static String implementationClassName(Object implementation) {
@@ -163,6 +168,7 @@ public class EncodeTask<EXAMPLE extends Example<? extends OfflineRequest, ?>> ex
             boolean orderedOutput,
             int writerNumShards
     ) throws Exception {
+        Options options = offlineTaskContext.options();
         File destinationDir = buildDestinationDirectory(destination);
         Map<String, Object> metadata;
 
@@ -181,16 +187,12 @@ public class EncodeTask<EXAMPLE extends Example<? extends OfflineRequest, ?>> ex
                     sourceFiles,
                     orderedDest,
                     transformation,
-                    this.offlineTaskContext.options().maxThreads <= 0 ? nRecommendedComputationThread : this.offlineTaskContext.options().maxThreads,
-                    this.offlineTaskContext.options().queueLength <= 0 ? nRecommendedComputationThread * 4 : this.offlineTaskContext.options().queueLength,
-                    this.offlineTaskContext.options().batchSize,
-                    this.offlineTaskContext.options().samples
+                    options.maxThreads <= 0 ? nRecommendedComputationThread : options.maxThreads,
+                    options.queueLength <= 0 ? nRecommendedComputationThread * 4 : options.queueLength,
+                    options.batchSize,
+                    options.samples
             );
             metadata = processor.call();
-
-            if ((long) metadata.getOrDefault("total_record_count", 0L) == 0) {
-                throw new Exception("No rows have been written.");
-            }
 
         } else {
             int nRecommendedComputationThread = min(
@@ -211,8 +213,8 @@ public class EncodeTask<EXAMPLE extends Example<? extends OfflineRequest, ?>> ex
                     transformation
             )
                     .meterRegistry(this.offlineTaskContext.meterRegistry())
-                    .nThreads(this.offlineTaskContext.options().maxThreads < 0 ? nRecommendedComputationThread : this.offlineTaskContext.options().maxThreads)
-                    .batchSize(this.offlineTaskContext.options().batchSize)
+                    .nThreads(options.maxThreads < 0 ? nRecommendedComputationThread : options.maxThreads)
+                    .batchSize(options.batchSize)
                     .extension(extension)
                     .numberOfShards(effectiveWriterNumShards);
             Integer readQueueSize = resolveReadQueueSize();
@@ -226,9 +228,6 @@ public class EncodeTask<EXAMPLE extends Example<? extends OfflineRequest, ?>> ex
             UnorderedFileMapper<String> mapper = mapperBuilder.build();
             metadata = callUnorderedFileMapper(mapper);
 
-            if ((Long) metadata.getOrDefault("lines_written", 0L) == 0) {
-                throw new Exception("No rows have been written.");
-            }
         }
         return metadata;
     }

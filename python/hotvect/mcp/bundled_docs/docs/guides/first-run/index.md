@@ -68,16 +68,16 @@ hv algorithm train \
   --algorithm-jar "$ALGORITHM_JAR" \
   --data-base-dir examples/product-search-and-ranking/example-data \
   --output-base-dir "$OUTPUT" \
-  --last-test-time 2000-01-03 \
+  --training-cutoff-time 2000-01-03T00:00:00Z \
   --target evaluate
 ```
 
 Select the resulting TopK parameter source by its exact algorithm and parameter identities:
 
 ```bash
-PARAMETERS="$OUTPUT/example-product-search-topk@$ALGORITHM_VERSION/last_test_date_2000-01-03.parameters"
+PARAMETERS="$OUTPUT/example-product-search-topk@$ALGORITHM_VERSION/training_cutoff_time_20000103T000000Z.parameters"
 test -d "$PARAMETERS"
-test -f "$OUTPUT/metadata/example-product-search-topk@$ALGORITHM_VERSION/last_test_date_2000-01-03/result.json"
+test -f "$OUTPUT/metadata/example-product-search-topk@$ALGORITHM_VERSION/training_cutoff_time_20000103T000000Z/result.json"
 ```
 
 The run writes generated search-index files plus scorer, Ranker, and TopK parameter artifacts, predictions, evaluation
@@ -114,10 +114,10 @@ hv algorithm serve \
 Open `http://127.0.0.1:12001/`, then:
 
 1. enter a query such as `wooden helicopter` and choose **Run**;
-2. change `.k` from `4` to `2` and choose **Run**;
-3. edit `.shared.preferred_category` or `.shared.budget` and inspect the changed candidates and scores;
+2. set **Results** to `2` and choose **Run**;
+3. open **More**, edit **Preferred category** or **Budget**, and inspect the changed scores;
 4. click a result card to inspect its image attribution and display metadata; and
-5. choose **Reset example** to restore the recorded input.
+5. choose **Reset** and then **Run** to reproduce the recorded input.
 
 Stop the server with Ctrl+C when finished.
 
@@ -140,8 +140,6 @@ The search index, Ranker, and scorer are children of that outer runtime. Their i
 `example-product-scorer@<algorithm-version>`. The definitions take their version from the `algorithm.version` Maven
 property in the product-ranker POM, not from the Hotvect framework version. `hv --version` reports the framework
 version of the built checkout, which is a different number; a Hotvect release bump does not change these identities.
-
-Because this example is trained, its runtime identity includes the selected parameter ID rather than `@NA`.
 
 ## What this proves
 

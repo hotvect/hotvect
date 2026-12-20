@@ -103,7 +103,7 @@ public class DirectDomainModelJarSupportTest {
         URLClassLoader domainLoader;
 
         try (OfflineTaskContext context = getDirectTaskContext("predict", source)) {
-            algorithmLoader = context.classLoader();
+            algorithmLoader = (URLClassLoader) ((OfflineTaskContext.PredictionRuntime) context.source()).classLoader();
             domainLoader = assertInstanceOf(URLClassLoader.class, algorithmLoader.getParent());
 
             Class<?> sharedType = algorithmLoader.loadClass(SHARED_TYPE_NAME);
@@ -139,7 +139,7 @@ public class DirectDomainModelJarSupportTest {
                 null);
 
         try (OfflineTaskContext context = getDirectTaskContext("predict", source)) {
-            URLClassLoader algorithmLoader = context.classLoader();
+            URLClassLoader algorithmLoader = (URLClassLoader) ((OfflineTaskContext.PredictionRuntime) context.source()).classLoader();
             assertSame(Main.class.getClassLoader(), algorithmLoader.getParent());
 
             Class<?> sharedType = algorithmLoader.loadClass(SHARED_TYPE_NAME);

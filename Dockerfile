@@ -1,20 +1,14 @@
-ARG BASE_IMAGE=ghcr.io/astral-sh/uv:python3.11-bookworm-slim
-ARG BASE_IMAGE_VERSION=latest
-ARG BASE_JDK_IMAGE=eclipse-temurin:21-jdk
-ARG BASE_JDK_IMAGE_VERSION=latest
-
-FROM ${BASE_JDK_IMAGE}:${BASE_JDK_IMAGE_VERSION} AS jdk
-
-FROM ${BASE_IMAGE}:${BASE_IMAGE_VERSION}
+FROM eclipse-temurin:21-jdk AS jdk
+FROM ghcr.io/astral-sh/uv:0.13.15 AS uv-tools
+FROM python:3.11-slim-bookworm
 
 ENV PYTHONUNBUFFERED=1
 
-ARG UV_DEFAULT_INDEX
-ARG UV_INDEX_STRATEGY
 ARG S5CMD_VERSION=2.3.0
 
 # Copy JDK 21 into the image (avoid distro package availability issues).
 COPY --from=jdk /opt/java/openjdk /opt/java/openjdk
+COPY --from=uv-tools /uv /usr/local/bin/uv
 ENV JAVA_HOME=/opt/java/openjdk
 ENV PATH="$JAVA_HOME/bin:$PATH"
 
@@ -26,10 +20,6 @@ RUN apt-get update && \
     git && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
-
-# Install package dependencies and optional CA certificates.
-COPY cdp-certs /usr/local/share/ca-certificates/cdp
-RUN update-ca-certificates
 
 RUN set -eux; \
     arch="$(dpkg --print-architecture)"; \
@@ -51,21 +41,10 @@ RUN set -eux; \
     rm -rf "$tmp_dir"; \
     s5cmd version
 
-# The python base image used in CDP provides `uv` out of the box.
-RUN set -eux; \
-    command -v uv; \
-    uv --version
-
 RUN mkdir /opt/hotvect
 COPY python /opt/hotvect
 WORKDIR /opt/hotvect
-RUN set -eux; \
-    index_args=""; \
-    if [ -n "${UV_DEFAULT_INDEX:-}" ]; then index_args="$index_args --default-index $UV_DEFAULT_INDEX"; fi; \
-    if [ -n "${UV_INDEX_STRATEGY:-}" ]; then index_args="$index_args --index-strategy $UV_INDEX_STRATEGY"; fi; \
-    # Keep behavior close to v9: the base training image installs only the SageMaker-related extras.
-    # Heavyweight ML runtimes are installed in dedicated training image variants.
-    uv sync --frozen --no-dev --extra sagemaker ${index_args}
+RUN uv sync --locked --no-dev --extra sagemaker
 ENV PATH="/opt/hotvect/.venv/bin:$PATH"
 
 ENTRYPOINT ["sagemaker-entrypoint"]

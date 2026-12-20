@@ -21,20 +21,16 @@ related_commands:
 
 Hotvect uses semantic versioning. For details consult [Hotvect Versions and Compatibility](../../reference/version-compatibility/index.md).
 
-The version is specified and must match across multiple locations:
-- `delivery.yaml`
-- `pom.xml` files in Java packages
-- `pyproject.toml` in Python package and `uv.lock`
+The Java version is set in `<revision>` in the root `pom.xml`. All Maven modules inherit it.
+The same release version is used in `delivery.yaml`, the two Python packages, and `uv.lock`.
 
-To update the version consistently, run from `python/`
+From the repository root, use the bump command to update these files together:
 
 ```bash
-make bump-version VERSION=<major|minor|patch|X.Y.Z>
+make -C python bump-version VERSION=patch
 ```
 
-Examples:
+Use `major`, `minor`, `patch`, or an exact `X.Y.Z` for `VERSION`.
 
-```bash
-make bump-version VERSION=patch
-make bump-version VERSION=<X.Y.Z>
-```
+To build a Maven snapshot locally, run `mvn clean install -Dchangelist=-SNAPSHOT`.
+The flag adds the suffix for that build without editing the POMs.

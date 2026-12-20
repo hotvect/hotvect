@@ -1,63 +1,78 @@
 package com.hotvect.offlineutils.commandline;
 
 import com.hotvect.api.algodefinition.AlgorithmDefinition;
+import com.hotvect.api.algodefinition.AlgorithmDependencies;
+import com.hotvect.api.algodefinition.AlgorithmInstance;
+import com.hotvect.api.execution.ExecutionContext;
+import com.hotvect.api.execution.InputSemantic;
+import com.hotvect.api.execution.WorkloadMode;
+import com.hotvect.offlineutils.hotdeploy.AlgorithmOfflineSupporterFactory;
+import com.hotvect.onlineutils.hotdeploy.AlgorithmGraph;
+import com.hotvect.onlineutils.hotdeploy.AlgorithmInstanceFactory;
 import com.hotvect.onlineutils.serving.EmsPredictionRuntime;
+import com.hotvect.onlineutils.experimentmanagement.httpclient.EmsHistoryDocument;
 import com.hotvect.onlineutils.serving.FixedCompositionRuntime;
+import com.hotvect.onlineutils.serving.FixedFeatureExtractionRuntime;
 import com.hotvect.onlineutils.util.Closeables;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.net.URLClassLoader;
-import java.nio.file.Path;
+import java.util.List;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
-/** Resources and one explicit algorithm source owned by an offline task. */
+/** Owns the artifacts or prepared runtime needed by one offline task. */
 public final class OfflineTaskContext implements AutoCloseable {
     private final MeterRegistry meterRegistry;
     private final Options options;
-    private final RuntimeSource source;
+    private final TaskSource source;
+    private final Map<String, Object> sourceMetadata;
+    private final AutoCloseable[] owners;
 
-    sealed interface RuntimeSource permits DirectRuntime, FixedRuntime, EmsRuntime {
+    sealed interface TaskSource permits ArtifactContext, EncodingRuntime, PredictionRuntime, EmsRuntime {
         AlgorithmDefinition representativeDefinition();
     }
 
-    record DirectRuntime(
-            URLClassLoader classLoader,
-            OfflineAlgorithmSource.Direct algorithmSource,
-            AlgorithmDefinition representativeDefinition,
-            Optional<AutoCloseable> parentClassLoaderOwner) implements RuntimeSource {
-        DirectRuntime {
-            Objects.requireNonNull(classLoader, "classLoader must not be null");
-            Objects.requireNonNull(algorithmSource, "algorithmSource must not be null");
-            Objects.requireNonNull(representativeDefinition, "representativeDefinition must not be null");
-            Objects.requireNonNull(parentClassLoaderOwner, "parentClassLoaderOwner must not be null");
-        }
-    }
+    record ArtifactContext(ClassLoader classLoader,
+            AlgorithmDefinition representativeDefinition) implements TaskSource { }
 
-    record FixedRuntime(
-            FixedCompositionRuntime runtime,
-            AlgorithmDefinition representativeDefinition,
-            Optional<AutoCloseable> parentClassLoaderOwner) implements RuntimeSource {
-        FixedRuntime {
-            Objects.requireNonNull(runtime, "runtime must not be null");
-            Objects.requireNonNull(representativeDefinition, "representativeDefinition must not be null");
-            Objects.requireNonNull(parentClassLoaderOwner, "parentClassLoaderOwner must not be null");
-        }
+    /** Prepared features and children for encoding and audit; the root model need not be trained yet. */
+    record EncodingRuntime(ClassLoader classLoader, Object dependency,
+            AlgorithmDefinition representativeDefinition) implements TaskSource { }
+
+    record PredictionRuntime(ClassLoader classLoader, AlgorithmInstance<?> instance) implements TaskSource {
+        @Override
+        public AlgorithmDefinition representativeDefinition() { return instance.algorithmDefinition(); }
     }
 
     record EmsRuntime(
-            EmsPredictionRuntime runtime,
+            List<EmsPredictionRuntime> runtimes,
             AlgorithmDefinition representativeDefinition,
-            Optional<AutoCloseable> parentClassLoaderOwner,
-            String stateSource,
+            List<String> stateSources,
             String rootSlot,
-            String assignmentKeyJsonPointer) implements RuntimeSource {
+            String assignmentKeyJsonPointer,
+            boolean replayServingSelection,
+            String debugDataJsonPointer,
+            List<EmsHistoryDocument.Period> periods,
+            String requestTimeJsonPointer,
+            boolean candidateRoot) implements TaskSource {
         EmsRuntime {
-            Objects.requireNonNull(runtime, "runtime must not be null");
+            runtimes = List.copyOf(Objects.requireNonNull(runtimes, "runtimes must not be null"));
+            stateSources = List.copyOf(Objects.requireNonNull(stateSources, "stateSources must not be null"));
+            if (runtimes.isEmpty() || runtimes.size() != stateSources.size()) {
+                throw new IllegalArgumentException("EMS runtimes require one source per prepared state");
+            }
             Objects.requireNonNull(representativeDefinition, "representativeDefinition must not be null");
-            Objects.requireNonNull(parentClassLoaderOwner, "parentClassLoaderOwner must not be null");
-            Objects.requireNonNull(stateSource, "stateSource must not be null");
             Objects.requireNonNull(rootSlot, "rootSlot must not be null");
-            Objects.requireNonNull(assignmentKeyJsonPointer, "assignmentKeyJsonPointer must not be null");
+        }
+
+        EmsPredictionRuntime runtime() {
+            return runtimes.getFirst();
+        }
+
+        String stateSource() {
+            return stateSources.getFirst();
         }
     }
 
@@ -66,100 +81,143 @@ public final class OfflineTaskContext implements AutoCloseable {
             MeterRegistry meterRegistry,
             Options options,
             AlgorithmDefinition algorithmDefinition) {
-        this(
-                meterRegistry,
-                options,
-                new DirectRuntime(
-                        classLoader,
-                        directAlgorithmSource(options),
-                        algorithmDefinition,
-                        Optional.empty()));
+        this(meterRegistry, options, new ArtifactContext(classLoader, algorithmDefinition),
+                directMetadata(options, algorithmDefinition), classLoader);
     }
 
     static OfflineTaskContext forDirect(
+            String taskName,
             URLClassLoader classLoader,
             MeterRegistry meterRegistry,
             Options options,
-            AlgorithmDefinition algorithmDefinition,
+            AlgorithmDefinition definition,
             AutoCloseable parentClassLoaderOwner) {
-        return new OfflineTaskContext(
-                meterRegistry,
-                options,
-                new DirectRuntime(
-                        classLoader,
-                        directAlgorithmSource(options),
-                        algorithmDefinition,
-                        Optional.ofNullable(parentClassLoaderOwner)));
+        var direct = (OfflineAlgorithmSource.Direct) options.algorithmSource;
+        Map<String, Object> metadata = directMetadata(options, definition);
+        return switch (taskName) {
+            case "encode", "audit" -> {
+                var factory = new AlgorithmOfflineSupporterFactory(classLoader);
+                try {
+                    Object features = factory.prepareFeatureExtraction(
+                            definition, direct.parameters(), AlgorithmDependencies.empty());
+                    yield new OfflineTaskContext(meterRegistry, options,
+                            new EncodingRuntime(classLoader, features, definition), metadata,
+                            factory, classLoader, parentClassLoaderOwner);
+                } catch (RuntimeException | Error failure) {
+                    Closeables.closeAfterFailure(failure, factory);
+                    throw failure;
+                }
+            }
+            case "predict", "generate-outcome", "performance-test" -> {
+                WorkloadMode mode = !"performance-test".equals(taskName) ? WorkloadMode.BATCH
+                        : PerformanceTestTask.resolveWorkloadMode(options.performanceTestWorkloadMode);
+                var factory = new AlgorithmInstanceFactory(classLoader, new AlgorithmInstanceFactory.Options(
+                        InputSemantic.OFFLINE, false, "predict".equals(taskName) && options.logFeatures, Optional.empty()));
+                AlgorithmGraph<?> graph = null;
+                try {
+                    graph = factory.loadGraph(definition, direct.parameters(), AlgorithmDependencies.empty(),
+                            ExecutionContext.of(mode, InputSemantic.OFFLINE));
+                    yield new OfflineTaskContext(meterRegistry, options,
+                            new PredictionRuntime(graph.rootArtifactClassLoader(), graph.root()), metadata,
+                            graph, factory, classLoader, parentClassLoaderOwner);
+                } catch (RuntimeException | Error failure) {
+                    Closeables.closeAfterFailure(failure, graph, factory);
+                    throw failure;
+                }
+            }
+            case "apply-reward", "generate-state", "generate-snapshot", "generate-patch" -> new OfflineTaskContext(meterRegistry, options,
+                    new ArtifactContext(classLoader, definition), metadata, classLoader, parentClassLoaderOwner);
+            default -> throw new IllegalArgumentException("Unknown offline task: " + taskName);
+        };
     }
 
     static OfflineTaskContext forEmsPrediction(
             MeterRegistry meterRegistry,
             Options options,
             AlgorithmDefinition representativeDefinition,
-            EmsPredictionRuntime runtime,
+            List<EmsPredictionRuntime> runtimes,
+            AutoCloseable runtimeOwner,
             AutoCloseable parentClassLoaderOwner,
-            String emsStateSource,
+            List<String> emsStateSources,
             String rootSlot,
-            String assignmentKeyJsonPointer) {
-        return new OfflineTaskContext(
-                meterRegistry,
-                options,
-                new EmsRuntime(
-                        runtime,
-                        representativeDefinition,
-                        Optional.ofNullable(parentClassLoaderOwner),
-                        emsStateSource,
-                        rootSlot,
-                        assignmentKeyJsonPointer));
+            String assignmentKeyJsonPointer,
+            boolean replayServingSelection,
+            String debugDataJsonPointer,
+            List<EmsHistoryDocument.Period> periods,
+            String requestTimeJsonPointer,
+            boolean candidateRoot) {
+        return new OfflineTaskContext(meterRegistry, options,
+                new EmsRuntime(runtimes, representativeDefinition, emsStateSources, rootSlot,
+                        assignmentKeyJsonPointer, replayServingSelection, debugDataJsonPointer, periods, requestTimeJsonPointer, candidateRoot),
+                Map.of(), runtimeOwner, parentClassLoaderOwner);
     }
 
-    static OfflineTaskContext forFixedComposition(
+    static OfflineTaskContext forFixedPrediction(
             MeterRegistry meterRegistry,
             Options options,
-            AlgorithmDefinition rootDefinition,
             FixedCompositionRuntime runtime,
             AutoCloseable parentClassLoaderOwner) {
-        return new OfflineTaskContext(
-                meterRegistry,
-                options,
-                new FixedRuntime(
-                        runtime,
-                        rootDefinition,
-                        Optional.ofNullable(parentClassLoaderOwner)));
+        var context = runtime.context();
+        return new OfflineTaskContext(meterRegistry, options,
+                new PredictionRuntime(context.rootArtifactClassLoader(), context.algorithmInstance()),
+                Map.of("composition_source", runtime.compositionSource().toUri().toString(),
+                        "composition", runtime.canonicalComposition(), "algorithm_runtime_id", runtime.runtimeId()),
+                runtime, parentClassLoaderOwner);
     }
 
-    private OfflineTaskContext(
-            MeterRegistry meterRegistry,
-            Options options,
-            RuntimeSource source) {
-        this.meterRegistry = Objects.requireNonNull(meterRegistry, "meterRegistry must not be null");
+    static OfflineTaskContext forFixedArtifact(MeterRegistry registry, Options options,
+            FixedCompositionRuntime.RootArtifact root, AutoCloseable parent) {
+        return new OfflineTaskContext(registry, options, new ArtifactContext(root.classLoader(), root.definition()),
+                Map.of("algorithm_id", root.definition().algorithmId().value()), root, parent);
+    }
+
+    static OfflineTaskContext forFixedEncoding(MeterRegistry registry, Options options,
+            FixedFeatureExtractionRuntime runtime, AutoCloseable parentClassLoaderOwner) {
+        return new OfflineTaskContext(registry, options,
+                new EncodingRuntime(runtime.rootArtifactClassLoader(), runtime.dependency(), runtime.rootDefinition()),
+                Map.of("composition_source", runtime.compositionSource().toUri().toString(),
+                        "composition", runtime.canonicalComposition()),
+                runtime, parentClassLoaderOwner);
+    }
+
+    private OfflineTaskContext(MeterRegistry registry, Options options, TaskSource source,
+            Map<String, Object> sourceMetadata, AutoCloseable... owners) {
+        this.meterRegistry = Objects.requireNonNull(registry, "meterRegistry must not be null");
         this.options = Objects.requireNonNull(options, "options must not be null");
-        this.source = Objects.requireNonNull(source, "source must not be null");
+        this.source = source;
+        this.sourceMetadata = sourceMetadata;
+        this.owners = owners;
     }
 
-    private static OfflineAlgorithmSource.Direct directAlgorithmSource(Options options) {
-        OfflineAlgorithmSource algorithmSource = Objects.requireNonNull(
-                Objects.requireNonNull(options, "options must not be null").algorithmSource,
-                "algorithmSource must not be null");
-        if (algorithmSource instanceof OfflineAlgorithmSource.Direct direct) {
-            return direct;
+    private static Map<String, Object> directMetadata(Options options, AlgorithmDefinition definition) {
+        var direct = (OfflineAlgorithmSource.Direct) options.algorithmSource;
+        Map<String, Object> metadata = new LinkedHashMap<>();
+        metadata.put("algorithm_jar", direct.algorithmJar());
+        metadata.put("algorithm_name", definition.algorithmId().algorithmName());
+        metadata.put("algorithm_version", definition.algorithmId().algorithmVersion());
+        metadata.put("algorithm_definition", definition.toString());
+        if (direct.parameters() != null) metadata.put("parameters", direct.parameters());
+        return metadata;
+    }
+
+    TaskSource source() { return source; }
+
+    EncodingRuntime encodingRuntime() {
+        if (source instanceof EncodingRuntime encoding) return encoding;
+        throw new IllegalStateException("Task requires an encoding runtime");
+    }
+
+    Map<String, Object> sourceMetadata() { return sourceMetadata; }
+
+    void addSourceMetadata(Map<String, Object> metadata, String executionContext) {
+        metadata.putAll(sourceMetadata);
+        if (sourceMetadata.containsKey("composition")) {
+            metadata.put("composition_execution_context", executionContext);
         }
-        throw new IllegalArgumentException("Direct runtime requires a direct algorithm source");
-    }
-
-    RuntimeSource source() {
-        return source;
-    }
-
-    DirectRuntime directRuntime() {
-        if (source instanceof DirectRuntime direct) {
-            return direct;
-        }
-        throw new IllegalStateException("Composed execution does not use a direct algorithm source");
     }
 
     public URLClassLoader classLoader() {
-        return directRuntime().classLoader();
+        return (URLClassLoader) ((ArtifactContext) source).classLoader();
     }
 
     public MeterRegistry meterRegistry() {
@@ -174,25 +232,8 @@ public final class OfflineTaskContext implements AutoCloseable {
         return source.representativeDefinition();
     }
 
-    Path localStateRoot() {
-        return Path.of(System.getProperty("java.io.tmpdir"), "algorithm-state").toAbsolutePath();
-    }
-
     @Override
     public void close() {
-        switch (source) {
-            case DirectRuntime direct -> Closeables.closeAll(
-                    "Could not close offline task context",
-                    direct.classLoader(),
-                    direct.parentClassLoaderOwner().orElse(null));
-            case FixedRuntime fixed -> Closeables.closeAll(
-                    "Could not close offline task context",
-                    fixed.runtime(),
-                    fixed.parentClassLoaderOwner().orElse(null));
-            case EmsRuntime ems -> Closeables.closeAll(
-                    "Could not close offline task context",
-                    ems.runtime(),
-                    ems.parentClassLoaderOwner().orElse(null));
-        }
+        Closeables.closeAll("Could not close offline task context", owners);
     }
 }

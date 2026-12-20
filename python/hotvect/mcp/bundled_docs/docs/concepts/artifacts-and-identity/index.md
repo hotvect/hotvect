@@ -36,6 +36,24 @@ storage only for the runtime materialization a library needs.
 
 ## Identity hierarchy
 
+Every v12 parameter ZIP uses `training_cutoff_time_<YYYYMMDDTHHMMSSZ>-<run suffix>` as its parameter ID,
+including learned models, encoder parameters, generated snapshots, patches and packaged private children.
+For example, `training_cutoff_time_20001026T003000Z-demo1` identifies a production for
+`2000-10-26T00:30:00Z`. The suffix is nonempty and uses ASCII letters, digits, dots, underscores or hyphens;
+it identifies the run, while the timestamp records the logical data cutoff. Cutoffs have whole-second precision.
+
+Hotvect allocates these IDs during generation. A supplied ID must already follow the same convention.
+Packaging, publication and loading check that the ID's cutoff equals `training_cutoff_time` in
+`algorithm-parameters.json`, comparing instants so equivalent timezone offsets agree. The check applies to each
+algorithm namespace, including private children; a child can have a different cutoff from its parent.
+Artifact kind and patch base remain in metadata, and reconstruction uses that metadata to find the required history.
+Logging the effective parameter ID retains both its cutoff and production identity without a second log field.
+
+Historical parameter archives retain their original IDs and `last_test_time` metadata. Online loading accepts these
+archives without applying the v12 ID convention: it exposes an explicit legacy timestamp as the cutoff, and a date-only
+anchor as midnight UTC on that date. The deprecated Java `lastTestTime()` accessor remains available for v11-compiled
+algorithms. Reading historical results does not make an old archive eligible for v12 generation reuse.
+
 Hotvect distinguishes five values:
 
 | Value | Example form | Meaning |
@@ -46,11 +64,12 @@ Hotvect distinguishes five values:
 | Parameterized algorithm ID | `example-ranker@1.2.0-candidate-a@param-001` | Hyperparameterized algorithm ID plus parameter ID, excluding dependencies |
 | Algorithm runtime ID | `example-ranker@1.2.0-candidate-a@param-001[...]` | Parameterized algorithm ID plus recursively resolved child identities |
 
-Parameterless algorithms use `NA` as the parameter component of `ParameterizedAlgorithmId`.
+Without parameter metadata, `ParameterizedAlgorithmId` uses `NA` for its parameter component. If a parameter source
+contains metadata, the runtime uses its `parameter_id` even when the algorithm needs no weights.
 
 Direct `AlgorithmInstanceFactory` use and the EMS serving runtime can both load a parameterless algorithm without a
-parameter source. EMS expresses that selection by omitting both the parameter ID and parameter path. The current local
-`hv algorithm serve` command still requires a parameter path. The Python lifecycle assembles a local parameter source
+parameter source. EMS expresses that selection by omitting both the parameter ID and parameter path. Single-runtime
+`hv algorithm serve` requires a parameter path, and reads the metadata from that source. The Python lifecycle assembles a local parameter source
 for each pipeline and materializes a ZIP only for the `parameters` target, cache persistence, or publication.
 
 Do not confuse the Hotvect framework version with the algorithm version. The framework version identifies the APIs,

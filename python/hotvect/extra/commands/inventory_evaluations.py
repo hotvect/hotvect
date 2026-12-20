@@ -13,6 +13,7 @@ from datetime import date, timedelta
 from typing import Any
 
 from hotvect.extra.config import resolve_meta_dir
+from hotvect.extra.result_paths import result_test_time, run_directory_time
 
 from .base import BaseCommand
 
@@ -26,18 +27,6 @@ def _iter_days(from_date: date, to_date: date) -> list[date]:
         out.append(cur)
         cur += timedelta(days=1)
     return out
-
-
-def _parse_last_test_date_dirname(dirname: str) -> str | None:
-    prefix = "last_test_date_"
-    if not dirname.startswith(prefix):
-        return None
-    day_s = dirname[len(prefix) :]
-    try:
-        date.fromisoformat(day_s)
-    except ValueError:
-        return None
-    return day_s
 
 
 @dataclass(frozen=True)
@@ -179,9 +168,11 @@ class ListAvailableResultsCommand(BaseCommand):
                 continue
             algorithms_seen.add(algorithm_id)
             for run_dir in sorted([p for p in algo_dir.iterdir() if p.is_dir()]):
-                test_date_s = _parse_last_test_date_dirname(run_dir.name)
-                if test_date_s is None:
+                test_time = run_directory_time(run_dir.name)
+                if test_time is None:
                     continue
+                test_day = test_time.date()
+                test_date_s = test_day.isoformat()
                 if day_set is not None:
                     if test_date_s not in day_set:
                         continue
@@ -293,8 +284,15 @@ class ListAvailableResultsCommand(BaseCommand):
                     errors.append("Missing or invalid algorithm_id in result.json")
 
                 if isinstance(json_test_data_time, str):
-                    if json_test_data_time != test_date_s:
-                        errors.append(f"test_data_time mismatch: path='{test_date_s}' json='{json_test_data_time}'")
+                    try:
+                        json_test_time = result_test_time(json_test_data_time)
+                    except ValueError as error:
+                        errors.append(f"Invalid test_data_time: {error}")
+                    else:
+                        if json_test_time != test_time:
+                            errors.append(
+                                f"test_data_time mismatch: path='{test_time.isoformat()}' json='{json_test_data_time}'"
+                            )
                 else:
                     errors.append("Missing or invalid test_data_time in result.json")
 

@@ -18,10 +18,10 @@ training inputs, feature calculation, and runtime placement.
 | Feature dependency | `@Inject` and a feature namespace | One computed feature or intermediate value used by another computation |
 | Data dependency | Train/test/state data specifications | Offline data required to prepare or evaluate an algorithm |
 | Build dependency | Maven or Gradle | A library needed to compile or package the algorithm JAR |
-| External runtime binding | Host-supplied `Algorithm` | An application object or proxy substituted for a declared dependency |
+| External runtime binding | Host-supplied `Algorithm` | An application object or proxy available to factories, also able to satisfy a declared dependency |
 
-“Remote execution” in the offline guides means running a whole job on SageMaker. It does not mean placing one runtime
-dependency on another machine.
+The offline guides cover whole jobs on SageMaker and [Spark state generation on Databricks](../../guides/spark-state-generation/index.md).
+Placement of an individual dependency at serving time is a separate decision for the host.
 
 ## Declared child algorithms
 
@@ -31,7 +31,7 @@ also makes its public shape and offline example contract visible:
 
 ```json
 {
-  "hotvect_version": "10.44.11",
+  "hotvect_version": "12.9.0",
   "algorithm_name": "example-ranker",
   "algorithm_version": "1.0.0",
   "dependencies": {
@@ -85,27 +85,28 @@ because the immediate parent artifact supplies their definition:
 {"dependencies": ["private-encoder", "private-policy"]}
 ```
 
-Online/EMS shared dependencies require an exact published version and permit no parent-specific override. Exact
+Shared dependencies require an exact independently registered version and permit no parent-specific override. Exact
 selection allows multiple versions of the same algorithm name to coexist in an artifact set:
 
 ```json
 {"dependencies": {"shared-normalizer@2.0.0": {"scope": "shared"}}}
 ```
 
-In online serving, every reference to one shared `name@version` in a serving generation retains one runtime instance.
-The code comes from one canonical artifact. On every refresh, Hotvect independently chooses the freshest available
-parameter namespace for that shared algorithm. It compares `last_test_time` first because that is the logical date of
-the data used to produce the parameters, then uses `ran_at` to order reruns for the same date. A parameter-bearing
-shared namespace without `last_test_time` is rejected. Hotvect uses the selected ZIP to construct the generation's
-instance; calling roots' parameter IDs do not create separate shared instances. If a shared algorithm depends on
-another shared algorithm, a child revision change also reconstructs the shared parent so the new generation cannot
-retain an old child through it. A shared algorithm cannot contain a slot-backed dependency, including below a private
-child, because its one runtime identity cannot depend on a root-specific slot selection.
+Every reference to one shared `name@version` in a generation retains one runtime instance. Online refresh resolves
+that exact EMS algorithm and the parameter EMS reports as its latest, recursively, even if it is not assigned to a slot.
+Neither its code nor its parameters are sourced from parent bundles. With EMS 15.1.0 or later, latest means the greatest
+`training_cutoff_time` (ties broken by bytewise parameter ID), so a late backfill of an older logical generation does not replace a
+newer one.
 
-Offline execution does not retain that shared runtime scope. It treats a `scope: "shared"` child as a private child of
-the enclosing artifact, so an experiment may provide parent-specific fields such as `algorithm_parameters`. The
-dependency suffix may be present, changed, or omitted offline; it is normalized to the child name and does not select
-code or a JAR. Select a different child artifact explicitly when an experiment needs different code.
+A changed child parameter reconstructs affected parents with their unchanged model parameters, including through
+other shared ancestors. In-flight requests keep the previous generation. Failed preparation leaves the healthy
+generation active. A shared algorithm cannot contain a slot-backed dependency, even below a private child, because
+its identity must not depend on a root-specific slot selection.
+
+Offline execution preserves the same exact shared identity and scope. A fixed composition explicitly supplies the
+child's own JAR and parameter artifact; an EMS snapshot records it in its required `algorithms` map. There is no
+parent-bundle fallback or offline child override. Use a private dependency when code and parameters belong to the
+parent. Independent registration/publication does not require a different physical JAR or a separate training job.
 
 Slot-backed dependencies deliberately omit an algorithm version because EMS selects the actual algorithm. The
 dependency key is also the EMS slot name; there is no separate alias. Stage 2 requires every selected variant to
@@ -118,9 +119,18 @@ supply exactly one algorithm:
 The runtime reads the EMS slot `candidate-scorers` and exposes its selected algorithm under the dependency key
 `candidate-scorers`. The factory obtains it with `dependencies.only("candidate-scorers")`.
 
+When a live root specifies an EMS project, all reachable slot dependencies use the same project. Shared
+algorithm registrations still resolve by name and version. [Choose the EMS slot namespace](../../guides/connect-online-runtime-to-ems/index.md#choose-the-ems-slot-namespace)
+
+Add `"optional": true` to declare a slot the algorithm can run without. The runtime then treats an EMS slot that does not
+exist (HTTP 404), or a fixed-composition `slot_bindings` entry that is omitted, as unbound, and the factory receives an
+empty result from `dependencies.optional(...)` instead of failing. Only a missing slot is tolerated: a bound slot is
+still loaded and checked, other EMS failures still fail, and a required declaration of the same slot anywhere in the
+graph keeps it required.
+
 The factory-facing dependency names in these examples are `private-encoder`, `private-policy`, `shared-normalizer`, and
-`candidate-scorers`; `@version` is never part of a dependency lookup. It identifies an online shared declaration; in
-offline execution it is accepted but does not select code.
+`candidate-scorers`; `@version` is never part of a factory dependency lookup. It fixes the shared algorithm's code
+identity in both online and offline execution.
 
 The dependency graph must be acyclic. A direct or indirect cycle cannot produce a finite construction or preparation
 order; the current loaders do not provide a useful general cycle-resolution mechanism.
@@ -130,18 +140,18 @@ preparation, and artifact inspection.
 
 ## Host-provided bindings
 
-The containing application can supply named `Algorithm` bindings when it creates the serving runtime. Hotvect wraps
-each application object as an external runtime node and substitutes it by dependency name before constructing the
-declared artifact child. The parent must declare the dependency, but its artifact does not need to package a child
-definition for a name that the application binds; Hotvect neither reads nor inspects that absent child.
+The containing application can supply named `Algorithm` bindings when it creates the serving runtime. Composite
+algorithm, transformer and vectorizer factories receive these objects alongside their resolved algorithm dependencies,
+through `AlgorithmDependencies`. This applies to modern `create(...)` and published legacy factories alike.
 
-Application bindings are registrations for the complete runtime, not declarations attached to one root graph. Every
-root and canonical shared dependency graph can consume a matching registration. A graph that does not declare one of
-the registered names simply does not use it; registrations are not required to be reachable from every graph. Host
-bindings do not change the runtime identity of a shared algorithm.
+Host-only services such as a feature-store client do not need a `dependencies` entry or a packaged child definition.
+A factory can request the client for ONLINE input and use request-embedded data for OFFLINE input. Declaring a
+host-only service as a packaged child would instead require offline preparation to resolve that nonexistent artifact.
 
-This allows an application to bind dependencies such as a feature-store adapter or an application-owned client without
-packaging that object inside the algorithm JAR.
+When a host binding matches a declared child, it satisfies that dependency directly; Hotvect does not load the
+child's artifact. Packaged private/shared children and EMS slots still require their normal graph declarations.
+Bindings are available to every root and shared dependency graph. Unused bindings do not need to be consumed and do
+not become part of a shared algorithm's runtime identity.
 
 A slot-backed dependency is selected by EMS and therefore cannot also have an application binding under the same
 dependency key. The runtime rejects that collision instead of choosing one source.
@@ -181,8 +191,8 @@ Current Hotvect supports:
 - whole offline jobs submitted to SageMaker.
 
 Private children receive parameter streams from their own algorithm namespace in their parent graph's selected
-parameter ZIP. An online static shared child instead receives the freshest matching ZIP selected during the current
-refresh, independently of its code provider; all parents in that generation use the one constructed instance.
+parameter ZIP. A shared child receives its independently selected artifact; all parents in that generation use the
+one constructed instance. Parents may record shared provenance, but cannot supply the child's parameter bytes.
 Parameterless graphs can omit ZIPs entirely.
 
 The architectural direction is to preserve the declared dependency graph as more implementations move to specialized

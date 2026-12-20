@@ -86,23 +86,31 @@ public class AlgorithmUtils {
         try (AlgorithmParameterSource parameterSource = AlgorithmParameterSource.open(parameterFile);
              InputStream metadata = parameterSource.readMetadata(algorithmId)) {
             JsonNode parsed = new ObjectMapper().readTree(metadata);
+            if (parsed.has("artifact_type") && !"snapshot".equals(parsed.get("artifact_type").textValue())) {
+                throw new IllegalArgumentException("Complete parameter loading requires a snapshot, not "
+                        + parsed.get("artifact_type") + ": " + parameterFile);
+            }
             AlgorithmId algorithmIdFromZip = new AlgorithmId(
                     checkNotNull(parsed.get("algorithm_name").asText(), "algorithm_name not found"),
                     checkNotNull(parsed.get("algorithm_version").asText(), "algorithm_version not found")
             );
+            String parameterId = checkNotNull(parsed.get("parameter_id").asText(), "parameter_id not found");
+            var trainingCutoffTime = Optional.ofNullable(parsed.get("training_cutoff_time"))
+                    .map(JsonNode::asText)
+                    .map(value -> ZonedDateTime.parse(value).toInstant());
+            if (trainingCutoffTime.isEmpty()) {
+                // Released v11 archives retain their IDs and may record a date-only anchor.
+                trainingCutoffTime = Optional.ofNullable(parsed.get("last_test_time"))
+                        .map(JsonNode::asText)
+                        .map(value -> value.length() == 10
+                                ? LocalDate.parse(value).atStartOfDay(ZoneOffset.UTC).toInstant()
+                                : ZonedDateTime.parse(value).toInstant());
+            }
             var ret = new AlgorithmParameterMetadata(
                     algorithmIdFromZip,
-                    checkNotNull(parsed.get("parameter_id").asText(), "parameter_id not found"),
+                    parameterId,
                     checkNotNull(ZonedDateTime.parse(parsed.get("ran_at").asText()).toInstant(), "ran_at not found"),
-                    Optional.ofNullable(parsed.get("last_test_time"))
-                            .map(JsonNode::asText)
-                            .map(dateTimeString -> {
-                                try {
-                                    return ZonedDateTime.parse(dateTimeString).toInstant();
-                                } catch (Exception e) {
-                                    return LocalDate.parse(dateTimeString).atStartOfDay(ZoneOffset.UTC).toInstant();
-                                }
-                            })
+                    trainingCutoffTime
             );
             if (strictAlgorithmVersionCheck){
                 checkState(

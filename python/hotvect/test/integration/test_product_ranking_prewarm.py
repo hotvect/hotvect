@@ -58,9 +58,9 @@ def test_product_ranking_graph_prewarm_uses_scorer_partition_cache(tmp_path) -> 
     planning_pipeline = AlgorithmPipeline(
         algorithm_pipeline_context=context,
         algorithm_definition=("example-product-search-topk", algorithm_definition_override),
-        last_test_time=last_test_days[0],
+        training_cutoff_time=last_test_days[0],
         evaluation_func=lambda _: {},
-        parameter_version="last_test_date_2000-01-05",
+        parameter_version="training_cutoff_time_20000105T000000Z-test",
         execute_performance_test=False,
         encode_test_data=False,
         execute_audit=False,
@@ -85,7 +85,7 @@ def test_product_ranking_graph_prewarm_uses_scorer_partition_cache(tmp_path) -> 
         output_base_dir=str(tmp_path / "output"),
         hyperparameter_base_dir=str(tmp_path / "hyperparameters"),
         evaluation_function=lambda _: {},
-        last_test_time=last_test_days[0],
+        training_cutoff_time=last_test_days[0],
         number_of_runs=len(last_test_days),
         auto_attach_data_default_s3_base="s3://example-bucket/example-data",
         prewarm_encode_cache=True,
@@ -117,7 +117,7 @@ def test_product_ranking_graph_prewarm_uses_scorer_partition_cache(tmp_path) -> 
     executors = []
 
     class RecordingExecutor:
-        def __init__(self, *, algorithm_pipeline, training_job_definition, role_arn_to_assume) -> None:
+        def __init__(self, *, algorithm_pipeline, training_job_definition, session) -> None:
             self.algorithm_pipeline = algorithm_pipeline
             self.training_job_definition = training_job_definition
             self.training_job_name = training_job_definition["TrainingJobName"]
@@ -209,9 +209,9 @@ def test_product_ranking_prewarm_then_lifecycle_uses_real_cached_catboost_artifa
     prewarm_pipeline = AlgorithmPipeline(
         algorithm_pipeline_context=context,
         algorithm_definition=("example-product-search-topk", algorithm_definition_override),
-        last_test_time=last_test_day,
+        training_cutoff_time=last_test_day,
         evaluation_func=standard_evaluation,
-        parameter_version="product-prewarm",
+        parameter_version="training_cutoff_time_20000103T000000Z-product-prewarm",
         execute_performance_test=False,
         encode_test_data=False,
         execute_audit=False,
@@ -240,9 +240,9 @@ def test_product_ranking_prewarm_then_lifecycle_uses_real_cached_catboost_artifa
     lifecycle_pipeline = AlgorithmPipeline(
         algorithm_pipeline_context=context,
         algorithm_definition=("example-product-search-topk", algorithm_definition_override),
-        last_test_time=last_test_day,
+        training_cutoff_time=last_test_day,
         evaluation_func=standard_evaluation,
-        parameter_version="product-lifecycle",
+        parameter_version="training_cutoff_time_20000103T000000Z-product-lifecycle",
         execute_performance_test=False,
         encode_test_data=False,
         execute_audit=False,
@@ -291,8 +291,8 @@ def test_product_ranking_prewarm_then_lifecycle_uses_real_cached_catboost_artifa
         f"product-search-2000-01-03-{index:03d}" for index in range(12)
     ]
     for row in prediction_rows:
+        assert row["eligible_count"] == 12
         assert row["additional_properties"] == {
-            "catalog_size": 12,
             "retrieved_candidates": 8,
             "retrieval_policy": "lexical-title-category-v1",
         }

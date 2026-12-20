@@ -13,6 +13,9 @@ quick:
 	cd ../ && mvn clean install -Dmaven.test.skip=true -Dmaven.javadoc.skip=true && cd ./python
 	uv run scripts/copy_jar.py
 
+ems-contract-check:
+	uv run scripts/generate_ems_contract.py --check
+
 docs-build:
 	bash scripts/docs.sh build
 

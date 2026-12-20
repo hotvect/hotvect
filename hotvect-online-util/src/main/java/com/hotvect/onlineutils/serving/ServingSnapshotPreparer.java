@@ -1,11 +1,14 @@
 package com.hotvect.onlineutils.serving;
 
 import com.hotvect.api.algodefinition.AlgorithmDefinition;
+import com.hotvect.api.algodefinition.AlgorithmId;
 import com.hotvect.api.algodefinition.AlgorithmInstance;
 import com.hotvect.api.execution.ExecutionContext;
 import com.hotvect.onlineutils.experimentmanagement.ExperimentManagementStateSource;
+import com.hotvect.onlineutils.experimentmanagement.SlotNotFoundException;
 import com.hotvect.onlineutils.experimentmanagement.experimentation.EmsAlgorithmDefinitionValidator;
 import com.hotvect.onlineutils.experimentmanagement.models.AlgorithmMetadata;
+import com.hotvect.onlineutils.experimentmanagement.models.ParameterRevision;
 import com.hotvect.onlineutils.experimentmanagement.models.Slot;
 import com.hotvect.onlineutils.experimentmanagement.models.Variant;
 import com.hotvect.onlineutils.experimentmanagement.variantassignment.VariantAssigner;
@@ -32,12 +35,14 @@ final class ServingSnapshotPreparer {
     private final AlgorithmRepository algorithmRepository;
     private final ExperimentManagementStateSource stateSource;
     private final RootAlgorithmValidator rootAlgorithmValidator;
+    private final OfflineRoot offlineRoot;
 
     ServingSnapshotPreparer(
             Set<String> rootSlots,
             AlgorithmRepository algorithmRepository,
             ExperimentManagementStateSource stateSource,
-            RootAlgorithmValidator rootAlgorithmValidator) {
+            RootAlgorithmValidator rootAlgorithmValidator,
+            OfflineRoot offlineRoot) {
         TreeSet<String> resolvedRootSlots = new TreeSet<>();
         for (String rootSlot : Objects.requireNonNull(rootSlots, "rootSlots must not be null")) {
             if (rootSlot == null || rootSlot.isBlank()) {
@@ -56,6 +61,7 @@ final class ServingSnapshotPreparer {
         this.rootAlgorithmValidator = Objects.requireNonNull(
                 rootAlgorithmValidator,
                 "rootAlgorithmValidator must not be null");
+        this.offlineRoot = offlineRoot;
     }
 
     ServingSnapshot prepareSnapshot(ExecutionContext executionContext) throws Exception {
@@ -68,6 +74,12 @@ final class ServingSnapshotPreparer {
             for (String rootSlotName : rootSlots) {
                 loadSlot(rootSlotName, preparation, new LinkedHashSet<>());
             }
+            Set<AlgorithmId> resolvedShared = new LinkedHashSet<>();
+            for (var inspection : List.copyOf(preparation.inspections.values())) {
+                for (var shared : inspection.sharedDependencies()) {
+                    loadShared(shared, preparation, resolvedShared, new LinkedHashSet<>());
+                }
+            }
             return preparation;
         } catch (Exception | Error failure) {
             Closeables.closeAfterFailure(failure, preparation);
@@ -75,12 +87,35 @@ final class ServingSnapshotPreparer {
         }
     }
 
+    private void loadShared(
+            AlgorithmId id,
+            Preparation preparation,
+            Set<AlgorithmId> resolved,
+            Set<AlgorithmId> resolving) throws Exception {
+        if (resolved.contains(id)) {
+            return;
+        }
+        if (!resolving.add(id)) {
+            throw new IllegalArgumentException("Cyclic shared dependency: " + id);
+        }
+        var selection = stateSource.getAlgorithm(id);
+        AlgorithmMetadata metadata = selection.metadata();
+        preparation.parameterRevisions.put(id, selection.parameterRevisions());
+        var inspection = preparation.inspect(algorithmRepository, metadata, null);
+        EmsAlgorithmDefinitionValidator.validateDefinition(inspection.definition());
+        for (var dependency : inspection.sharedDependencies()) {
+            loadShared(dependency, preparation, resolved, resolving);
+        }
+        resolving.remove(id);
+        resolved.add(id);
+    }
+
     ServingSnapshot prepareInspected(Preparation preparation, ExecutionContext executionContext) throws Exception {
         Objects.requireNonNull(executionContext, "executionContext must not be null");
         ServingSnapshot snapshot = null;
         try (preparation;
                 AlgorithmRepository.SharedArtifactCatalog sharedArtifacts = algorithmRepository.sharedArtifactCatalog(
-                        preparation.inspections.values())) {
+                        preparation.inspections.values(), executionContext, stateSource, preparation.parameterRevisions)) {
             snapshot = prepareSnapshot(preparation, sharedArtifacts, executionContext);
         } catch (Exception | Error failure) {
             Closeables.closeAfterFailure(failure, snapshot);
@@ -177,43 +212,85 @@ final class ServingSnapshotPreparer {
         if (existing != null) {
             return existing;
         }
+        SlotNotFoundException missing = builder.missingSlots.get(slotName);
+        if (missing != null) {
+            throw missing;
+        }
         loadingSlots.add(slotName);
         try {
-            Slot slot = stateSource.getDefaultVariantAndActiveExperiments(slotName);
-            ServingSnapshot.SlotState loaded = inspectSlot(slot, rootSlots.contains(slotName), builder);
+            String project = ServingSlot.projectOf(slotName);
+            String emsSlotName = ServingSlot.slotNameOf(slotName);
+            Slot slot = stateSource.getDefaultVariantAndActiveExperiments(project, emsSlotName);
+            if (offlineRoot != null && rootSlots.contains(slotName)) {
+                // Training fixes the root; only dependency slots retain EMS assignment.
+                Variant original = slot.defaultVariant();
+                Variant bound = new Variant(original.variantId(), offlineRoot.metadata(),
+                        original.createdAt(), original.isControl(), true, original.shardAllocationRatio());
+                slot = new Slot(slot.slotSalt(), slot.totalNumberOfShards(), bound, List.of(), List.of());
+            }
+            ServingSnapshot.SlotState loaded = inspectSlot(project, slot, rootSlots.contains(slotName), builder);
             builder.slots.put(slotName, loaded);
             Set<String> dependencies = new TreeSet<>();
             loaded.variants().values().forEach(variant -> dependencies.addAll(loaded.requiredSlots(variant)));
+            Set<String> absent = new TreeSet<>();
             for (String dependencySlot : dependencies) {
-                loadSlot(dependencySlot, builder, loadingSlots);
+                try {
+                    loadSlot(dependencySlot, builder, loadingSlots);
+                } catch (SlotNotFoundException notFound) {
+                    // Only a missing dependency that every dependent declares optional is tolerated.
+                    if (!notFound.slotName().equals(dependencySlot) || loaded.isMandatory(dependencySlot)) {
+                        throw notFound;
+                    }
+                    builder.missingSlots.put(dependencySlot, notFound);
+                    absent.add(dependencySlot);
+                }
             }
-            return loaded;
+            if (absent.isEmpty()) {
+                return loaded;
+            }
+            ServingSnapshot.SlotState pruned = loaded.withoutSlots(absent);
+            builder.slots.put(slotName, pruned);
+            return pruned;
         } finally {
             loadingSlots.remove(slotName);
         }
     }
 
     private ServingSnapshot.SlotState inspectSlot(
+            String project,
             Slot slot,
             boolean routedRoot,
             Preparation builder) {
         Objects.requireNonNull(slot, "EMS slot payload must not be null");
         VariantAssigner variantAssigner = new VariantAssigner(slot);
         Map<AlgorithmMetadata, Set<String>> requiredSlots = new HashMap<>();
+        Set<String> mandatorySlots = new TreeSet<>();
         for (Variant variant : variantAssigner.variants().values()) {
             AlgorithmMetadata metadata = variant.algorithm();
             if (!requiredSlots.containsKey(metadata)) {
                 AlgorithmRepository.AlgorithmArtifactInspection inspection = builder.inspect(
                         algorithmRepository,
-                        metadata);
+                        metadata,
+                        routedRoot && offlineRoot != null ? offlineRoot.definition() : null);
                 AlgorithmDefinition definition = inspection.definition();
-                EmsAlgorithmDefinitionValidator.validateDefinition(definition);
-                requiredSlots.put(metadata, inspection.reachableSlotNames());
+                if (!routedRoot || offlineRoot == null) {
+                    EmsAlgorithmDefinitionValidator.validateDefinition(definition);
+                }
+                Set<String> dependencies = new TreeSet<>();
+                for (String dependencySlot : inspection.reachableSlotNames()) {
+                    String key = ServingSlot.qualify(project, dependencySlot);
+                    dependencies.add(key);
+                    if (!inspection.optionalSlotNames().contains(dependencySlot)) {
+                        mandatorySlots.add(key);
+                    }
+                }
+                requiredSlots.put(metadata, Set.copyOf(dependencies));
             }
         }
         return new ServingSnapshot.SlotState(
                 variantAssigner,
-                requiredSlots);
+                requiredSlots,
+                mandatorySlots);
     }
 
     private List<PreparationContext> enumerateSlot(
@@ -356,7 +433,7 @@ final class ServingSnapshotPreparer {
             AlgorithmRepository.CachedAlgorithmGraph dependency = Objects.requireNonNull(
                     context.preparedSlots().get(dependencySlot),
                     "Slot " + dependencySlot + " was not prepared before " + metadata.algorithmId());
-            slotBindings.put(dependencySlot, dependency);
+            slotBindings.put(ServingSlot.slotNameOf(dependencySlot), dependency);
         }
         AlgorithmRepository.CachedAlgorithmGraph graph = algorithmRepository.acquireComposedAlgorithm(
                 builder.inspection(metadata),
@@ -364,7 +441,9 @@ final class ServingSnapshotPreparer {
                 sharedArtifacts,
                 executionContext);
         try {
-            EmsAlgorithmDefinitionValidator.validateGraph(graph.runtimeId());
+            if (offlineRoot == null || !rootSlots.contains(slotName)) {
+                EmsAlgorithmDefinitionValidator.validateGraph(graph.runtimeId());
+            }
             if (rootSlots.contains(slotName)) {
                 rootAlgorithmValidator.validate(slotName, graph.instance());
             }
@@ -377,10 +456,12 @@ final class ServingSnapshotPreparer {
 
     static final class Preparation implements AutoCloseable {
         private final Map<String, ServingSnapshot.SlotState> slots = new LinkedHashMap<>();
+        private final Map<String, SlotNotFoundException> missingSlots = new HashMap<>();
         private final Map<String, Map<ServingCompositionKey, PreparedComposition>> roots =
                 new LinkedHashMap<>();
         private final Map<AlgorithmMetadata, AlgorithmRepository.AlgorithmArtifactInspection> inspections =
                 new LinkedHashMap<>();
+        private final Map<AlgorithmId, List<ParameterRevision>> parameterRevisions = new LinkedHashMap<>();
         private boolean rootsTransferred;
         private boolean closed;
 
@@ -398,12 +479,14 @@ final class ServingSnapshotPreparer {
 
         private AlgorithmRepository.AlgorithmArtifactInspection inspect(
                 AlgorithmRepository repository,
-                AlgorithmMetadata metadata) {
+                AlgorithmMetadata metadata,
+                AlgorithmDefinition effectiveDefinition) {
             AlgorithmRepository.AlgorithmArtifactInspection existing = inspections.get(metadata);
             if (existing != null) {
                 return existing;
             }
-            AlgorithmRepository.AlgorithmArtifactInspection inspection = repository.inspectAlgorithm(metadata);
+            AlgorithmRepository.AlgorithmArtifactInspection inspection =
+                    repository.inspectEffectiveAlgorithm(metadata, effectiveDefinition);
             inspections.put(metadata, inspection);
             return inspection;
         }

@@ -1,27 +1,13 @@
-import importlib.util
 import json
 import sys
-from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
 
 from hotvect.algorithm_definition_overrides import apply_algorithm_definition_override
-from hotvect.offline_task import DirectAlgorithmSource
-
-
-def _load_hv_module():
-    for parent in Path(__file__).resolve().parents:
-        candidate = parent / "bin" / "hv"
-        if candidate.exists():
-            loader = SourceFileLoader("hv_cli_sagemaker_eval", str(candidate))
-            spec = importlib.util.spec_from_loader(loader.name, loader)
-            assert spec is not None
-            module = importlib.util.module_from_spec(spec)
-            loader.exec_module(module)
-            return module
-    raise FileNotFoundError("Could not locate bin/hv relative to test file")
+from hotvect.cli import sagemaker as cli_sagemaker
+from hotvect.offline.task import DirectAlgorithmSource
 
 
 def _make_fake_algorithm_pipeline(base_definition, captured):
@@ -86,7 +72,6 @@ def _direct_source(tmp_path: Path) -> DirectAlgorithmSource:
 
 
 def test_submit_one_shot_sagemaker_job_supports_evaluate_without_parameter_zip(monkeypatch, tmp_path: Path):
-    hv = _load_hv_module()
     captured = {}
     base_definition = {
         "algorithm_name": "demo-algo",
@@ -127,18 +112,20 @@ def test_submit_one_shot_sagemaker_job_supports_evaluate_without_parameter_zip(m
         ),
     )
     monkeypatch.setitem(sys.modules, "hotvect.evaluation.evaluation", SimpleNamespace(standard_evaluation=object()))
-    monkeypatch.setitem(sys.modules, "hotvect.sagemaker", SimpleNamespace(OneShotSagemakerExecutor=FakeExecutor))
+    monkeypatch.setitem(
+        sys.modules, "hotvect.sagemaker.execution", SimpleNamespace(OneShotSagemakerExecutor=FakeExecutor)
+    )
     _install_fake_backtest_module(monkeypatch)
-    monkeypatch.setattr(hv, "resolve_template_path", lambda *_args, **_kwargs: SimpleNamespace(path=None))
-    monkeypatch.setattr(hv, "resolve_training_image", lambda **_kwargs: "registry.example/hotvect:10.49.0")
-    monkeypatch.setattr(hv, "build_one_shot_training_job_name", lambda **_kwargs: "eval-job")
+    monkeypatch.setattr(cli_sagemaker, "resolve_template_path", lambda *_args, **_kwargs: SimpleNamespace(path=None))
+    monkeypatch.setattr(cli_sagemaker, "resolve_training_image", lambda **_kwargs: "registry.example/hotvect:10.49.0")
+    monkeypatch.setattr(cli_sagemaker, "build_one_shot_training_job_name", lambda **_kwargs: "eval-job")
     monkeypatch.setattr(
-        hv,
+        cli_sagemaker,
         "build_one_shot_effective_algorithm_definition",
         lambda *_args, **_kwargs: base_definition,
     )
     monkeypatch.setattr(
-        hv,
+        cli_sagemaker,
         "build_training_job_definition",
         lambda **_kwargs: {
             "TrainingJobName": "eval-job",
@@ -170,7 +157,7 @@ def test_submit_one_shot_sagemaker_job_supports_evaluate_without_parameter_zip(m
         assume_role_arn=None,
     )
 
-    hv._submit_one_shot_sagemaker_job(
+    cli_sagemaker._submit_one_shot_sagemaker_job(
         task="evaluate", task_kind_short="eval", args=args, algorithm_source=_direct_source(tmp_path)
     )
 
@@ -183,7 +170,6 @@ def test_submit_one_shot_sagemaker_job_supports_evaluate_without_parameter_zip(m
 
 
 def test_submit_one_shot_sagemaker_job_uses_override_fragment_for_evaluate(monkeypatch, tmp_path: Path):
-    hv = _load_hv_module()
     captured = {}
     base_definition = {
         "algorithm_name": "demo-algo",
@@ -225,13 +211,15 @@ def test_submit_one_shot_sagemaker_job_uses_override_fragment_for_evaluate(monke
         ),
     )
     monkeypatch.setitem(sys.modules, "hotvect.evaluation.evaluation", SimpleNamespace(standard_evaluation=object()))
-    monkeypatch.setitem(sys.modules, "hotvect.sagemaker", SimpleNamespace(OneShotSagemakerExecutor=FakeExecutor))
+    monkeypatch.setitem(
+        sys.modules, "hotvect.sagemaker.execution", SimpleNamespace(OneShotSagemakerExecutor=FakeExecutor)
+    )
     _install_fake_backtest_module(monkeypatch)
-    monkeypatch.setattr(hv, "resolve_template_path", lambda *_args, **_kwargs: SimpleNamespace(path=None))
-    monkeypatch.setattr(hv, "resolve_training_image", lambda **_kwargs: "registry.example/hotvect:10.49.0")
-    monkeypatch.setattr(hv, "build_one_shot_training_job_name", lambda **_kwargs: "eval-job")
+    monkeypatch.setattr(cli_sagemaker, "resolve_template_path", lambda *_args, **_kwargs: SimpleNamespace(path=None))
+    monkeypatch.setattr(cli_sagemaker, "resolve_training_image", lambda **_kwargs: "registry.example/hotvect:10.49.0")
+    monkeypatch.setattr(cli_sagemaker, "build_one_shot_training_job_name", lambda **_kwargs: "eval-job")
     monkeypatch.setattr(
-        hv,
+        cli_sagemaker,
         "build_one_shot_effective_algorithm_definition",
         lambda *_args, **_kwargs: {
             **base_definition,
@@ -239,7 +227,7 @@ def test_submit_one_shot_sagemaker_job_uses_override_fragment_for_evaluate(monke
         },
     )
     monkeypatch.setattr(
-        hv,
+        cli_sagemaker,
         "build_training_job_definition",
         lambda **_kwargs: {
             "TrainingJobName": "eval-job",
@@ -271,7 +259,7 @@ def test_submit_one_shot_sagemaker_job_uses_override_fragment_for_evaluate(monke
         assume_role_arn=None,
     )
 
-    hv._submit_one_shot_sagemaker_job(
+    cli_sagemaker._submit_one_shot_sagemaker_job(
         task="evaluate", task_kind_short="eval", args=args, algorithm_source=_direct_source(tmp_path)
     )
 
@@ -280,7 +268,6 @@ def test_submit_one_shot_sagemaker_job_uses_override_fragment_for_evaluate(monke
 
 
 def test_submit_one_shot_sagemaker_job_applies_algorithm_job_overrides(monkeypatch, tmp_path: Path):
-    hv = _load_hv_module()
     captured = {}
     base_definition = {
         "algorithm_name": "demo-algo",
@@ -329,18 +316,20 @@ def test_submit_one_shot_sagemaker_job_applies_algorithm_job_overrides(monkeypat
         ),
     )
     monkeypatch.setitem(sys.modules, "hotvect.evaluation.evaluation", SimpleNamespace(standard_evaluation=object()))
-    monkeypatch.setitem(sys.modules, "hotvect.sagemaker", SimpleNamespace(OneShotSagemakerExecutor=FakeExecutor))
+    monkeypatch.setitem(
+        sys.modules, "hotvect.sagemaker.execution", SimpleNamespace(OneShotSagemakerExecutor=FakeExecutor)
+    )
     _install_fake_backtest_module(monkeypatch)
-    monkeypatch.setattr(hv, "resolve_template_path", lambda *_args, **_kwargs: SimpleNamespace(path=None))
-    monkeypatch.setattr(hv, "resolve_training_image", lambda **_kwargs: "registry.example/hotvect:10.49.0")
-    monkeypatch.setattr(hv, "build_one_shot_training_job_name", lambda **_kwargs: "eval-job")
+    monkeypatch.setattr(cli_sagemaker, "resolve_template_path", lambda *_args, **_kwargs: SimpleNamespace(path=None))
+    monkeypatch.setattr(cli_sagemaker, "resolve_training_image", lambda **_kwargs: "registry.example/hotvect:10.49.0")
+    monkeypatch.setattr(cli_sagemaker, "build_one_shot_training_job_name", lambda **_kwargs: "eval-job")
     monkeypatch.setattr(
-        hv,
+        cli_sagemaker,
         "build_one_shot_effective_algorithm_definition",
         lambda *_args, **_kwargs: base_definition,
     )
     monkeypatch.setattr(
-        hv,
+        cli_sagemaker,
         "build_training_job_definition",
         lambda **_kwargs: {
             "TrainingJobName": "eval-job",
@@ -377,7 +366,7 @@ def test_submit_one_shot_sagemaker_job_applies_algorithm_job_overrides(monkeypat
         assume_role_arn=None,
     )
 
-    hv._submit_one_shot_sagemaker_job(
+    cli_sagemaker._submit_one_shot_sagemaker_job(
         task="evaluate", task_kind_short="eval", args=args, algorithm_source=_direct_source(tmp_path)
     )
 
@@ -389,8 +378,100 @@ def test_submit_one_shot_sagemaker_job_applies_algorithm_job_overrides(monkeypat
     assert captured["ran"] is True
 
 
+def test_declared_evaluate_stages_project_and_runs_on_saved_predictions(monkeypatch, tmp_path: Path):
+    import argparse
+    import shutil
+    from unittest.mock import Mock
+
+    import boto3
+
+    from hotvect.cli.offline import EvaluateCommand
+    from hotvect.evaluation.conversion import evaluation_metric_values
+    from hotvect.sagemaker.tasks import run_one_shot_from_sagemaker_env
+    from hotvect.test.unit.test_algorithm_python_project import EXAMPLE, pipeline
+
+    monkeypatch.setenv("UV_CACHE_DIR", str(tmp_path / "uv-cache"))
+    monkeypatch.setenv("UV_OFFLINE", "1")
+    local_project = tmp_path / "evaluator"
+    shutil.copytree(EXAMPLE, local_project)
+    config = {
+        "include_defaults": False,
+        "metrics": {"mean_score": {"enabled": True}},
+        "projects": {"shop": str(local_project)},
+        "functions": [{"project": "shop", "function": "evaluation/custom_metrics.py:sum_reward"}],
+    }
+    p = pipeline(tmp_path, config, include_project=False)
+    expected = p.evaluate(True)
+    # The worker can access only uploaded artifacts and its input channel.
+    objects = {}
+
+    def upload_file(Bucket, Key, Filename):
+        objects[f"s3://{Bucket}/{Key}"] = Path(Filename).read_bytes()
+
+    def download_file(Bucket, Key, Filename):
+        Path(Filename).write_bytes(objects[f"s3://{Bucket}/{Key}"])
+
+    s3 = SimpleNamespace(upload_file=upload_file, download_file=download_file)
+    sagemaker = Mock()
+    clients = {"s3": s3, "sagemaker": sagemaker}
+    monkeypatch.setattr(boto3, "Session", lambda **_: SimpleNamespace(client=clients.__getitem__))
+    monkeypatch.setattr(boto3, "client", clients.__getitem__)
+
+    monkeypatch.setattr(cli_sagemaker, "resolve_template_path", lambda *_args: SimpleNamespace(path=None))
+    cmd = EvaluateCommand()
+    parser = argparse.ArgumentParser()
+    cmd.add_arguments(parser)
+    args = parser.parse_args(
+        [
+            "--sagemaker",
+            "--algorithm-jar",
+            str(p.algorithm_jar_path()),
+            "--algorithm-name",
+            "test-algo",
+            "--sagemaker-job-prefix",
+            "test-eval",
+            "--source-s3-uri",
+            "s3://bucket/predictions",
+            "--s3-output-base",
+            "s3://bucket/out",
+            "--instance-type",
+            "ml.m5.large",
+            "--role-arn",
+            "arn:aws:iam::123456789012:role/TestRole",
+            "--training-image",
+            "registry.example/hotvect:11.6.0",
+        ]
+    )
+    for unsupported in ("11.5.0", "12.1.0"):
+        with pytest.raises(ValueError, match="Algorithm-declared evaluation requires"):
+            cmd.execute(
+                argparse.Namespace(**(vars(args) | {"training_image": f"registry.example/hotvect:{unsupported}"}))
+            )
+        sagemaker.create_training_job.assert_not_called()
+        assert not objects
+    cmd.execute(args)
+    hp = sagemaker.create_training_job.call_args.kwargs["HyperParameters"]
+    assert "s3_uri_parameter_zip" not in hp
+    local_project.rename(tmp_path / "unavailable-project")
+    Path(p.algorithm_jar_path()).rename(tmp_path / "unavailable.jar")
+    shutil.copytree(p.test_result_file_path(), tmp_path / "input/data/source")
+    output = tmp_path / "output"
+    output.mkdir()
+    env = SimpleNamespace(hyperparameters=hp, input_dir=tmp_path / "input", output_data_dir=output, output_dir=output)
+    monkeypatch.setitem(sys.modules, "sagemaker_training.environment", SimpleNamespace(Environment=lambda: env))
+
+    run_one_shot_from_sagemaker_env()
+    uri = json.loads(hp["hotvect_task_output"])["s3_uri"]
+    actual = json.loads(objects[f"{uri}/evaluation.json"])
+    assert actual["sum_reward"] == {"value": 30}
+    assert evaluation_metric_values(actual) == evaluation_metric_values(expected)
+    assert actual["evaluation_policy"]["definition_sha256"] == expected["evaluation_policy"]["definition_sha256"]
+    assert actual["python_projects"]["shop"]["source"]["url"].startswith("s3://")
+    assert json.loads(objects[hp["s3_uri_result_file"]])["task"] == "evaluate"
+
+
 def test_run_task_evaluate_writes_evaluation_output(monkeypatch, tmp_path: Path):
-    import hotvect.sagemaker_tasks as st
+    import hotvect.sagemaker.tasks as st
     from hotvect.evaluation import evaluation
 
     source_dir = tmp_path / "source"
@@ -434,7 +515,7 @@ def test_run_task_evaluate_writes_evaluation_output(monkeypatch, tmp_path: Path)
 
 
 def test_run_task_evaluate_accepts_root_level_part_files_with_control_sidecar(monkeypatch, tmp_path: Path):
-    import hotvect.sagemaker_tasks as st
+    import hotvect.sagemaker.tasks as st
     from hotvect.evaluation import evaluation
 
     source_dir = tmp_path / "source"
@@ -472,7 +553,7 @@ def test_run_task_evaluate_accepts_root_level_part_files_with_control_sidecar(mo
 
 
 def test_run_task_evaluate_accepts_predict_task_root_with_out_prediction(monkeypatch, tmp_path: Path):
-    import hotvect.sagemaker_tasks as st
+    import hotvect.sagemaker.tasks as st
     from hotvect.evaluation import evaluation
 
     source_dir = tmp_path / "source"
@@ -511,7 +592,7 @@ def test_run_task_evaluate_accepts_predict_task_root_with_out_prediction(monkeyp
 
 
 def test_run_task_evaluate_rejects_multiple_root_level_non_part_prediction_files(tmp_path: Path):
-    import hotvect.sagemaker_tasks as st
+    import hotvect.sagemaker.tasks as st
 
     source_dir = tmp_path / "source"
     metadata_dir = tmp_path / "meta"
@@ -539,7 +620,7 @@ def test_run_task_evaluate_rejects_multiple_root_level_non_part_prediction_files
 
 
 def test_upload_single_public_output_writes_predict_parts_at_public_prefix(monkeypatch, tmp_path: Path):
-    import hotvect.sagemaker_tasks as st
+    import hotvect.sagemaker.tasks as st
 
     output_dir = tmp_path / "out"
     prediction_dir = output_dir / "prediction"
@@ -575,7 +656,7 @@ def test_upload_single_public_output_writes_predict_parts_at_public_prefix(monke
 
 
 def test_run_task_evaluate_accepts_single_prediction_file_in_source_channel(monkeypatch, tmp_path: Path):
-    import hotvect.sagemaker_tasks as st
+    import hotvect.sagemaker.tasks as st
     from hotvect.evaluation import evaluation
 
     source_dir = tmp_path / "source"
@@ -613,7 +694,7 @@ def test_run_task_evaluate_accepts_single_prediction_file_in_source_channel(monk
 
 
 def test_run_task_evaluate_accepts_single_prediction_file_with_underscore_sidecar(monkeypatch, tmp_path: Path):
-    import hotvect.sagemaker_tasks as st
+    import hotvect.sagemaker.tasks as st
     from hotvect.evaluation import evaluation
 
     source_dir = tmp_path / "source"
@@ -652,7 +733,7 @@ def test_run_task_evaluate_accepts_single_prediction_file_with_underscore_sideca
 
 
 def test_run_task_evaluate_rejects_underscore_metadata_without_prediction(tmp_path: Path):
-    import hotvect.sagemaker_tasks as st
+    import hotvect.sagemaker.tasks as st
 
     source_dir = tmp_path / "source"
     metadata_dir = tmp_path / "meta"
@@ -679,7 +760,7 @@ def test_run_task_evaluate_rejects_underscore_metadata_without_prediction(tmp_pa
 
 
 def test_run_one_shot_from_sagemaker_env_supports_evaluate_without_parameter_zip(monkeypatch, tmp_path: Path):
-    import hotvect.sagemaker_tasks as st
+    import hotvect.sagemaker.tasks as st
 
     captured = {}
     downloads = []
@@ -727,7 +808,7 @@ def test_run_one_shot_from_sagemaker_env_supports_evaluate_without_parameter_zip
 
 
 def test_run_one_shot_from_sagemaker_env_does_not_use_predict_parameter_output_as_input(monkeypatch, tmp_path: Path):
-    import hotvect.sagemaker_tasks as st
+    import hotvect.sagemaker.tasks as st
 
     captured = {}
     downloads = []
@@ -782,7 +863,7 @@ def test_run_one_shot_from_sagemaker_env_does_not_use_predict_parameter_output_a
 
 
 def test_run_one_shot_from_sagemaker_env_skips_legacy_output_upload_for_parallel_worker(monkeypatch, tmp_path: Path):
-    import hotvect.sagemaker_tasks as st
+    import hotvect.sagemaker.tasks as st
 
     captured = {"directory_uploads": []}
 
@@ -841,7 +922,7 @@ def test_run_one_shot_from_sagemaker_env_skips_legacy_output_upload_for_parallel
 def test_run_one_shot_from_sagemaker_env_skips_public_output_upload_for_skipped_parallel_worker(
     monkeypatch, tmp_path: Path
 ):
-    import hotvect.sagemaker_tasks as st
+    import hotvect.sagemaker.tasks as st
 
     captured = {"directory_uploads": [], "file_uploads": []}
 
@@ -905,7 +986,7 @@ def test_run_one_shot_from_sagemaker_env_skips_public_output_upload_for_skipped_
 
 
 def test_run_one_shot_from_sagemaker_env_requires_hotvect_task_output(monkeypatch, tmp_path: Path):
-    import hotvect.sagemaker_tasks as st
+    import hotvect.sagemaker.tasks as st
 
     class FakeEnvironment:
         def __init__(self):
@@ -932,7 +1013,7 @@ def test_run_one_shot_from_sagemaker_env_requires_hotvect_task_output(monkeypatc
 
 
 def test_run_one_shot_from_sagemaker_env_requires_offline_source_manifest(monkeypatch, tmp_path: Path):
-    import hotvect.sagemaker_tasks as st
+    import hotvect.sagemaker.tasks as st
 
     class FakeEnvironment:
         def __init__(self):

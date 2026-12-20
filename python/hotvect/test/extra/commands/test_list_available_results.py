@@ -19,11 +19,46 @@ class TestListAvailableResultsCommand(unittest.TestCase):
     def setUp(self) -> None:
         self.command = ListAvailableResultsCommand()
 
+    def test_mixed_date_and_cutoff_directories_validate_utc_test_dates(self):
+        examples = (
+            ("last_test_date_2000-01-10", "2000-01-10", False),
+            ("training_cutoff_time_20000111T234500Z", "2000-01-12T01:45:00+02:00", False),
+            ("training_cutoff_time_20000112T000000Z", "2000-01-13T00:00:00Z", True),
+            ("training_cutoff_time_20000113T000000Z", "2000-01-13T00:00:00", True),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            for directory, test_time, _ in examples:
+                _write_result_json(
+                    Path(td) / "algo@1.0.0" / directory / "result.json",
+                    {
+                        "algorithm_id": "algo@1.0.0",
+                        "test_data_time": test_time,
+                        "evaluate": {"roc_auc": 0.8},
+                    },
+                )
+            args = MagicMock()
+            args.meta_dir = td
+            args.from_date = None
+            args.to_date = None
+            args.algorithm_name = ""
+            args.algorithm_name_regex = ""
+            args.algorithm_version_regex = ""
+            args.output = None
+            with patch("builtins.print") as mock_print:
+                self.command.execute(args)
+            runs = {Path(run["run_dir"]).name: run for run in json.loads(mock_print.call_args[0][0])["runs"]}
+            self.assertEqual(len(runs), len(examples))
+            for directory, test_time, has_errors in examples:
+                with self.subTest(directory=directory):
+                    self.assertEqual(runs[directory]["test_data_time"], test_time)
+                    self.assertEqual(bool(runs[directory]["errors"]), has_errors)
+            self.assertEqual(runs["training_cutoff_time_20000111T234500Z"]["test_date"], "2000-01-11")
+
     def test_lists_runs_and_content_statuses(self):
         algo_a = "algo@1.0.0"
         algo_b = "algo@2.0.0"
-        day1 = date(2026, 1, 10).isoformat()
-        day2 = (date(2026, 1, 10) + timedelta(days=1)).isoformat()
+        day1 = date(2000, 1, 10).isoformat()
+        day2 = (date(2000, 1, 10) + timedelta(days=1)).isoformat()
 
         with tempfile.TemporaryDirectory() as td:
             meta_dir = Path(td)
@@ -42,7 +77,7 @@ class TestListAvailableResultsCommand(unittest.TestCase):
             )
 
             # algo_a/day2: invalid json
-            bad_path = meta_dir / algo_a / f"last_test_date_{day2}" / "result.json"
+            bad_path = meta_dir / algo_a / "training_cutoff_time_20000111T234500Z" / "result.json"
             bad_path.parent.mkdir(parents=True, exist_ok=True)
             bad_path.write_text("{not json")
 
@@ -81,7 +116,7 @@ class TestListAvailableResultsCommand(unittest.TestCase):
 
     def test_meta_dir_defaults_from_config(self):
         algo = "algo@1.0.0"
-        day1 = date(2026, 1, 10).isoformat()
+        day1 = date(2000, 1, 10).isoformat()
 
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
@@ -133,8 +168,8 @@ class TestListAvailableResultsCommand(unittest.TestCase):
 
     def test_optional_date_filter(self):
         algo = "algo@1.0.0"
-        day1 = date(2026, 1, 10).isoformat()
-        day2 = (date(2026, 1, 10) + timedelta(days=1)).isoformat()
+        day1 = date(2000, 1, 10).isoformat()
+        day2 = (date(2000, 1, 10) + timedelta(days=1)).isoformat()
 
         with tempfile.TemporaryDirectory() as td:
             meta_dir = Path(td)
@@ -219,7 +254,7 @@ class TestListAvailableResultsCommand(unittest.TestCase):
     def test_optional_algorithm_name_filter(self):
         algo_a = "algo@1.0.0"
         other = "other@1.0.0"
-        day1 = date(2026, 1, 10).isoformat()
+        day1 = date(2000, 1, 10).isoformat()
 
         with tempfile.TemporaryDirectory() as td:
             meta_dir = Path(td)
@@ -264,7 +299,7 @@ class TestListAvailableResultsCommand(unittest.TestCase):
         algo_a = "algo@1.0.0"
         algo_b = "algo@2.0.0"
         other = "other@1.0.0"
-        day1 = date(2026, 1, 10).isoformat()
+        day1 = date(2000, 1, 10).isoformat()
 
         with tempfile.TemporaryDirectory() as td:
             meta_dir = Path(td)

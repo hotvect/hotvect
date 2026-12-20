@@ -19,6 +19,11 @@ Use `hv metrics compare-quality` for a fast central-value comparison. Use a metr
 provenance, confidence intervals, and the evaluation/benchmark contract. Do not make a system-performance claim from a
 plot that warns about mixed benchmark specifications.
 
+With `--output-base-dir`, `compare-quality` and `compare-system` pair runs by their exact UTC
+`test_data_time` before calculating daily means. Date-only historical anchors mean midnight UTC;
+equivalent timezone offsets identify the same instant. Unmatched cutoffs are excluded, and the
+comparison fails when no cutoff is shared. The output lists `cutoffs_used` alongside `dates_used`.
+
 ## Prediction input contract
 
 The evaluator reads ranking prediction JSONL. Each nonempty row needs a `result` array whose entries provide numeric
@@ -29,8 +34,81 @@ Ranking prediction rows stay in request-action order, so the evaluator uses each
 position. See [Ranking and prediction contracts](../ranking-and-prediction-contracts/index.md) for the full schema and
 metadata precedence.
 
-Rows with an empty `result` are counted in evaluation metadata but skipped for metric calculation. If every result is
-empty, the output contains a `skipped` explanation instead of fabricated quality values.
+Multi-themed predictions contain one ranked list per theme in `themes[].result`. Reward application
+fills each returned action's `reward`. To evaluate those lists, select a custom metric with
+`evaluation.include_defaults` set to `false` and read the full requests with
+`PredictionReader.iter_records()`. The metric defines how themes contribute to each request's score.
+
+The default metrics skip empty results. Enable `mean_reward_at_24` under `evaluation.metrics` to include every
+request in a reward measure. It sums rewards for the first 24 actions in rank order, divides by 24, then averages
+over requests. A short list contributes zero for each unfilled position. An empty list contributes zero for the
+request. A reward-only policy needs `rank` and `reward` on returned actions. Other cutoffs work the same way.
+Set `evaluation.default_arguments.mean_reward_ks` to enable several cutoffs.
+
+## Generate and reuse outcomes
+
+An evaluation can select a versioned outcome generator and a compatible reward mapping independently of the
+prediction algorithm. The generator definition names an `outcome_generator_factory_classname`. Its
+`OutcomeGeneratorFactory<REQ, OUTCOME>` supplies an `OutcomeSchema<OUTCOME>` and can provide a
+`RequestDecoder<REQ>`. The default decoder path uses the generator definition's `decoder_factory_classname`
+and extracts the request from each decoded example. Declare shared feature-state dependencies on the
+generator to access historical evidence through `forRequest(request)`.
+
+Each input item contains a decoded request and the sorted, distinct `actionIds` for which the generator needs
+to write outcomes. Use the sink to write one typed value per requested pair. The outcome can depend on the
+request, the action, and evidence for the request's revision. Stable, globally unique example IDs join the raw
+test data to predictions. A prediction algorithm can package its own public
+`RewardFunctionFactory<OUTCOME>` implementation in its algorithm JAR. Use `--domain-model-jar`
+for types shared by the predictor and generator, such as an outcome record or a feature-state interface.
+
+For example, a search generator can emit a Java record containing both the relevance assessment and its
+explanation. Its schema describes how to write and read that record.
+
+```java
+record Assessment(int relevance, String explanation) {}
+
+public OutcomeSchema<Assessment> schema() {
+    return OutcomeSchema.<Assessment>builder()
+            .intField("relevance", false, Assessment::relevance)
+            .stringField("explanation", true, Assessment::explanation)
+            .build(row -> new Assessment(row.getInt("relevance"), row.getString("explanation")));
+}
+```
+
+A graded reward can use `Assessment::relevance`. A binary reward can apply a threshold to the same stored field.
+
+With saved predictions, first generate the typed outcome file. A fixed composition selects the generator
+version and its dependencies. Then join those outcomes to the predictions and apply the selected reward.
+
+```bash
+hv algorithm generate-outcome --composition generator.json --domain-model-jar domain.jar \
+  --source-path test-data --predictions prediction --outcomes run-1.parquet
+
+hv algorithm apply-reward --composition generator.json --domain-model-jar domain.jar \
+  --reward-jar predictor.jar --reward-function example.GainFactory \
+  --predictions prediction --outcomes run-1.parquet --dest-path scored-1
+```
+
+The destination is a new directory of prediction shards with `reward` on each returned action. Run
+`apply-reward` again with another factory and destination to score the same outcomes. It reads the schema
+from the generator's JAR and needs no original requests or replay state. Omit `--reward-jar` when the
+generator's JAR contains the selected reward factory. Generation accepts
+`.parquet`, `.tfrecord` and `.tfrecords` file suffixes. Both formats preserve nullable fields, empty lists and
+double precision. In TFRecord, each record is a TensorFlow Example. Doubles use their round-trippable decimal
+representation in a bytes list.
+
+When a prediction input already contains logged outcomes, `predict` can apply the algorithm's declared
+reward function directly. Those predictions are ready for `evaluate`.
+
+For `hv algorithm train` or `hv algorithm backtest`, pass `--outcome-composition generator.json` and
+`--reward-function example.GainFactory` together. Evaluation generates outcomes for the run's predictions,
+applies the reward, then computes the usual metrics. It loads the selected factory from the prediction
+algorithm's JAR when present, or from the generator's classpath otherwise. Use `--outcome-format tfrecord`
+to select TFRecord. In `result.json`, `evaluate.evaluation_policy.outcome_generation` records the generator
+version and reward factory. `evaluate.outcome_artifacts` gives the saved file and scored prediction paths.
+Local runs keep these under `<output-base>/outcome-evaluation`, including after a repeat of the same test date.
+For SageMaker runs, the artifact paths in the uploaded result are relative to the job's `output.tar.gz`.
+Cross-run lookup is available through the optional Spark Delta runner documented in the hotvect-spark module.
 
 ## Standard metric set
 
@@ -65,7 +143,8 @@ The defaults can be changed through evaluation-function arguments:
 ```
 
 ROC AUC and PR AUC require a meaningful binary-label population. A dataset with only one reward class cannot support
-the same discrimination claim as a dataset containing both positive and nonpositive actions.
+the same discrimination claim as a dataset containing both positive and nonpositive actions. Standard evaluation
+omits those two metrics for a one-class population.
 
 ## Quality metric shape
 
@@ -212,3 +291,9 @@ other benchmark settings.
 - [Reliable performance benchmarking](../../guides/performance-benchmarking/index.md) defines a defensible system-performance comparison.
 - [Online/offline parity gaps](../../guides/online-offline-parity/index.md) explains how to validate a missing or divergent online dimension.
 - [CLI reference](../cli/index.md) lists the full `hv metrics` surface.
+
+## Algorithm-owned metrics
+
+An algorithm can declare Python functions in its JAR to add or replace metrics, or disable
+individual built-ins before computation. See [Algorithm-owned Python projects](../../guides/algorithm-python-project/index.md)
+for packaging, dependency locking, and the `evaluation` configuration.

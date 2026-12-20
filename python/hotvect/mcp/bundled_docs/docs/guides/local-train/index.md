@@ -38,7 +38,7 @@ hv algorithm train \
   --algorithm-jar /path/to/algorithm.jar \
   --data-base-dir /path/to/data \
   --output-base-dir /path/to/output \
-  --last-test-time <test-date> \
+  --training-cutoff-time <timestamp> \
   --target parameters
 ```
 
@@ -62,7 +62,7 @@ hv algorithm train \
   --algorithm-jar /path/to/algorithm.jar \
   --data-base-dir /path/to/data \
   --output-base-dir /path/to/output \
-  --last-test-time <test-date> \
+  --training-cutoff-time <timestamp> \
   --target parameters \
   --algorithm-override /path/to/override.json
 ```

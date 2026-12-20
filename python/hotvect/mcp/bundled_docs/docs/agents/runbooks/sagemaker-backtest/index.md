@@ -29,7 +29,7 @@ Use a template for a repeatable job definition. Template-free mode additionally 
 
 - `ALGO_REPO_URL`: git URL or local path to algorithm repo
 - `GIT_REF`: branch/tag/commit
-- `LAST_TEST_TIME`: `YYYY-MM-DD`
+- `TRAINING_CUTOFF_TIME`: `YYYY-MM-DDTHH:MM:SSZ`
 - `OUTPUT_BASE_DIR`: local destination (used for bookkeeping; SageMaker artifacts live in S3)
 - `SCRATCH_DIR`: local build dir (used to build and upload jars/defs)
 - `SAGEMAKER_CONFIG`: path to job template JSON
@@ -45,7 +45,7 @@ hv algorithm backtest \
   --algo-repo-url "$ALGO_REPO_URL" \
   --output-base-dir "$OUTPUT_BASE_DIR" \
   --scratch-dir "$SCRATCH_DIR" \
-  --last-test-time "$LAST_TEST_TIME" \
+  --training-cutoff-time "$TRAINING_CUTOFF_TIME" \
   --sagemaker \
   --sagemaker-job-prefix "$SAGEMAKER_JOB_PREFIX" \
   --sagemaker-config "$SAGEMAKER_CONFIG" \

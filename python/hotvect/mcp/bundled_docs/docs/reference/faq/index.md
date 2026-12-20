@@ -50,15 +50,16 @@ or piped to `jq`.
 
 ### Which training dates are required?
 
-For `number_of_training_days = N`:
+For legacy daily fields, `number_of_training_days = N` uses the UTC date of the cutoff:
 
 ```text
-end   = last_test_time - training_lag_days
+end   = training_cutoff_time.date() - training_lag_days
 start = end - (N - 1 days)
 ```
 
-The inclusive range from `start` through `end` contains `N` partitions. Use the resolved dependency plan rather than
-reimplementing this calculation in automation.
+The inclusive range from `start` through `end` contains `N` partitions. Committed v12 training sources instead read
+`[C - lag - window, C - lag)`; held-out tests read `[C, C + window)` with zero lag. Port a daily training lag L >= 1 to
+source lag L - 1 days. Use the resolved dependency plan rather than reimplementing these calculations in automation.
 
 ### Why does a sampled download not produce a trustworthy quality result?
 
@@ -132,7 +133,7 @@ See [Reuse existing outputs](../../guides/reuse-outputs/index.md) and [Caching](
 ### Why did a cache not hit?
 
 Check the effective definition and logs. Run-level cache keys include the algorithm cache key and `parameter_version`,
-which defaults to `last_test_date_YYYY-MM-DD`. A changed date, version scope, hyperparameter version, or cache mode can
+which defaults to `training_cutoff_time_YYYYMMDDTHHMMSSZ`. A changed date, version scope, hyperparameter version, or cache mode can
 select a different entry. Encode partition caching has a separate per-date layout.
 
 For SageMaker reuse across jobs, use an `s3://...` cache. A local container path does not persist.

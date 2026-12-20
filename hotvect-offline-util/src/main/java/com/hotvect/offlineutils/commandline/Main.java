@@ -3,7 +3,6 @@ package com.hotvect.offlineutils.commandline;
 import ch.qos.logback.classic.LoggerContext;
 import ch.qos.logback.classic.encoder.PatternLayoutEncoder;
 import ch.qos.logback.core.FileAppender;
-import ch.qos.logback.core.util.StatusPrinter;
 import com.codahale.metrics.MetricRegistry;
 import com.codahale.metrics.Slf4jReporter;
 import com.fasterxml.jackson.core.type.TypeReference;
@@ -20,10 +19,16 @@ import com.hotvect.onlineutils.experimentmanagement.algodownload.ArtifactUriAlgo
 import com.hotvect.onlineutils.experimentmanagement.httpclient.EmsSnapshotExporter;
 import com.hotvect.onlineutils.experimentmanagement.httpclient.ExperimentManagementServiceClient;
 import com.hotvect.onlineutils.experimentmanagement.httpclient.FileExperimentManagementStateSource;
+import com.hotvect.onlineutils.experimentmanagement.httpclient.EmsHistoryDocument;
+import com.hotvect.onlineutils.experimentmanagement.httpclient.EmsStateSnapshotDocument;
+import com.hotvect.onlineutils.experimentmanagement.models.AlgorithmMetadata;
+import com.hotvect.onlineutils.experimentmanagement.models.ParameterRevision;
 import com.hotvect.onlineutils.hotdeploy.util.AlgorithmUtils;
 import com.hotvect.onlineutils.hotdeploy.util.MalformedAlgorithmException;
 import com.hotvect.onlineutils.serving.EmsPredictionRuntime;
 import com.hotvect.onlineutils.serving.FixedCompositionRuntime;
+import com.hotvect.onlineutils.serving.FixedFeatureExtractionRuntime;
+import com.hotvect.onlineutils.serving.OfflineRoot;
 import com.hotvect.onlineutils.util.Closeables;
 import com.hotvect.utils.AlgorithmDefinitionReader;
 import com.hotvect.utils.HyperparamUtils;
@@ -54,7 +59,6 @@ import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -117,7 +121,6 @@ public class Main {
                 ch.qos.logback.classic.Logger logbackLogger = loggerContext.getLogger(Logger.ROOT_LOGGER_NAME);
                 logbackLogger.addAppender(fileAppender);
 
-                StatusPrinter.print(loggerContext);
             }
 
     public static void main(String[] args) {
@@ -152,33 +155,68 @@ public class Main {
         opts.writerNumShards = ordering.writerNumShards;
     }
 
+    static OfflineAlgorithmSource selectedEncodingAlgorithmSource(
+            CommandSpec spec, EncodingAlgorithmSourceOptions algorithmSource, List<File> domainModelJars) {
+        OfflineAlgorithmSource.Direct root = null;
+        if (algorithmSource.direct != null) {
+            var direct = algorithmSource.direct;
+            root = new OfflineAlgorithmSource.Direct(direct.algorithmJar, direct.algorithmDefinition,
+                    domainModelJars, direct.additionalJarFiles, direct.parameters);
+        }
+        if (algorithmSource.fixed != null && root != null && !root.additionalJars().isEmpty()) {
+            throw new ParameterException(spec.commandLine(), "Composed execution uses --domain-model-jar for shared classes");
+        }
+        return algorithmSource.fixed == null ? root
+                : new OfflineAlgorithmSource.Fixed(algorithmSource.fixed.composition, domainModelJars, root);
+    }
+
     static OfflineAlgorithmSource selectedComposedAlgorithmSource(
             CommandSpec spec,
             ComposedAlgorithmSourceOptions algorithmSource,
             List<File> domainModelJars) {
+        if (algorithmSource.fixed != null && algorithmSource.ems != null) {
+            throw new ParameterException(spec.commandLine(), "--composition and --ems-slot are mutually exclusive.");
+        }
+        OfflineAlgorithmSource.Direct root = null;
         if (algorithmSource.direct != null) {
-            return new OfflineAlgorithmSource.Direct(
+            root = new OfflineAlgorithmSource.Direct(
                     algorithmSource.direct.algorithmJar,
                     algorithmSource.direct.algorithmDefinition,
                     domainModelJars,
                     algorithmSource.direct.additionalJarFiles,
                     algorithmSource.direct.parameters);
+            if (algorithmSource.fixed == null && algorithmSource.ems == null) {
+                return root;
+            }
+            if (!root.additionalJars().isEmpty()) {
+                throw new ParameterException(spec.commandLine(),
+                        "Composed execution uses --domain-model-jar for shared classes; declare algorithms in the source.");
+            }
         }
         if (algorithmSource.fixed != null) {
             return new OfflineAlgorithmSource.Fixed(
                     algorithmSource.fixed.composition,
-                    domainModelJars);
+                    domainModelJars, root);
         }
-        if (!algorithmSource.ems.assignmentKeyJsonPointer.startsWith("/")) {
-            throw new ParameterException(
-                    spec.commandLine(),
-                    "--assignment-key-json-pointer must be an RFC 6901 JSON Pointer.");
+        if (algorithmSource.ems.emsHistory != null && !"predict".equals(spec.name())
+                && !("performance-test".equals(spec.name()) && root != null)) {
+            throw new ParameterException(spec.commandLine(), "--ems-history requires predict or a candidate performance-test.");
         }
-        return new OfflineAlgorithmSource.Ems(
-                algorithmSource.ems.emsSlot,
-                algorithmSource.ems.emsState,
-                algorithmSource.ems.assignmentKeyJsonPointer,
-                domainModelJars);
+        if ("performance-test".equals(spec.name()) && algorithmSource.ems.assignmentKeyJsonPointer == null) {
+            throw new ParameterException(spec.commandLine(), "EMS performance-test requires --assignment-key-json-pointer.");
+        }
+        try {
+            return new OfflineAlgorithmSource.Ems(
+                    algorithmSource.ems.emsSlot,
+                    algorithmSource.ems.emsState,
+                    algorithmSource.ems.emsHistory,
+                    algorithmSource.ems.assignmentKeyJsonPointer,
+                    algorithmSource.ems.requestTimeJsonPointer,
+                    algorithmSource.ems.debugDataJsonPointer,
+                    domainModelJars, root);
+        } catch (IllegalArgumentException error) {
+            throw new ParameterException(spec.commandLine(), error.getMessage(), error);
+        }
     }
 
     static void applyAlgorithmSource(Options opts, OfflineAlgorithmSource algorithmSource) {
@@ -193,7 +231,9 @@ public class Main {
                     EncodeCommand.class,
                     PredictCommand.class,
                     AuditCommand.class,
-                    GenerateStateCommand.class,
+                    GenerateOutcomeCommand.class, ApplyRewardCommand.class, GenerateStateCommand.class,
+                    GenerateSnapshotCommand.class,
+                    GeneratePatchCommand.class,
                     PerformanceTestCommand.class,
                     EmsSnapshotExportCommand.class
             }
@@ -335,7 +375,10 @@ public class Main {
                 Callable<Map<String, Object>> task = switch (taskName) {
                     case "encode" -> new EncodeTask<>(offlineTaskContext);
                     case "predict" -> new PredictTask<>(offlineTaskContext);
+                    case "generate-outcome", "apply-reward" -> new OutcomeTask(offlineTaskContext);
                     case "generate-state" -> new GenerateStateTask(offlineTaskContext);
+                    case "generate-snapshot" -> new GenerateSnapshotTask(offlineTaskContext);
+                    case "generate-patch" -> new GeneratePatchTask(offlineTaskContext);
                     case "audit" -> new AuditTask<>(offlineTaskContext);
                     case "performance-test" -> new PerformanceTestTask<>(offlineTaskContext);
                     default -> throw new AssertionError("Unknown task: " + taskName);
@@ -347,7 +390,8 @@ public class Main {
                 File metadataFile = CommandlineUtility.metadataJsonFile(metadataDir);
                 OM.writeValue(metadataFile, metadata);
                 progressReporter.writeEnd(metadata);
-                LOGGER.info("Wrote metadata: location={}, metadata={}", metadataFile, metadata);
+                LOGGER.info("Wrote metadata: {}", metadataFile);
+                LOGGER.debug("Task metadata: {}", metadata);
                 return 0;
             }
 
@@ -380,8 +424,14 @@ public class Main {
         return switch (source) {
             case OfflineAlgorithmSource.Direct direct -> getDirectTaskContext(taskName, opts, direct);
             case OfflineAlgorithmSource.Fixed fixed -> {
-                requireComposedTask(taskName, "Fixed composition");
-                yield getFixedCompositionTaskContext(opts, taskName, fixed);
+                if ("encode".equals(taskName) || "audit".equals(taskName)) {
+                    yield getFixedEncodingTaskContext(opts, taskName, fixed);
+                } else {
+                    if (!Set.of("generate-outcome", "apply-reward").contains(taskName)) {
+                        requireComposedTask(taskName, "Fixed composition");
+                    }
+                    yield getFixedCompositionTaskContext(opts, taskName, fixed);
+                }
             }
             case OfflineAlgorithmSource.Ems ems -> {
                 requireComposedTask(taskName, "EMS composition");
@@ -426,22 +476,17 @@ public class Main {
                         algoClassLoader,
                         new AlgorithmDefinitionReader(InputSemantic.OFFLINE));
                 algorithmDefinition = Optional.of(algoDef);
-                LOGGER.info("Read algorithm definition from jar {} {}", source.algorithmJar(), algorithmDefinition.get());
+                LOGGER.debug("Read algorithm definition from jar {} {}", source.algorithmJar(), algorithmDefinition.get());
 
             } else {
-                LOGGER.info("Read customized algorithm definition:{}", algorithmDefinition.get());
+                LOGGER.debug("Read customized algorithm definition:{}", algorithmDefinition.get());
             }
 
             Optional<JsonNode> rawAlgorithmDef = algorithmDefinition.map(AlgorithmDefinition::rawAlgorithmDefinition);
 
-            LOGGER.info("Original options specified:{}", opts);
+            LOGGER.debug("Original options specified:{}", opts);
 
-            // Fill unset execution options from the algorithm definition. Explicit CLI values win.
-            opts.maxThreads = resolveExecutionIntOption(rawAlgorithmDef, opts.maxThreads, taskName, "max_threads");
-            opts.queueLength = resolveExecutionIntOption(rawAlgorithmDef, opts.queueLength, taskName, "queue_length");
-            opts.readQueueLength = resolveExecutionIntOption(rawAlgorithmDef, opts.readQueueLength, taskName, "read_queue_length");
-            opts.writeQueueLength = resolveExecutionIntOption(rawAlgorithmDef, opts.writeQueueLength, taskName, "write_queue_length");
-            opts.batchSize = resolveExecutionIntOption(rawAlgorithmDef, opts.batchSize, taskName, "batch_size");
+            applyExecutionOptions(opts, algorithmDefinition.get(), taskName);
 
             // For safety reasons, samples can only be read from the algorithm definition for
             // predict and performance-test, and only when CLI leaves them unset.
@@ -460,9 +505,10 @@ public class Main {
                 opts.samples = resolveTaskScopedExecutionIntOption(rawAlgorithmDef, opts.samples, taskName, "samples");
             }
 
-            LOGGER.info("Options after possible overrides:{}", opts);
+            LOGGER.debug("Options after possible overrides:{}", opts);
 
             return OfflineTaskContext.forDirect(
+                    taskName,
                     algoClassLoader,
                     METER_REGISTRY,
                     opts,
@@ -485,40 +531,78 @@ public class Main {
             String taskName,
             OfflineAlgorithmSource.Ems source) throws Exception {
         URLClassLoader domainModelClassLoader = null;
-        EmsPredictionRuntime runtime = null;
+        EmsPredictionRuntime.Periods prepared = null;
+        List<String> stateSources = new ArrayList<>();
         try {
             domainModelClassLoader = openDomainModelClassLoader(source.domainModelJars());
             ClassLoader parentClassLoader = domainModelClassLoader == null
                     ? Main.class.getClassLoader()
                     : domainModelClassLoader;
 
-            Path emsStatePath = source.state().toPath().toAbsolutePath().normalize();
-            runtime = buildEmsPredictionRuntime(opts, source, parentClassLoader, emsStatePath, taskName);
-            List<AlgorithmDefinition> rootDefinitions = runtime.rootDefinitions();
+            List<EmsHistoryDocument.Period> periods = List.of();
+            var sources = new ArrayList<FileExperimentManagementStateSource>();
+            if (source.history() != null) {
+                EmsHistoryDocument history = EmsHistoryDocument.read(source.history().toPath());
+                if (!source.rootSlot().equals(history.rootSlot())) {
+                    throw new IllegalArgumentException("EMS history belongs to root slot " + history.rootSlot());
+                }
+                periods = history.periods();
+                if (periods.isEmpty()) {
+                    throw new IllegalArgumentException("EMS history contains no configuration for prediction");
+                }
+                // Benchmark one pinned environment; performance tests do not route historical rows.
+                var selectedPeriods = "performance-test".equals(taskName) ? List.of(periods.getLast()) : periods;
+                for (var period : selectedPeriods) {
+                    var state = "performance-test".equals(taskName)
+                            ? pinLatestFeatureRevisions(period.state()) : period.state();
+                    sources.add(new FileExperimentManagementStateSource(state));
+                    stateSources.add(source.history().toURI() + "#from=" + period.from());
+                }
+            } else {
+                Path emsStatePath = source.state().toPath().toAbsolutePath().normalize();
+                sources.add(new FileExperimentManagementStateSource(emsStatePath));
+                stateSources.add(emsStatePath.toUri().toString());
+            }
+            prepared = emsPredictionBuilder(opts, source, parentClassLoader, taskName).buildPeriods(sources);
+            List<EmsPredictionRuntime> runtimes = prepared.runtimes();
+            List<AlgorithmDefinition> rootDefinitions = runtimes.getFirst().rootDefinitions();
             return OfflineTaskContext.forEmsPrediction(
                     METER_REGISTRY,
                     opts,
                     rootDefinitions.get(0),
-                    runtime,
+                    runtimes,
+                    prepared,
                     domainModelClassLoader,
-                    emsStatePath.toUri().toString(),
+                    stateSources,
                     source.rootSlot(),
-                    source.assignmentKeyJsonPointer());
+                    source.assignmentKeyJsonPointer(),
+                    source.replayServingSelection(), source.debugDataJsonPointer(), periods, source.requestTimeJsonPointer(),
+                    source.root() != null);
         } catch (Exception | Error failure) {
-            Closeables.closeAfterFailure(failure, runtime, domainModelClassLoader);
+            Closeables.closeAfterFailure(failure, prepared, domainModelClassLoader);
             throw failure;
         }
     }
 
-    private static EmsPredictionRuntime buildEmsPredictionRuntime(
+    static EmsStateSnapshotDocument pinLatestFeatureRevisions(EmsStateSnapshotDocument state) {
+        var algorithms = new LinkedHashMap<>(state.algorithms());
+        // History exports bind the bootstrap; a benchmark pins the final retained state instead.
+        state.parameterRevisions().forEach((id, revisions) -> {
+            var latest = ParameterRevision.latest(revisions);
+            var code = algorithms.get(id);
+            algorithms.put(id, new AlgorithmMetadata(code.algorithmName(), code.algorithmVersion(),
+                    latest.parameterId(), code.absoluteS3AlgorithmJarPath(), latest.uri()));
+        });
+        return new EmsStateSnapshotDocument(state.slots(), algorithms, state.parameterRevisions(), state.provenance(), state.parameterOverrides());
+    }
+
+    private static EmsPredictionRuntime.Builder emsPredictionBuilder(
             Options opts,
             OfflineAlgorithmSource.Ems source,
             ClassLoader parentClassLoader,
-            Path emsStatePath,
             String taskName) throws Exception {
         EmsPredictionRuntime.Builder builder = EmsPredictionRuntime.builder()
                 .rootSlot(source.rootSlot())
-                .stateSource(new FileExperimentManagementStateSource(emsStatePath))
                 .downloadClient(new ArtifactUriAlgorithmDownloadClient())
                 .algorithmParentClassLoader(parentClassLoader)
                 .executionContext(managedExecutionContext(taskName, opts))
@@ -528,7 +612,10 @@ public class Main {
                 })
                 .enableFeatureLogging(opts.logFeatures)
                 .meterRegistry(METER_REGISTRY);
-        return builder.build();
+        if (source.root() != null) {
+            builder.root(readOfflineRoot(source.root(), parentClassLoader));
+        }
+        return builder;
     }
 
     private static OfflineTaskContext getFixedCompositionTaskContext(
@@ -548,21 +635,40 @@ public class Main {
                     ? Main.class.getClassLoader()
                     : domainModelClassLoader;
 
-            runtime = buildFixedCompositionRuntime(opts, source, parentClassLoader, taskName);
-            AlgorithmDefinition rootDefinition = runtime.rootDefinition();
-            return OfflineTaskContext.forFixedComposition(
-                    METER_REGISTRY,
-                    opts,
-                    rootDefinition,
-                    runtime,
-                    domainModelClassLoader);
+            var builder = fixedCompositionBuilder(opts, source, parentClassLoader, taskName);
+            if ("apply-reward".equals(taskName)) {
+                return OfflineTaskContext.forFixedArtifact(METER_REGISTRY, opts, builder.inspectRootArtifact(), domainModelClassLoader);
+            }
+            runtime = "generate-outcome".equals(taskName) ? builder.buildOutcomeGenerator() : builder.build();
+            return OfflineTaskContext.forFixedPrediction(METER_REGISTRY, opts, runtime, domainModelClassLoader);
         } catch (Exception | Error failure) {
             Closeables.closeAfterFailure(failure, runtime, domainModelClassLoader);
             throw failure;
         }
     }
 
-    private static FixedCompositionRuntime buildFixedCompositionRuntime(
+    private static OfflineTaskContext getFixedEncodingTaskContext(Options opts, String taskName,
+            OfflineAlgorithmSource.Fixed source) throws Exception {
+        URLClassLoader domainModelClassLoader = null;
+        FixedFeatureExtractionRuntime runtime = null;
+        try {
+            domainModelClassLoader = openDomainModelClassLoader(source.domainModelJars());
+            ClassLoader parent = domainModelClassLoader == null ? Main.class.getClassLoader() : domainModelClassLoader;
+            var builder = FixedFeatureExtractionRuntime.builder().composition(source.composition().toPath())
+                    .downloadClient(new ArtifactUriAlgorithmDownloadClient()).algorithmParentClassLoader(parent);
+            if (source.root() != null) {
+                builder.root(readOfflineRoot(source.root(), parent));
+            }
+            runtime = builder.build();
+            applyExecutionOptions(opts, runtime.rootDefinition(), taskName);
+            return OfflineTaskContext.forFixedEncoding(METER_REGISTRY, opts, runtime, domainModelClassLoader);
+        } catch (Exception | Error failure) {
+            Closeables.closeAfterFailure(failure, runtime, domainModelClassLoader);
+            throw failure;
+        }
+    }
+
+    private static FixedCompositionRuntime.Builder fixedCompositionBuilder(
             Options opts,
             OfflineAlgorithmSource.Fixed source,
             ClassLoader parentClassLoader,
@@ -578,7 +684,28 @@ public class Main {
                 })
                 .enableFeatureLogging(opts.logFeatures)
                 .meterRegistry(METER_REGISTRY);
-        return builder.build();
+        if (source.root() != null) {
+            builder.root(readOfflineRoot(source.root(), parentClassLoader));
+        }
+        return builder;
+    }
+
+    private static OfflineRoot readOfflineRoot(
+            OfflineAlgorithmSource.Direct source, ClassLoader parentClassLoader) throws Exception {
+        checkArgument(source.algorithmJar().isFile(), "Root algorithm JAR does not exist: %s", source.algorithmJar());
+        AlgorithmDefinition definition;
+        Optional<AlgorithmDefinition> supplied = readAlgorithmDefinitionFromFile(source);
+        if (supplied.isPresent()) {
+            definition = supplied.get();
+        } else {
+            try (URLClassLoader loader = new URLClassLoader(
+                    new URL[]{source.algorithmJar().toURI().toURL()}, parentClassLoader)) {
+                definition = AlgorithmUtils.readAlgorithmDefinitionFromClassLoader(
+                        source.algorithmDefinition(), loader, new AlgorithmDefinitionReader(InputSemantic.OFFLINE));
+            }
+        }
+        return new OfflineRoot(definition, source.algorithmJar().toPath(),
+                source.parameters() == null ? null : source.parameters().toPath());
     }
 
     private static URLClassLoader openDomainModelClassLoader(List<File> domainModelJars) throws IOException {
@@ -595,7 +722,7 @@ public class Main {
     }
 
     private static ExecutionContext managedExecutionContext(String taskName, Options opts) {
-        if ("predict".equals(taskName)) {
+        if (!"performance-test".equals(taskName)) {
             return ExecutionContext.batch(InputSemantic.OFFLINE);
         }
         return ExecutionContext.of(
@@ -603,95 +730,47 @@ public class Main {
                 InputSemantic.OFFLINE);
     }
 
+    private static void applyExecutionOptions(Options opts, AlgorithmDefinition definition, String taskName) {
+        // Fill unset execution options from the definition. Explicit CLI values win.
+        opts.executionDefaultsAlgorithm = definition.algorithmId().toString();
+        Optional<JsonNode> raw = Optional.of(definition.rawAlgorithmDefinition());
+        opts.maxThreads = resolveExecutionIntOption(raw, opts.maxThreads, taskName, "max_threads");
+        opts.queueLength = resolveExecutionIntOption(raw, opts.queueLength, taskName, "queue_length");
+        opts.readQueueLength = resolveExecutionIntOption(raw, opts.readQueueLength, taskName, "read_queue_length");
+        opts.writeQueueLength = resolveExecutionIntOption(raw, opts.writeQueueLength, taskName, "write_queue_length");
+        opts.batchSize = resolveExecutionIntOption(raw, opts.batchSize, taskName, "batch_size");
+    }
+
     static void applyManagedExecutionOptions(
             Options opts,
             List<AlgorithmDefinition> definitions,
             String taskName) {
-        requireCompatibleOutputOrdering(opts, definitions, taskName);
-        opts.maxThreads = resolveConsistentInt(definitions, opts.maxThreads, taskName, "max_threads", false);
-        opts.queueLength = resolveConsistentInt(definitions, opts.queueLength, taskName, "queue_length", false);
-        opts.batchSize = resolveConsistentInt(definitions, opts.batchSize, taskName, "batch_size", false);
-        opts.samples = resolveConsistentInt(definitions, opts.samples, taskName, "samples", true);
+        // A replay job uses the first root's defaults once, including options it leaves unset.
+        if (opts.executionDefaultsAlgorithm != null) {
+            return;
+        }
+        AlgorithmDefinition definition = definitions.getFirst();
+        Optional<JsonNode> raw = Optional.of(definition.rawAlgorithmDefinition());
+        applyExecutionOptions(opts, definition, taskName);
+        opts.samples = resolveTaskScopedExecutionIntOption(raw, opts.samples, taskName, "samples");
         if ("performance-test".equals(taskName)) {
-            opts.samplePoolSize = resolveConsistentInt(
-                    definitions,
-                    opts.samplePoolSize,
-                    taskName,
-                    "sample_pool_size",
-                    true);
-            opts.performanceTestWorkloadMode = resolveConsistentValue(
-                    definitions, taskName, "workload_mode",
-                    raw -> PerformanceTestTask.resolveWorkloadMode(
-                            resolvePerformanceTestWorkloadMode(raw, opts.performanceTestWorkloadMode)))
+            opts.samplePoolSize = resolveTaskScopedExecutionIntOption(
+                    raw, opts.samplePoolSize, taskName, "sample_pool_size");
+            opts.performanceTestWorkloadMode = PerformanceTestTask.resolveWorkloadMode(
+                    resolvePerformanceTestWorkloadMode(raw, opts.performanceTestWorkloadMode))
                     .name().toLowerCase(Locale.ROOT);
         } else if ("predict".equals(taskName)) {
             if (!opts.ordered && !opts.unordered) {
-                opts.ordered = resolveConsistentValue(
-                        definitions, taskName, "ordered",
-                        raw -> HyperparamUtils.getOrDefault(
-                                raw, JsonNode::asBoolean, false, "hotvect_execution_parameters", taskName, "ordered"));
+                opts.ordered = HyperparamUtils.getOrDefault(
+                        raw, JsonNode::asBoolean, false, "hotvect_execution_parameters", taskName, "ordered");
                 opts.unordered = !opts.ordered;
             }
-            if (!opts.ordered) {
-                opts.readQueueLength = resolveConsistentInt(
-                        definitions, opts.readQueueLength, taskName, "read_queue_length", false);
-                opts.writeQueueLength = resolveConsistentInt(
-                        definitions, opts.writeQueueLength, taskName, "write_queue_length", false);
-                opts.writerNumShards = resolveConsistentInt(
-                        definitions, opts.writerNumShards > 0 ? opts.writerNumShards : -1,
-                        taskName, "writer_num_shards", true);
-                // Reader concurrency has no CLI override; PredictTask reads the common value from its root.
-                resolveConsistentInt(definitions, -1, taskName, "reader_threads", true);
+            if (opts.requireUnorderedOutput && opts.ordered) {
+                throw new IllegalArgumentException("Parallel one-shot prediction requires unordered output");
             }
+            opts.writerNumShards = resolveTaskScopedExecutionIntOption(
+                    raw, opts.writerNumShards, taskName, "writer_num_shards");
         }
-    }
-
-    private static void requireCompatibleOutputOrdering(
-            Options opts,
-            List<AlgorithmDefinition> definitions,
-            String taskName) {
-        if (!opts.requireUnorderedOutput || !"predict".equals(taskName)) {
-            return;
-        }
-        boolean ordered = definitions.stream().anyMatch(definition -> definition.rawAlgorithmDefinition()
-                .path("hotvect_execution_parameters").path("predict").path("ordered").asBoolean(false));
-        if (ordered) {
-            throw new IllegalArgumentException(
-                    "Parallel one-shot prediction requires unordered output, but the composed root declares "
-                            + "hotvect_execution_parameters.predict.ordered=true");
-        }
-    }
-
-    private static int resolveConsistentInt(
-            List<AlgorithmDefinition> definitions,
-            int cliValue,
-            String taskName,
-            String optionName,
-            boolean taskScoped) {
-        if (cliValue != -1) {
-            return cliValue;
-        }
-        return resolveConsistentValue(definitions, taskName, optionName, raw -> taskScoped
-                ? resolveTaskScopedExecutionIntOption(raw, -1, taskName, optionName)
-                : resolveExecutionIntOption(raw, -1, taskName, optionName));
-    }
-
-    private static <T> T resolveConsistentValue(
-            List<AlgorithmDefinition> definitions,
-            String taskName,
-            String optionName,
-            Function<Optional<JsonNode>, T> resolve) {
-        Set<T> values = definitions.stream()
-                .map(AlgorithmDefinition::rawAlgorithmDefinition)
-                .map(Optional::of)
-                .map(resolve)
-                .collect(Collectors.toCollection(LinkedHashSet::new));
-        if (values.size() != 1) {
-            throw new IllegalArgumentException(
-                    "Composed root algorithms disagree on hotvect execution option " + taskName + "." + optionName
-                            + ": " + values);
-        }
-        return values.iterator().next();
     }
 
     static String resolvePerformanceTestWorkloadMode(Optional<JsonNode> rawAlgorithmDef, String cliValue) {
@@ -778,14 +857,22 @@ public class Main {
     }
 
     public static final class ComposedAlgorithmSourceOptions {
-        @ArgGroup(exclusive = false, multiplicity = "1")
+        @ArgGroup(exclusive = false, multiplicity = "0..1")
         public DirectAlgorithmSourceOptions direct;
 
-        @ArgGroup(exclusive = false, multiplicity = "1")
+        @ArgGroup(exclusive = false, multiplicity = "0..1")
         public FixedAlgorithmSourceOptions fixed;
 
-        @ArgGroup(exclusive = false, multiplicity = "1")
+        @ArgGroup(exclusive = false, multiplicity = "0..1")
         public EmsAlgorithmSourceOptions ems;
+    }
+
+    public static final class EncodingAlgorithmSourceOptions {
+        @ArgGroup(exclusive = false, multiplicity = "0..1")
+        public DirectAlgorithmSourceOptions direct;
+
+        @ArgGroup(exclusive = false, multiplicity = "0..1")
+        public FixedAlgorithmSourceOptions fixed;
     }
 
     public static final class DirectAlgorithmSourceOptions {
@@ -817,7 +904,7 @@ public class Main {
         @Option(
                 names = {"--composition"},
                 required = true,
-                description = "Strict fixed-composition JSON (root, algorithms, slot_bindings) for offline predict or performance-test."
+                description = "Strict fixed-composition JSON (root, algorithms, slot_bindings) for offline encode, audit, predict or performance-test."
         )
         public File composition;
 
@@ -829,17 +916,25 @@ public class Main {
 
         @Option(
                 names = {"--ems-state"},
-                required = true,
-                description = "Pinned local EMS active-state snapshot JSON document."
+                description = "Pinned local EMS state JSON document."
         )
         public File emsState;
 
         @Option(
                 names = {"--assignment-key-json-pointer"},
-                required = true,
                 description = "RFC 6901 JSON Pointer locating each input record's EMS assignment key."
         )
         public String assignmentKeyJsonPointer;
+
+        @Option(names = {"--ems-history"}, description = "Reusable historical configuration from hv exp history export.")
+        public File emsHistory;
+
+        @Option(names = {"--request-time-json-pointer"}, description = "RFC 6901 pointer to the request's ISO-8601 timestamp.")
+        public String requestTimeJsonPointer;
+
+        @Option(names = {"--debug-data-json-pointer"}, defaultValue = "",
+                description = "RFC 6901 pointer to the debug object or JSON-encoded object containing __serving_selection; defaults to the whole record.")
+        public String debugDataJsonPointer = "";
 
     }
 
@@ -850,19 +945,6 @@ public class Main {
                 split = ","
         )
         public List<File> jars = new ArrayList<>();
-    }
-
-    public static final class ParametersOption {
-        @Option(names = {"--parameters"}, required = true, description = "Path to parameter source directory or ZIP package to be used.")
-        public File parameters;
-    }
-
-    public static final class OptionalParametersOption {
-        @Option(
-                names = {"--parameters"},
-                description = "Path to parameter source directory or ZIP package to be used when the algorithm requires one."
-        )
-        public File parameters;
     }
 
     public static final class MetadataOption {
@@ -1044,8 +1126,9 @@ public class Main {
     public static final class EncodeCommand implements Callable<Integer> {
         @Spec private CommandSpec spec;
 
-        @Mixin public AlgorithmJarAndDefinitionOptions algo = new AlgorithmJarAndDefinitionOptions();
-        @Mixin public OptionalParametersOption parameters = new OptionalParametersOption();
+        @ArgGroup(exclusive = false, multiplicity = "1")
+        public EncodingAlgorithmSourceOptions algorithmSource;
+        @Mixin public DomainModelJarOptions domainModelJars = new DomainModelJarOptions();
         @Mixin public ExecutionOptions execution = new ExecutionOptions();
         @Mixin public OutputOrderingOptions ordering = new OutputOrderingOptions();
         @Mixin public EncodeInputOptions input = new EncodeInputOptions();
@@ -1061,14 +1144,7 @@ public class Main {
             boolean mappingsMode = input.sourceDestMappingsFile != null;
 
             Options opts = new Options();
-            applyAlgorithmSource(
-                    opts,
-                    new OfflineAlgorithmSource.Direct(
-                            algo.algorithmJar,
-                            algo.algorithmDefinition,
-                            List.of(),
-                            algo.additionalJarFiles,
-                            parameters.parameters));
+            applyAlgorithmSource(opts, selectedEncodingAlgorithmSource(spec, algorithmSource, domainModelJars.jars));
             applyExecutionOptions(opts, execution);
             if (mappingsMode) {
                 opts.sourceDestMappings = readSourceDestMappings(spec, input.sourceDestMappingsFile);
@@ -1147,7 +1223,7 @@ public class Main {
     public static final class PredictCommand implements Callable<Integer> {
         @Spec private CommandSpec spec;
 
-        @ArgGroup(exclusive = true, multiplicity = "1")
+        @ArgGroup(exclusive = false, multiplicity = "1")
         public ComposedAlgorithmSourceOptions algorithmSource;
         @Mixin public DomainModelJarOptions domainModelJars = new DomainModelJarOptions();
         @Mixin public ExecutionOptions execution = new ExecutionOptions();
@@ -1187,12 +1263,77 @@ public class Main {
         }
     }
 
+    /** Generator selection shared by the file and Spark runners. */
+    public static class OutcomeAlgorithmOptions {
+        @Spec CommandSpec spec;
+        @ArgGroup(exclusive = false, multiplicity = "1") public EncodingAlgorithmSourceOptions algorithm;
+        @Mixin public DomainModelJarOptions domain = new DomainModelJarOptions();
+
+        public OfflineTaskContext open(String task) throws Exception {
+            return getOfflineTaskContext(task, options());
+        }
+
+        Options options() {
+            Options opts = new Options();
+            applyAlgorithmSource(opts, selectedEncodingAlgorithmSource(spec, algorithm, domain.jars));
+            return opts;
+        }
+    }
+
+    public static final class RewardOptions {
+        @Option(names = "--reward-function", required = true, description = "Fully qualified RewardFunctionFactory class.")
+        public String factory;
+        @Option(names = "--reward-jar", description = "Algorithm JAR containing the reward factory, when supplied separately.")
+        public File jar;
+    }
+
+    public abstract static class OutcomeCommand implements Callable<Integer> {
+        @Mixin OutcomeAlgorithmOptions algorithm = new OutcomeAlgorithmOptions();
+        @Mixin MetadataOption metadata = new MetadataOption();
+        @Option(names = "--predictions", required = true) File predictions;
+        @Option(names = "--outcomes", required = true, description = "Typed .parquet or .tfrecord file.")
+        File outcomes;
+
+        Options options() {
+            var opts = algorithm.options();
+            opts.metadataLocation = metadata.metadataLocation;
+            opts.predictions = predictions;
+            opts.outcomes = outcomes;
+            return opts;
+        }
+    }
+
+    @Command(name = "generate-outcome", description = "Generate and save typed outcomes for predicted actions.", mixinStandardHelpOptions = true)
+    public static final class GenerateOutcomeCommand extends OutcomeCommand {
+        @Mixin SourceFilesOption sources = new SourceFilesOption();
+        @Override public Integer call() {
+            var opts = options();
+            opts.sourceFiles = sources.sourceFiles.files;
+            checkArgument(opts.sourceFiles.keySet().equals(Set.of("default")), "Expected one test data source");
+            return runTask("generate-outcome", opts);
+        }
+    }
+
+    @Command(name = "apply-reward", description = "Score saved predictions from a typed outcome file.", mixinStandardHelpOptions = true)
+    public static final class ApplyRewardCommand extends OutcomeCommand {
+        @Mixin DestinationOption destination = new DestinationOption();
+        @Mixin RewardOptions reward = new RewardOptions();
+        @Override public Integer call() {
+            var opts = options();
+            opts.destinationFile = destination.destinationFile;
+            opts.rewardFunction = reward.factory;
+            opts.rewardJar = reward.jar;
+            return runTask("apply-reward", opts);
+        }
+    }
+
     @Command(name = "audit", description = "Produce audit output from source file.", mixinStandardHelpOptions = true)
     public static final class AuditCommand implements Callable<Integer> {
         @Spec private CommandSpec spec;
 
-        @Mixin public AlgorithmJarAndDefinitionOptions algo = new AlgorithmJarAndDefinitionOptions();
-        @Mixin public ParametersOption parameters = new ParametersOption();
+        @ArgGroup(exclusive = false, multiplicity = "1")
+        public EncodingAlgorithmSourceOptions algorithmSource;
+        @Mixin public DomainModelJarOptions domainModelJars = new DomainModelJarOptions();
         @Mixin public ExecutionOptions execution = new ExecutionOptions();
         @Mixin public OutputOrderingOptions ordering = new OutputOrderingOptions();
         @Mixin public SourceFilesOption sources = new SourceFilesOption();
@@ -1209,14 +1350,7 @@ public class Main {
         public Integer call() {
             validateOutputOrderingOptions(spec, ordering.ordered, ordering.unordered, ordering.writerNumShards);
             Options opts = new Options();
-            applyAlgorithmSource(
-                    opts,
-                    new OfflineAlgorithmSource.Direct(
-                            algo.algorithmJar,
-                            algo.algorithmDefinition,
-                            List.of(),
-                            algo.additionalJarFiles,
-                            parameters.parameters));
+            applyAlgorithmSource(opts, selectedEncodingAlgorithmSource(spec, algorithmSource, domainModelJars.jars));
             applyExecutionOptions(opts, execution);
             opts.sourceFiles = sources.sourceFiles.files;
             opts.destinationFile = destination.destinationFile;
@@ -1227,7 +1361,7 @@ public class Main {
         }
     }
 
-    @Command(name = "generate-state", description = "Generate state (algorithm must have generator_factory_classname).", mixinStandardHelpOptions = true)
+    @Command(name = "generate-state", description = "Generate legacy state using StateGeneratorFactory.", mixinStandardHelpOptions = true)
     public static final class GenerateStateCommand implements Callable<Integer> {
         @Mixin public AlgorithmJarAndDefinitionOptions algo = new AlgorithmJarAndDefinitionOptions();
         @Mixin public SourceFilesOption sources = new SourceFilesOption();
@@ -1237,6 +1371,26 @@ public class Main {
         @Override
         public Integer call() {
             Options opts = new Options();
+            applyAlgorithmSource(opts, new OfflineAlgorithmSource.Direct(
+                    algo.algorithmJar, algo.algorithmDefinition, List.of(), algo.additionalJarFiles, null));
+            opts.sourceFiles = sources.sourceFiles.files;
+            opts.destinationFile = destination.destinationFile;
+            opts.metadataLocation = metadata.metadataLocation;
+            return runTask("generate-state", opts);
+        }
+    }
+
+    @Command(name = "generate-snapshot", description = "Generate a complete snapshot from a request (SnapshotGeneratorFactory, or deprecated StateGeneratorFactory).", mixinStandardHelpOptions = true)
+    public static final class GenerateSnapshotCommand implements Callable<Integer> {
+        @Mixin public AlgorithmJarAndDefinitionOptions algo = new AlgorithmJarAndDefinitionOptions();
+        @Mixin public MetadataOption metadata = new MetadataOption();
+        @Option(names = "--request", required = true,
+                description = "JSON generation request with target time, inputs and destination.")
+        public File generationRequest;
+
+        @Override
+        public Integer call() throws Exception {
+            Options opts = new Options();
             applyAlgorithmSource(
                     opts,
                     new OfflineAlgorithmSource.Direct(
@@ -1245,10 +1399,31 @@ public class Main {
                             List.of(),
                             algo.additionalJarFiles,
                             null));
-            opts.sourceFiles = sources.sourceFiles.files;
-            opts.destinationFile = destination.destinationFile;
+            opts.generationRequest = StateGenerationDocument.read(generationRequest);
+            opts.sourceFiles = GenerationTask.mountedSourceFiles(opts.generationRequest.sources(), "The file runner");
+            opts.destinationFile = opts.generationRequest.destinationDir().toFile();
             opts.metadataLocation = metadata.metadataLocation;
-            return runTask("generate-state", opts);
+            return runTask("generate-snapshot", opts);
+        }
+    }
+
+    @Command(name = "generate-patch", description = "Generate a patch using PatchGeneratorFactory.", mixinStandardHelpOptions = true)
+    public static final class GeneratePatchCommand implements Callable<Integer> {
+        @Mixin public AlgorithmJarAndDefinitionOptions algo = new AlgorithmJarAndDefinitionOptions();
+        @Mixin public MetadataOption metadata = new MetadataOption();
+        @Option(names = "--request", required = true, description = "JSON patch request with logical base and target times, inputs and destination.")
+        public File generationRequest;
+
+        @Override
+        public Integer call() throws Exception {
+            Options opts = new Options();
+            applyAlgorithmSource(opts, new OfflineAlgorithmSource.Direct(
+                    algo.algorithmJar, algo.algorithmDefinition, List.of(), algo.additionalJarFiles, null));
+            opts.patchGenerationRequest = StateGenerationDocument.readPatch(generationRequest);
+            opts.sourceFiles = GenerationTask.mountedSourceFiles(opts.patchGenerationRequest.sources(), "The file runner");
+            opts.destinationFile = opts.patchGenerationRequest.destinationDir().toFile();
+            opts.metadataLocation = metadata.metadataLocation;
+            return runTask("generate-patch", opts);
         }
     }
 
@@ -1256,7 +1431,7 @@ public class Main {
     public static final class PerformanceTestCommand implements Callable<Integer> {
         @Spec private CommandSpec spec;
 
-        @ArgGroup(exclusive = true, multiplicity = "1")
+        @ArgGroup(exclusive = false, multiplicity = "1")
         public ComposedAlgorithmSourceOptions algorithmSource;
         @Mixin public DomainModelJarOptions domainModelJars = new DomainModelJarOptions();
         @Mixin public ExecutionOptions execution = new ExecutionOptions();

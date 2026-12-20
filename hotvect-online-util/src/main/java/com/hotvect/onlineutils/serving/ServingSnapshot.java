@@ -17,6 +17,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Function;
 
 /** One immutable, completely prepared serving generation. */
 final class ServingSnapshot implements AutoCloseable {
@@ -124,7 +125,7 @@ final class ServingSnapshot implements AutoCloseable {
     }
 
     PreparedComposition select(String rootSlot, String assignmentKey) {
-        return selectRootVariant(rootSlot, assignmentKey, assign(rootSlot, assignmentKey));
+        return selectRootVariant(rootSlot, assign(rootSlot, assignmentKey), slot -> assign(slot, assignmentKey));
     }
 
     PreparedComposition selectForcedRootVariant(String rootSlot, String assignmentKey, String rootVariantId) {
@@ -134,16 +135,31 @@ final class ServingSnapshot implements AutoCloseable {
             throw new IllegalArgumentException(
                     "Forced variant ID " + rootVariantId + " is not active for root slot " + rootSlot);
         }
-        return selectRootVariant(rootSlot, assignmentKey, variant);
+        return selectRootVariant(rootSlot, variant, slot -> assign(slot, assignmentKey));
     }
 
-    private PreparedComposition selectRootVariant(String rootSlot, String assignmentKey, Variant rootVariant) {
+    PreparedComposition selectCandidate(String rootSlot, AlgorithmSelection recorded, String assignmentKey) {
+        var root = slotState(rootSlot);
+        return selectRootVariant(rootSlot, root.variants().get(root.defaultVariantId()), slotName -> {
+            var state = slotState(slotName);
+            var logged = recorded == null ? null : recorded.assignments().get(slotName);
+            if (logged != null) {
+                var retained = state.variants().get(Integer.valueOf(logged.variantId()));
+                if (retained != null) return retained;
+            }
+            if (state.variants().size() == 1) return state.variants().get(state.defaultVariantId());
+            return assignmentKey == null ? null : state.assign(assignmentKey);
+        });
+    }
+
+    private PreparedComposition selectRootVariant(String rootSlot, Variant rootVariant,
+            Function<String, Variant> selectVariant) {
         TreeMap<String, Variant> selected = new TreeMap<>();
         selected.put(rootSlot, rootVariant);
         LinkedHashSet<String> resolvingSlots = new LinkedHashSet<>();
         resolvingSlots.add(rootSlot);
         for (String dependencySlot : requiredSlots(rootSlot, rootVariant)) {
-            selectVariant(dependencySlot, assignmentKey, selected, resolvingSlots);
+            if (!selectVariant(dependencySlot, selectVariant, selected, resolvingSlots)) return null;
         }
         ServingCompositionKey key = ServingCompositionKey.from(selected);
         PreparedComposition composition = roots(rootSlot).get(key);
@@ -155,9 +171,9 @@ final class ServingSnapshot implements AutoCloseable {
         return composition;
     }
 
-    private void selectVariant(
+    private boolean selectVariant(
             String slotName,
-            String assignmentKey,
+            Function<String, Variant> selectVariant,
             Map<String, Variant> selected,
             LinkedHashSet<String> resolvingSlots) {
         if (resolvingSlots.contains(slotName)) {
@@ -165,15 +181,17 @@ final class ServingSnapshot implements AutoCloseable {
                     "Cyclic EMS slot dependency: " + String.join(" -> ", resolvingSlots) + " -> " + slotName);
         }
         if (selected.containsKey(slotName)) {
-            return;
+            return true;
         }
         resolvingSlots.add(slotName);
         try {
-            Variant selectedVariant = assign(slotName, assignmentKey);
+            Variant selectedVariant = selectVariant.apply(slotName);
+            if (selectedVariant == null) return false;
             selected.put(slotName, selectedVariant);
             for (String dependencySlot : requiredSlots(slotName, selectedVariant)) {
-                selectVariant(dependencySlot, assignmentKey, selected, resolvingSlots);
+                if (!selectVariant(dependencySlot, selectVariant, selected, resolvingSlots)) return false;
             }
+            return true;
         } finally {
             resolvingSlots.remove(slotName);
         }
@@ -205,13 +223,36 @@ final class ServingSnapshot implements AutoCloseable {
     static final class SlotState {
         private final VariantAssigner variantAssigner;
         private final Map<AlgorithmMetadata, Set<String>> requiredSlotsByAlgorithm;
+        private final Set<String> mandatorySlots;
 
+        /**
+         * @param requiredSlotsByAlgorithm the slots each algorithm's graph binds
+         * @param mandatorySlots slots that at least one algorithm declares required (not optional)
+         */
         SlotState(
                 VariantAssigner variantAssigner,
-                Map<AlgorithmMetadata, Set<String>> requiredSlotsByAlgorithm) {
+                Map<AlgorithmMetadata, Set<String>> requiredSlotsByAlgorithm,
+                Set<String> mandatorySlots) {
             this.variantAssigner = Objects.requireNonNull(variantAssigner, "variantAssigner must not be null");
             this.requiredSlotsByAlgorithm = Map.copyOf(
                     Objects.requireNonNull(requiredSlotsByAlgorithm, "requiredSlotsByAlgorithm must not be null"));
+            this.mandatorySlots = Set.copyOf(
+                    Objects.requireNonNull(mandatorySlots, "mandatorySlots must not be null"));
+        }
+
+        /** Returns this state with optional slots that do not exist in EMS no longer bound. */
+        SlotState withoutSlots(Set<String> absentSlots) {
+            Map<AlgorithmMetadata, Set<String>> remaining = new LinkedHashMap<>();
+            requiredSlotsByAlgorithm.forEach((metadata, slots) -> {
+                Set<String> kept = new LinkedHashSet<>(slots);
+                kept.removeAll(absentSlots);
+                remaining.put(metadata, kept);
+            });
+            return new SlotState(variantAssigner, remaining, mandatorySlots);
+        }
+
+        boolean isMandatory(String slotName) {
+            return mandatorySlots.contains(slotName);
         }
 
         int defaultVariantId() {

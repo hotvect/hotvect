@@ -19,72 +19,41 @@ example_result_base_dir = Path(os.path.dirname(os.path.realpath(__file__))) / "t
 def test_read_results():
     expected = {
         "algorithm_id": "example-algorithm@1.1.1",
-        "algorithm.pr_auc": {
-            "value": 0.005562758750636963,
-            "ci95_lower": 0.0053649898987606325,
-            "ci95_upper": 0.006263398258247414,
-        },
-        "algorithm.roc_auc": {
-            "value": 0.7954481367249178,
-            "ci95_lower": 0.7924082107414825,
-            "ci95_upper": 0.7977865292570848,
-        },
-        "diversity@10": {"value": 0.5389605324569872},
-        "diversity@30": {"value": 0.31078265891765283},
-        "diversity@5": {"value": 0.7129776800271087},
-        "impression.map_at_10": {"value": 0.005073945326479579},
-        "impression.map_at_50": {"value": 0.005326563142979179},
-        "impression.map_at_all": {"value": 0.0053234890023868536},
-        "impression.ndcg_at_10": {"value": 0.006412982533851097},
-        "impression.ndcg_at_50": {"value": 0.0085194559010677},
-        "impression.ndcg_at_all": {"value": 0.008574699913360101},
-        "map_at_10": {"value": 0.005358904300327959},
-        "map_at_50": {"value": 0.00556907716885868},
-        "map_at_all": {"value": 0.00556959610794158},
-        "max_memory_usage": 12341234,
-        "mean_throughput": 1234,
-        "ndcg_at_10": {"value": 0.006818835796431752},
-        "ndcg_at_50": {"value": 0.008758071563963004},
-        "ndcg_at_all": {"value": 0.008805847221075294},
-        "p50": 626158.0,
-        "p75": 1401592.6,
-        "p95": 4464158.4,
-        "p99": 11725205.4,
-        "p999": 35302789.4,
-        "pr_auc": {
-            "value": 0.0060868409998212965,
-            "ci95_lower": 0.005865690406792519,
-            "ci95_upper": 0.006414071194163521,
-        },
-        "roc_auc": {
-            "value": 0.8196221521258884,
-            "ci95_lower": 0.8159905500571191,
-            "ci95_upper": 0.8219820169826263,
-        },
-        "test_date": datetime.datetime(2022, 9, 3, 1, 2, 3, 123456, tzinfo=datetime.UTC),
+        "algorithm.roc_auc": {"value": 0.65, "ci95_lower": 0.60, "ci95_upper": 0.70},
+        "diversity@5": {"value": 0.6},
+        "impression.map_at_10": {"value": 0.3},
+        "map_at_10": {"value": 0.4},
+        "max_memory_usage": 1048576,
+        "mean_throughput": 1000.0,
+        "p50": 100000.0,
+        "p75": 200000.0,
+        "p95": 400000.0,
+        "p99": 800000.0,
+        "p999": 1600000.0,
+        "roc_auc": {"value": 0.75, "ci95_lower": 0.70, "ci95_upper": 0.80},
+        "test_date": datetime.datetime(2000, 1, 3, 1, 2, 3, 123456, tzinfo=datetime.UTC),
     }
 
     jsons = list_output_dirs(
         str(example_result_base_dir),
         algorithm_name_pattern="example*",
         algorithm_version_pattern="1.*",
-        from_including_test_date=datetime.date.fromisoformat("2022-09-03"),
-        to_including_test_date=datetime.date.fromisoformat("2022-09-03"),
+        from_including_test_date=datetime.date.fromisoformat("2000-01-03"),
+        to_including_test_date=datetime.date.fromisoformat("2000-01-03"),
     )
-    for result in jsons:
-        with open(os.path.join(result, "result.json")) as f:
-            parsed = json.load(f)
-            assert extract_evaluation(parsed) == expected
+    assert len(jsons) == 1
+    with open(os.path.join(jsons[0], "result.json")) as f:
+        assert extract_evaluation(json.load(f)) == expected
 
 
 def test_read_results_of_range():
     jsons = list_output_dirs(
         str(example_result_base_dir),
-        from_including_test_date=datetime.date(2022, 9, 3),
-        to_including_test_date=datetime.date(2022, 9, 3),
+        from_including_test_date=datetime.date(2000, 1, 3),
+        to_including_test_date=datetime.date(2000, 1, 3),
     )
     assert len(jsons) == 1
-    assert str(jsons[0]).endswith("example-algorithm@1.1.1/last_test_date_2022-09-03")
+    assert str(jsons[0]).endswith("example-algorithm@1.1.1/last_test_date_2000-01-03")
 
 
 def test_legacy_sagemaker_params_to_overrides():
@@ -152,12 +121,12 @@ def test_apply_training_container_handles_missing_spec():
     assert job_definition["AlgorithmSpecification"]["TrainingImage"] == "registry.example/hotvect:10.11.0"
 
 
-def test_algorithm_sagemaker_job_configuration_prefers_native_training_image_over_legacy_training_container():
+def test_algorithm_sagemaker_job_configuration_prefers_native_training_image_over_training_container():
     from hotvect.backtest import apply_algorithm_sagemaker_job_configuration
 
     job_definition = {"AlgorithmSpecification": {"TrainingImage": "template-image"}}
     algorithm_definition = {
-        "training_container": "legacy-training-container",
+        "training_container": "packaged-training-container",
         "sagemaker_training_job_definition": {"AlgorithmSpecification": {"TrainingImage": "native-training-image"}},
     }
 
@@ -212,12 +181,13 @@ def test_execute_on_sagemaker_rejects_overlong_training_job_name_before_submit(m
             *,
             algorithm_pipeline_context,
             algorithm_definition,
-            last_test_time,
+            training_cutoff_time,
             evaluation_func,
             parameter_version,
             execute_performance_test,
             encode_test_data,
             execute_audit,
+            data_environment,
         ):
             assert algorithm_definition == ("example-algorithm", {"hyperparameter_version": "hp-v1"})
             self.algorithm_definition = {"algorithm_name": "example-algorithm", "algorithm_version": "1.0.0"}
@@ -225,10 +195,10 @@ def test_execute_on_sagemaker_rejects_overlong_training_job_name_before_submit(m
             self.committed_algorithm_definition = self.algorithm_definition
             self.algorithm_definition_override = None
             self.parameter_version = parameter_version
-            self.last_test_time = last_test_time
+            self.training_cutoff_time = training_cutoff_time
 
     class DummyExecutor:
-        def __init__(self, *, algorithm_pipeline, training_job_definition, role_arn_to_assume):
+        def __init__(self, *, algorithm_pipeline, training_job_definition, role_arn_to_assume=None, session=None):
             executor_init_calls.append(training_job_definition["TrainingJobName"])
             self.algorithm_pipeline = algorithm_pipeline
             self.training_job_name = training_job_definition["TrainingJobName"]
@@ -239,7 +209,7 @@ def test_execute_on_sagemaker_rejects_overlong_training_job_name_before_submit(m
     monkeypatch.setattr(backtest_module, "AlgorithmPipeline", DummyAlgorithmPipeline)
     monkeypatch.setattr(backtest_module.BacktestPipeline, "_attach_input_data_config", lambda *args, **kwargs: None)
     monkeypatch.setitem(
-        sys.modules, "hotvect.sagemaker", types.SimpleNamespace(SagemakerTrainingExecutor=DummyExecutor)
+        sys.modules, "hotvect.sagemaker.execution", types.SimpleNamespace(SagemakerTrainingExecutor=DummyExecutor)
     )
 
     pipeline = backtest_module.BacktestPipeline(
@@ -249,7 +219,7 @@ def test_execute_on_sagemaker_rejects_overlong_training_job_name_before_submit(m
         output_base_dir=str(tmp_path / "out"),
         hyperparameter_base_dir=str(tmp_path / "hp"),
         evaluation_function=lambda path: {},
-        last_test_time=datetime.date(2026, 3, 26),
+        training_cutoff_time=datetime.date(2000, 3, 26),
         number_of_runs=1,
     )
 
@@ -257,7 +227,7 @@ def test_execute_on_sagemaker_rejects_overlong_training_job_name_before_submit(m
         pipeline._execute_on_sagemaker(
             algorithm_spec=AlgorithmSpec("example-algorithm", tmp_path / "algo.jar", "abcdef1234567890"),
             algorithm_definition_override={"hyperparameter_version": "hp-v1"},
-            last_test_time=datetime.date(2026, 3, 26),
+            training_cutoff_time=datetime.date(2000, 3, 26),
             number_of_runs=1,
             system_performance_test=True,
             jvm_options=[],
@@ -281,12 +251,13 @@ def test_execute_on_sagemaker_returns_submission_manifest(monkeypatch, tmp_path)
             *,
             algorithm_pipeline_context,
             algorithm_definition,
-            last_test_time,
+            training_cutoff_time,
             evaluation_func,
             parameter_version,
             execute_performance_test,
             encode_test_data,
             execute_audit,
+            data_environment,
         ):
             assert algorithm_definition == ("example-algorithm", {"hyperparameter_version": "hp-v1"})
             pipeline_contexts.append(algorithm_pipeline_context)
@@ -295,13 +266,13 @@ def test_execute_on_sagemaker_returns_submission_manifest(monkeypatch, tmp_path)
             self.committed_algorithm_definition = self.algorithm_definition
             self.algorithm_definition_override = None
             self.parameter_version = parameter_version
-            self.last_test_time = last_test_time
+            self.training_cutoff_time = training_cutoff_time
 
         def hyperparameter_slug(self):
             return "pv1"
 
     class DummyExecutor:
-        def __init__(self, *, algorithm_pipeline, training_job_definition, role_arn_to_assume):
+        def __init__(self, *, algorithm_pipeline, training_job_definition, role_arn_to_assume=None, session=None):
             self.algorithm_pipeline = algorithm_pipeline
             self.training_job_name = training_job_definition["TrainingJobName"]
 
@@ -320,7 +291,7 @@ def test_execute_on_sagemaker_returns_submission_manifest(monkeypatch, tmp_path)
     monkeypatch.setattr(backtest_module, "AlgorithmPipeline", DummyAlgorithmPipeline)
     monkeypatch.setattr(backtest_module.BacktestPipeline, "_attach_input_data_config", lambda *args, **kwargs: None)
     monkeypatch.setitem(
-        sys.modules, "hotvect.sagemaker", types.SimpleNamespace(SagemakerTrainingExecutor=DummyExecutor)
+        sys.modules, "hotvect.sagemaker.execution", types.SimpleNamespace(SagemakerTrainingExecutor=DummyExecutor)
     )
 
     pipeline = backtest_module.BacktestPipeline(
@@ -330,14 +301,14 @@ def test_execute_on_sagemaker_returns_submission_manifest(monkeypatch, tmp_path)
         output_base_dir=str(tmp_path / "out"),
         hyperparameter_base_dir=str(tmp_path / "hp"),
         evaluation_function=lambda path: {},
-        last_test_time=datetime.date(2026, 3, 26),
+        training_cutoff_time=datetime.date(2000, 3, 26),
         number_of_runs=1,
     )
 
     result = pipeline._execute_on_sagemaker(
         algorithm_spec=AlgorithmSpec("example-algorithm", tmp_path / "algo.jar", "abcdef1234567890"),
         algorithm_definition_override={"hyperparameter_version": "hp-v1"},
-        last_test_time=datetime.date(2026, 3, 26),
+        training_cutoff_time=datetime.date(2000, 3, 26),
         number_of_runs=1,
         system_performance_test=True,
         jvm_options=[],
@@ -374,12 +345,13 @@ def test_execute_on_sagemaker_reapplies_cli_job_overrides_after_algorithm_overri
             *,
             algorithm_pipeline_context,
             algorithm_definition,
-            last_test_time,
+            training_cutoff_time,
             evaluation_func,
             parameter_version,
             execute_performance_test,
             encode_test_data,
             execute_audit,
+            data_environment,
         ):
             self.algorithm_definition = {
                 "algorithm_name": "example-algorithm",
@@ -399,13 +371,13 @@ def test_execute_on_sagemaker_reapplies_cli_job_overrides_after_algorithm_overri
             self.committed_algorithm_definition = self.algorithm_definition
             self.algorithm_definition_override = None
             self.parameter_version = parameter_version
-            self.last_test_time = last_test_time
+            self.training_cutoff_time = training_cutoff_time
 
         def hyperparameter_slug(self):
             return "pv1"
 
     class DummyExecutor:
-        def __init__(self, *, algorithm_pipeline, training_job_definition, role_arn_to_assume):
+        def __init__(self, *, algorithm_pipeline, training_job_definition, role_arn_to_assume=None, session=None):
             captured["job_def"] = training_job_definition
             self.algorithm_pipeline = algorithm_pipeline
             self.training_job_name = training_job_definition["TrainingJobName"]
@@ -423,7 +395,7 @@ def test_execute_on_sagemaker_reapplies_cli_job_overrides_after_algorithm_overri
     monkeypatch.setattr(backtest_module, "AlgorithmPipeline", DummyAlgorithmPipeline)
     monkeypatch.setattr(backtest_module.BacktestPipeline, "_attach_input_data_config", lambda *args, **kwargs: None)
     monkeypatch.setitem(
-        sys.modules, "hotvect.sagemaker", types.SimpleNamespace(SagemakerTrainingExecutor=DummyExecutor)
+        sys.modules, "hotvect.sagemaker.execution", types.SimpleNamespace(SagemakerTrainingExecutor=DummyExecutor)
     )
 
     pipeline = backtest_module.BacktestPipeline(
@@ -433,14 +405,14 @@ def test_execute_on_sagemaker_reapplies_cli_job_overrides_after_algorithm_overri
         output_base_dir=str(tmp_path / "out"),
         hyperparameter_base_dir=str(tmp_path / "hp"),
         evaluation_function=lambda path: {},
-        last_test_time=datetime.date(2026, 3, 26),
+        training_cutoff_time=datetime.date(2000, 3, 26),
         number_of_runs=1,
     )
 
     pipeline._execute_on_sagemaker(
         algorithm_spec=AlgorithmSpec("example-algorithm", tmp_path / "algo.jar", "abcdef1234567890"),
         algorithm_definition_override=None,
-        last_test_time=datetime.date(2026, 3, 26),
+        training_cutoff_time=datetime.date(2000, 3, 26),
         number_of_runs=1,
         system_performance_test=True,
         jvm_options=[],
@@ -479,12 +451,13 @@ def test_execute_on_sagemaker_uses_algorithm_training_container_over_template_tr
             *,
             algorithm_pipeline_context,
             algorithm_definition,
-            last_test_time,
+            training_cutoff_time,
             evaluation_func,
             parameter_version,
             execute_performance_test,
             encode_test_data,
             execute_audit,
+            data_environment,
         ):
             self.algorithm_definition = {
                 "algorithm_name": "example-algorithm",
@@ -495,13 +468,13 @@ def test_execute_on_sagemaker_uses_algorithm_training_container_over_template_tr
             self.committed_algorithm_definition = self.algorithm_definition
             self.algorithm_definition_override = None
             self.parameter_version = parameter_version
-            self.last_test_time = last_test_time
+            self.training_cutoff_time = training_cutoff_time
 
         def hyperparameter_slug(self):
             return "pv1"
 
     class DummyExecutor:
-        def __init__(self, *, algorithm_pipeline, training_job_definition, role_arn_to_assume):
+        def __init__(self, *, algorithm_pipeline, training_job_definition, role_arn_to_assume=None, session=None):
             captured["job_def"] = training_job_definition
             self.algorithm_pipeline = algorithm_pipeline
             self.training_job_name = training_job_definition["TrainingJobName"]
@@ -519,7 +492,7 @@ def test_execute_on_sagemaker_uses_algorithm_training_container_over_template_tr
     monkeypatch.setattr(backtest_module, "AlgorithmPipeline", DummyAlgorithmPipeline)
     monkeypatch.setattr(backtest_module.BacktestPipeline, "_attach_input_data_config", lambda *args, **kwargs: None)
     monkeypatch.setitem(
-        sys.modules, "hotvect.sagemaker", types.SimpleNamespace(SagemakerTrainingExecutor=DummyExecutor)
+        sys.modules, "hotvect.sagemaker.execution", types.SimpleNamespace(SagemakerTrainingExecutor=DummyExecutor)
     )
 
     pipeline = backtest_module.BacktestPipeline(
@@ -529,14 +502,14 @@ def test_execute_on_sagemaker_uses_algorithm_training_container_over_template_tr
         output_base_dir=str(tmp_path / "out"),
         hyperparameter_base_dir=str(tmp_path / "hp"),
         evaluation_function=lambda path: {},
-        last_test_time=datetime.date(2026, 3, 26),
+        training_cutoff_time=datetime.date(2000, 3, 26),
         number_of_runs=1,
     )
 
     pipeline._execute_on_sagemaker(
         algorithm_spec=AlgorithmSpec("example-algorithm", tmp_path / "algo.jar", "abcdef1234567890"),
         algorithm_definition_override=None,
-        last_test_time=datetime.date(2026, 3, 26),
+        training_cutoff_time=datetime.date(2000, 3, 26),
         number_of_runs=1,
         system_performance_test=True,
         jvm_options=[],
@@ -567,12 +540,13 @@ def test_execute_on_sagemaker_applies_algorithm_override_layer_over_committed_de
             *,
             algorithm_pipeline_context,
             algorithm_definition,
-            last_test_time,
+            training_cutoff_time,
             evaluation_func,
             parameter_version,
             execute_performance_test,
             encode_test_data,
             execute_audit,
+            data_environment,
         ):
             self.committed_algorithm_definition = {
                 "algorithm_name": "example-algorithm",
@@ -596,13 +570,13 @@ def test_execute_on_sagemaker_applies_algorithm_override_layer_over_committed_de
             }
             self.algorithm_name = "example-algorithm"
             self.parameter_version = parameter_version
-            self.last_test_time = last_test_time
+            self.training_cutoff_time = training_cutoff_time
 
         def hyperparameter_slug(self):
             return "pv1"
 
     class DummyExecutor:
-        def __init__(self, *, algorithm_pipeline, training_job_definition, role_arn_to_assume):
+        def __init__(self, *, algorithm_pipeline, training_job_definition, role_arn_to_assume=None, session=None):
             captured["job_def"] = training_job_definition
             self.algorithm_pipeline = algorithm_pipeline
             self.training_job_name = training_job_definition["TrainingJobName"]
@@ -620,7 +594,7 @@ def test_execute_on_sagemaker_applies_algorithm_override_layer_over_committed_de
     monkeypatch.setattr(backtest_module, "AlgorithmPipeline", DummyAlgorithmPipeline)
     monkeypatch.setattr(backtest_module.BacktestPipeline, "_attach_input_data_config", lambda *args, **kwargs: None)
     monkeypatch.setitem(
-        sys.modules, "hotvect.sagemaker", types.SimpleNamespace(SagemakerTrainingExecutor=DummyExecutor)
+        sys.modules, "hotvect.sagemaker.execution", types.SimpleNamespace(SagemakerTrainingExecutor=DummyExecutor)
     )
 
     pipeline = backtest_module.BacktestPipeline(
@@ -630,14 +604,14 @@ def test_execute_on_sagemaker_applies_algorithm_override_layer_over_committed_de
         output_base_dir=str(tmp_path / "out"),
         hyperparameter_base_dir=str(tmp_path / "hp"),
         evaluation_function=lambda path: {},
-        last_test_time=datetime.date(2026, 3, 26),
+        training_cutoff_time=datetime.date(2000, 3, 26),
         number_of_runs=1,
     )
 
     pipeline._execute_on_sagemaker(
         algorithm_spec=AlgorithmSpec("example-algorithm", tmp_path / "algo.jar", "abcdef1234567890"),
         algorithm_definition_override={"training_container": "override-training-container"},
-        last_test_time=datetime.date(2026, 3, 26),
+        training_cutoff_time=datetime.date(2000, 3, 26),
         number_of_runs=1,
         system_performance_test=True,
         jvm_options=[],
@@ -670,12 +644,13 @@ def test_execute_on_sagemaker_preserves_explicit_empty_override_layer(monkeypatc
             *,
             algorithm_pipeline_context,
             algorithm_definition,
-            last_test_time,
+            training_cutoff_time,
             evaluation_func,
             parameter_version,
             execute_performance_test,
             encode_test_data,
             execute_audit,
+            data_environment,
         ):
             self.committed_algorithm_definition = {
                 "algorithm_name": "example-algorithm",
@@ -686,13 +661,13 @@ def test_execute_on_sagemaker_preserves_explicit_empty_override_layer(monkeypatc
             self.algorithm_definition = copy.deepcopy(self.committed_algorithm_definition)
             self.algorithm_name = "example-algorithm"
             self.parameter_version = parameter_version
-            self.last_test_time = last_test_time
+            self.training_cutoff_time = training_cutoff_time
 
         def hyperparameter_slug(self):
             return "pv1"
 
     class DummyExecutor:
-        def __init__(self, *, algorithm_pipeline, training_job_definition, role_arn_to_assume):
+        def __init__(self, *, algorithm_pipeline, training_job_definition, role_arn_to_assume=None, session=None):
             self.algorithm_pipeline = algorithm_pipeline
             self.training_job_name = training_job_definition["TrainingJobName"]
 
@@ -716,7 +691,7 @@ def test_execute_on_sagemaker_preserves_explicit_empty_override_layer(monkeypatc
     monkeypatch.setattr(backtest_module, "apply_algorithm_sagemaker_job_configuration", tracking_apply)
     monkeypatch.setattr(backtest_module.BacktestPipeline, "_attach_input_data_config", lambda *args, **kwargs: None)
     monkeypatch.setitem(
-        sys.modules, "hotvect.sagemaker", types.SimpleNamespace(SagemakerTrainingExecutor=DummyExecutor)
+        sys.modules, "hotvect.sagemaker.execution", types.SimpleNamespace(SagemakerTrainingExecutor=DummyExecutor)
     )
 
     pipeline = backtest_module.BacktestPipeline(
@@ -726,14 +701,14 @@ def test_execute_on_sagemaker_preserves_explicit_empty_override_layer(monkeypatc
         output_base_dir=str(tmp_path / "out"),
         hyperparameter_base_dir=str(tmp_path / "hp"),
         evaluation_function=lambda path: {},
-        last_test_time=datetime.date(2026, 3, 26),
+        training_cutoff_time=datetime.date(2000, 3, 26),
         number_of_runs=1,
     )
 
     pipeline._execute_on_sagemaker(
         algorithm_spec=AlgorithmSpec("example-algorithm", tmp_path / "algo.jar", "abcdef1234567890"),
         algorithm_definition_override={},
-        last_test_time=datetime.date(2026, 3, 26),
+        training_cutoff_time=datetime.date(2000, 3, 26),
         number_of_runs=1,
         system_performance_test=True,
         jvm_options=[],
@@ -780,7 +755,7 @@ def test_run_all_rejects_local_prewarm_before_preparing_algorithm(
         output_base_dir=str(tmp_path / "out"),
         hyperparameter_base_dir=str(tmp_path / "hp"),
         evaluation_function=lambda _: {},
-        last_test_time=datetime.date(2026, 3, 26),
+        training_cutoff_time=datetime.date(2000, 3, 26),
         number_of_runs=1,
         prewarm_encode_cache=prewarm_encode_cache,
         prewarm_instance_type=prewarm_instance_type,
@@ -820,7 +795,7 @@ def test_run_all_passes_only_override_fragment_to_execution(monkeypatch, tmp_pat
         output_base_dir=str(tmp_path / "out"),
         hyperparameter_base_dir=str(tmp_path / "hp"),
         evaluation_function=lambda path: {},
-        last_test_time=datetime.date(2026, 3, 26),
+        training_cutoff_time=datetime.date(2000, 3, 26),
         number_of_runs=1,
         algorithm_definition_override=override_fragment,
         algorithm_definition_override_metadata={"reasons": ["test override"], "files": ["/tmp/override.json"]},
@@ -870,7 +845,7 @@ def test_run_all_passes_only_override_fragment_to_execution(monkeypatch, tmp_pat
 
 def test_execute_on_sagemaker_uses_effective_hyperparameter_version_for_job_name(monkeypatch, tmp_path):
     import hotvect.backtest as backtest_module
-    from hotvect.sagemaker_job_name import compute_hph
+    from hotvect.sagemaker.job_name import compute_hph
     from hotvect.utils import AlgorithmSpec
 
     captured = {}
@@ -881,12 +856,13 @@ def test_execute_on_sagemaker_uses_effective_hyperparameter_version_for_job_name
             *,
             algorithm_pipeline_context,
             algorithm_definition,
-            last_test_time,
+            training_cutoff_time,
             evaluation_func,
             parameter_version,
             execute_performance_test,
             encode_test_data,
             execute_audit,
+            data_environment,
         ):
             assert algorithm_definition == ("example-algorithm", None)
             self.algorithm_definition = {"hyperparameter_version": "hp-from-base"}
@@ -895,10 +871,10 @@ def test_execute_on_sagemaker_uses_effective_hyperparameter_version_for_job_name
             self.algorithm_definition_override = None
             self.hyper_parameter_version = "hp-from-base"
             self.parameter_version = parameter_version
-            self.last_test_time = last_test_time
+            self.training_cutoff_time = training_cutoff_time
 
     class DummyExecutor:
-        def __init__(self, *, algorithm_pipeline, training_job_definition, role_arn_to_assume):
+        def __init__(self, *, algorithm_pipeline, training_job_definition, role_arn_to_assume=None, session=None):
             captured["training_job_name"] = training_job_definition["TrainingJobName"]
             self.algorithm_pipeline = algorithm_pipeline
             self.training_job_name = training_job_definition["TrainingJobName"]
@@ -916,7 +892,7 @@ def test_execute_on_sagemaker_uses_effective_hyperparameter_version_for_job_name
     monkeypatch.setattr(backtest_module, "AlgorithmPipeline", DummyAlgorithmPipeline)
     monkeypatch.setattr(backtest_module.BacktestPipeline, "_attach_input_data_config", lambda *args, **kwargs: None)
     monkeypatch.setitem(
-        sys.modules, "hotvect.sagemaker", types.SimpleNamespace(SagemakerTrainingExecutor=DummyExecutor)
+        sys.modules, "hotvect.sagemaker.execution", types.SimpleNamespace(SagemakerTrainingExecutor=DummyExecutor)
     )
 
     pipeline = backtest_module.BacktestPipeline(
@@ -926,14 +902,14 @@ def test_execute_on_sagemaker_uses_effective_hyperparameter_version_for_job_name
         output_base_dir=str(tmp_path / "out"),
         hyperparameter_base_dir=str(tmp_path / "hp"),
         evaluation_function=lambda path: {},
-        last_test_time=datetime.date(2026, 3, 26),
+        training_cutoff_time=datetime.date(2000, 3, 26),
         number_of_runs=1,
     )
 
     pipeline._execute_on_sagemaker(
         algorithm_spec=AlgorithmSpec("example-algorithm", tmp_path / "algo.jar", "abcdef1234567890"),
         algorithm_definition_override=None,
-        last_test_time=datetime.date(2026, 3, 26),
+        training_cutoff_time=datetime.date(2000, 3, 26),
         number_of_runs=1,
         system_performance_test=True,
         jvm_options=[],
@@ -945,7 +921,7 @@ def test_execute_on_sagemaker_uses_effective_hyperparameter_version_for_job_name
         role_arn_to_assume=None,
     )
 
-    assert captured["training_job_name"] == f"bt-demo-abcdef-{compute_hph('hp-from-base')}-2026-03-26"
+    assert captured["training_job_name"] == f"bt-demo-abcdef-{compute_hph('hp-from-base')}-20000326T000000Z"
 
 
 def test_prewarm_submits_top_level_jobs_before_waiting_with_fresh_attempt_names(monkeypatch, tmp_path):
@@ -964,16 +940,16 @@ def test_prewarm_submits_top_level_jobs_before_waiting_with_fresh_attempt_names(
             *,
             algorithm_pipeline_context,
             algorithm_definition,
-            last_test_time,
+            training_cutoff_time,
             evaluation_func,
-            parameter_version,
+            parameter_version=None,
             execute_performance_test,
             encode_test_data,
             execute_audit,
             run_target="evaluate",
             encode_partition_dates_by_algorithm=None,
         ):
-            pipeline_constructions.append(last_test_time)
+            pipeline_constructions.append(training_cutoff_time)
             if isinstance(algorithm_definition, tuple):
                 self.algorithm_name = "example-algorithm"
                 self.algorithm_definition = {"algorithm_name": "example-algorithm", "algorithm_version": "1.2.3"}
@@ -984,13 +960,18 @@ def test_prewarm_submits_top_level_jobs_before_waiting_with_fresh_attempt_names(
             self.algorithm_definition_override = None
             self.dependency_pipelines = {}
             self.hyper_parameter_version = ""
-            self.parameter_version = parameter_version
-            self.last_test_time = last_test_time
+            self.parameter_version = parameter_version or backtest_module.make_parameter_id(
+                training_cutoff_time, "test"
+            )
+            self.training_cutoff_time = training_cutoff_time
             self.run_target = run_target
             self.encode_partition_dates_by_algorithm = encode_partition_dates_by_algorithm
 
-        def _training_dates_for_last_test_time(self, last_test_time):
-            return [last_test_time - datetime.timedelta(days=1), last_test_time - datetime.timedelta(days=2)]
+        def _training_dates_for_training_cutoff_time(self, training_cutoff_time):
+            return [
+                training_cutoff_time - datetime.timedelta(days=1),
+                training_cutoff_time - datetime.timedelta(days=2),
+            ]
 
         def _uses_encode_partition_cache(self):
             return True
@@ -1005,7 +986,7 @@ def test_prewarm_submits_top_level_jobs_before_waiting_with_fresh_attempt_names(
             return "s3://bucket/cache"
 
     class DummyExecutor:
-        def __init__(self, *, algorithm_pipeline, training_job_definition, role_arn_to_assume):
+        def __init__(self, *, algorithm_pipeline, training_job_definition, role_arn_to_assume=None, session=None):
             self.algorithm_pipeline = algorithm_pipeline
             self.training_job_definition = training_job_definition
             self.training_job_name = training_job_definition["TrainingJobName"]
@@ -1013,7 +994,7 @@ def test_prewarm_submits_top_level_jobs_before_waiting_with_fresh_attempt_names(
 
         def run(self):
             events.append(("run", self.training_job_name))
-            return {"TrainingJobArn": f"arn:aws:sagemaker:eu-central-1:123456789012:training-job/{self.training_job_name}"}
+            return {"TrainingJobArn": f"arn:aws:sagemaker:eu-central-1:123:training-job/{self.training_job_name}"}
 
         def wait_for_sagemaker_job_completion(self):
             events.append(("wait", self.training_job_name))
@@ -1039,7 +1020,7 @@ def test_prewarm_submits_top_level_jobs_before_waiting_with_fresh_attempt_names(
         output_base_dir=str(tmp_path / "out"),
         hyperparameter_base_dir=str(tmp_path / "hp"),
         evaluation_function=lambda path: {},
-        last_test_time=datetime.date(2000, 3, 27),
+        training_cutoff_time=datetime.date(2000, 3, 27),
         number_of_runs=3,
         prewarm_encode_cache=True,
         prewarm_instance_type="ml.m7i.4xlarge",
@@ -1087,14 +1068,14 @@ def test_prewarm_submits_top_level_jobs_before_waiting_with_fresh_attempt_names(
     assert all(item[0].algorithm_name == "example-algorithm" for item in captured)
     assert all(item[1]["ResourceConfig"]["InstanceType"] == "ml.m7i.4xlarge" for item in captured)
     assert all(item[1]["ResourceConfig"]["InstanceCount"] == 1 for item in captured)
-    assert all(item[1]["HotvectSubmissionOptions"]["PreferredInstanceTypes"] == ["ml.m7i.4xlarge"] for item in captured)
+    assert all("HotvectSubmissionOptions" not in item[1] for item in captured)
     assert [item[0].parameter_version for item in captured] == [
-        "last_test_date_2000-03-27",
-        "last_test_date_2000-03-25",
+        "training_cutoff_time_20000327T000000Z-test",
+        "training_cutoff_time_20000325T000000Z-test",
     ]
     assert len({item[1]["TrainingJobName"] for item in captured}) == 2
 
-    from hotvect.sagemaker import SagemakerTrainingExecutor
+    from hotvect.sagemaker.execution import SagemakerTrainingExecutor
 
     for _, job_definition in captured:
         executor = SagemakerTrainingExecutor.__new__(SagemakerTrainingExecutor)
@@ -1151,7 +1132,7 @@ def test_prewarm_encode_partition_cache_plans_dates_from_dependency_pipeline(tmp
             dependency_pipelines={dependency.algorithm_name: dependency for dependency in dependencies},
             _uses_prebuilt_parameters=lambda: False,
             _uses_encode_partition_cache=lambda: uses_partition_cache,
-            _training_dates_for_last_test_time=lambda last_test_day: [
+            _training_dates_for_training_cutoff_time=lambda last_test_day: [
                 last_test_day - datetime.timedelta(days=day_offset) for day_offset in day_offsets
             ],
         )
@@ -1167,16 +1148,16 @@ def test_prewarm_encode_partition_cache_plans_dates_from_dependency_pipeline(tmp
 
     jobs = pipeline._build_encode_cache_prewarm_jobs(
         algorithm_pipeline=parent_pipeline,
-        last_test_days=[datetime.date(2026, 3, 27), datetime.date(2026, 3, 26)],
+        last_test_days=[datetime.date(2000, 3, 27), datetime.date(2000, 3, 26)],
     )
 
     assert [job.representative_last_test_day for job in jobs] == [
-        datetime.date(2026, 3, 27),
-        datetime.date(2026, 3, 26),
+        datetime.date(2000, 3, 27),
+        datetime.date(2000, 3, 26),
     ]
     assert [job.encode_partition_dates_by_algorithm for job in jobs] == [
-        {"child-algorithm": (datetime.date(2026, 3, 24), datetime.date(2026, 3, 23))},
-        {"child-algorithm": (datetime.date(2026, 3, 22),)},
+        {"child-algorithm": (datetime.date(2000, 3, 24), datetime.date(2000, 3, 23))},
+        {"child-algorithm": (datetime.date(2000, 3, 22),)},
     ]
 
 
@@ -1194,7 +1175,7 @@ def test_prewarm_does_not_descend_into_pinned_pipeline():
                 dependency_pipelines={},
                 _uses_prebuilt_parameters=lambda: False,
                 _uses_encode_partition_cache=lambda: True,
-                _training_dates_for_last_test_time=lambda last_test_day: [last_test_day],
+                _training_dates_for_training_cutoff_time=lambda last_test_day: [last_test_day],
             )
         },
         _uses_prebuilt_parameters=lambda: True,
@@ -1204,7 +1185,7 @@ def test_prewarm_does_not_descend_into_pinned_pipeline():
 
     jobs = pipeline._build_encode_cache_prewarm_jobs(
         algorithm_pipeline=pinned_pipeline,
-        last_test_days=[datetime.date(2026, 3, 27)],
+        last_test_days=[datetime.date(2000, 3, 27)],
     )
 
     assert jobs == []
@@ -1270,7 +1251,7 @@ def test_prewarm_encode_partition_cache_creates_required_parameter_contexts(tmp_
         dependency_pipelines={},
         _uses_prebuilt_parameters=lambda: False,
         _uses_encode_partition_cache=lambda: True,
-        _training_dates_for_last_test_time=lambda last_test_day: [
+        _training_dates_for_training_cutoff_time=lambda last_test_day: [
             last_test_day - datetime.timedelta(days=day_offset) for day_offset in (1, 2)
         ],
     )
@@ -1278,21 +1259,21 @@ def test_prewarm_encode_partition_cache_creates_required_parameter_contexts(tmp_
 
     jobs = pipeline._build_encode_cache_prewarm_jobs(
         algorithm_pipeline=algorithm_pipeline,
-        last_test_days=[datetime.date(2026, 3, 27), datetime.date(2026, 3, 26)],
+        last_test_days=[datetime.date(2000, 3, 27), datetime.date(2000, 3, 26)],
     )
 
     assert [job.representative_last_test_day for job in jobs] == [
-        datetime.date(2026, 3, 27),
-        datetime.date(2026, 3, 26),
+        datetime.date(2000, 3, 27),
+        datetime.date(2000, 3, 26),
     ]
     assert [job.encode_partition_dates_by_algorithm for job in jobs] == [
         {
             "child-algorithm": (
-                datetime.date(2026, 3, 26),
-                datetime.date(2026, 3, 25),
+                datetime.date(2000, 3, 26),
+                datetime.date(2000, 3, 25),
             )
         },
-        {"child-algorithm": (datetime.date(2026, 3, 24),)},
+        {"child-algorithm": (datetime.date(2000, 3, 24),)},
     ]
 
 
@@ -1305,7 +1286,7 @@ def test_prewarm_encode_partition_cache_assigns_dates_per_pipeline_for_mixed_win
             dependency_pipelines={dependency.algorithm_name: dependency for dependency in dependencies},
             _uses_prebuilt_parameters=lambda: False,
             _uses_encode_partition_cache=lambda: True,
-            _training_dates_for_last_test_time=lambda last_test_day: [
+            _training_dates_for_training_cutoff_time=lambda last_test_day: [
                 last_test_day - datetime.timedelta(days=day_offset) for day_offset in day_offsets
             ],
         )
@@ -1316,30 +1297,30 @@ def test_prewarm_encode_partition_cache_assigns_dates_per_pipeline_for_mixed_win
 
     jobs = pipeline._build_encode_cache_prewarm_jobs(
         algorithm_pipeline=parent_pipeline,
-        last_test_days=[datetime.date(2026, 3, 27), datetime.date(2026, 3, 26)],
+        last_test_days=[datetime.date(2000, 3, 27), datetime.date(2000, 3, 26)],
     )
 
     assert [job.representative_last_test_day for job in jobs] == [
-        datetime.date(2026, 3, 27),
-        datetime.date(2026, 3, 26),
+        datetime.date(2000, 3, 27),
+        datetime.date(2000, 3, 26),
     ]
     assert [job.encode_partition_dates_by_algorithm for job in jobs] == [
         {
             "child-algorithm": (
-                datetime.date(2026, 3, 26),
-                datetime.date(2026, 3, 25),
-                datetime.date(2026, 3, 23),
+                datetime.date(2000, 3, 26),
+                datetime.date(2000, 3, 25),
+                datetime.date(2000, 3, 23),
             ),
-            "parent-algorithm": (datetime.date(2026, 3, 26),),
+            "parent-algorithm": (datetime.date(2000, 3, 26),),
         },
         {
             "child-algorithm": (
-                datetime.date(2026, 3, 24),
-                datetime.date(2026, 3, 22),
+                datetime.date(2000, 3, 24),
+                datetime.date(2000, 3, 22),
             ),
             "parent-algorithm": (
-                datetime.date(2026, 3, 25),
-                datetime.date(2026, 3, 24),
+                datetime.date(2000, 3, 25),
+                datetime.date(2000, 3, 24),
             ),
         },
     ]
@@ -1353,7 +1334,7 @@ def test_prewarm_encode_partition_cache_uses_minimum_compatible_contexts(tmp_pat
         dependency_pipelines={},
         _uses_prebuilt_parameters=lambda: False,
         _uses_encode_partition_cache=lambda: True,
-        _training_dates_for_last_test_time=lambda last_test_day: [
+        _training_dates_for_training_cutoff_time=lambda last_test_day: [
             last_test_day - datetime.timedelta(days=day_offset) for day_offset in (1, 2, 3)
         ],
     )
@@ -1362,52 +1343,52 @@ def test_prewarm_encode_partition_cache_uses_minimum_compatible_contexts(tmp_pat
     jobs = pipeline._build_encode_cache_prewarm_jobs(
         algorithm_pipeline=algorithm_pipeline,
         last_test_days=[
-            datetime.date(2026, 3, 27),
-            datetime.date(2026, 3, 26),
-            datetime.date(2026, 3, 25),
+            datetime.date(2000, 3, 27),
+            datetime.date(2000, 3, 26),
+            datetime.date(2000, 3, 25),
         ],
     )
 
     assert [job.encode_partition_dates_by_algorithm for job in jobs] == [
         {
             "child-algorithm": (
-                datetime.date(2026, 3, 26),
-                datetime.date(2026, 3, 25),
-                datetime.date(2026, 3, 24),
+                datetime.date(2000, 3, 26),
+                datetime.date(2000, 3, 25),
+                datetime.date(2000, 3, 24),
             )
         },
-        {"child-algorithm": (datetime.date(2026, 3, 23), datetime.date(2026, 3, 22))},
+        {"child-algorithm": (datetime.date(2000, 3, 23), datetime.date(2000, 3, 22))},
     ]
     assert [job.representative_last_test_day for job in jobs] == [
-        datetime.date(2026, 3, 27),
-        datetime.date(2026, 3, 25),
+        datetime.date(2000, 3, 27),
+        datetime.date(2000, 3, 25),
     ]
 
 
 def test_prewarm_encode_partition_cache_balancing_does_not_add_parameter_contexts(tmp_path):
     import hotvect.backtest as backtest_module
 
-    shared_dates = [datetime.date(2026, 3, 26), datetime.date(2026, 3, 25)]
+    shared_dates = [datetime.date(2000, 3, 26), datetime.date(2000, 3, 25)]
     algorithm_pipeline = types.SimpleNamespace(
         algorithm_name="child-algorithm",
         dependency_pipelines={},
         _uses_prebuilt_parameters=lambda: False,
         _uses_encode_partition_cache=lambda: True,
-        _training_dates_for_last_test_time=lambda _last_test_day: shared_dates,
+        _training_dates_for_training_cutoff_time=lambda _last_test_day: shared_dates,
     )
     pipeline = backtest_module.BacktestPipeline.__new__(backtest_module.BacktestPipeline)
 
     jobs = pipeline._build_encode_cache_prewarm_jobs(
         algorithm_pipeline=algorithm_pipeline,
         last_test_days=[
-            datetime.date(2026, 3, 27),
-            datetime.date(2026, 3, 26),
-            datetime.date(2026, 3, 25),
+            datetime.date(2000, 3, 27),
+            datetime.date(2000, 3, 26),
+            datetime.date(2000, 3, 25),
         ],
     )
 
     assert len(jobs) == 1
-    assert jobs[0].representative_last_test_day == datetime.date(2026, 3, 27)
+    assert jobs[0].representative_last_test_day == datetime.date(2000, 3, 27)
     assert jobs[0].encode_partition_dates_by_algorithm == {"child-algorithm": tuple(shared_dates)}
 
 
@@ -1415,14 +1396,14 @@ def test_prewarm_encode_partition_cache_expands_compatible_contexts():
     import hotvect.backtest as backtest_module
 
     last_test_days = [
-        datetime.date(2026, 3, 27),
-        datetime.date(2026, 3, 26),
-        datetime.date(2026, 3, 25),
+        datetime.date(2000, 3, 27),
+        datetime.date(2000, 3, 26),
+        datetime.date(2000, 3, 25),
     ]
     shared_partition_dates = (
-        datetime.date(2026, 3, 24),
-        datetime.date(2026, 3, 23),
-        datetime.date(2026, 3, 22),
+        datetime.date(2000, 3, 24),
+        datetime.date(2000, 3, 23),
+        datetime.date(2000, 3, 22),
     )
     valid_partition_dates_by_context = {last_test_day: shared_partition_dates for last_test_day in last_test_days}
     algorithm_pipeline = types.SimpleNamespace(
@@ -1430,7 +1411,7 @@ def test_prewarm_encode_partition_cache_expands_compatible_contexts():
         dependency_pipelines={},
         _uses_prebuilt_parameters=lambda: False,
         _uses_encode_partition_cache=lambda: True,
-        _training_dates_for_last_test_time=lambda last_test_day: valid_partition_dates_by_context[last_test_day],
+        _training_dates_for_training_cutoff_time=lambda last_test_day: valid_partition_dates_by_context[last_test_day],
     )
     pipeline = backtest_module.BacktestPipeline.__new__(backtest_module.BacktestPipeline)
 
@@ -1470,7 +1451,7 @@ def test_prewarm_encode_partition_cache_rejects_too_low_maximum_contexts():
         dependency_pipelines={},
         _uses_prebuilt_parameters=lambda: False,
         _uses_encode_partition_cache=lambda: True,
-        _training_dates_for_last_test_time=lambda last_test_day: [
+        _training_dates_for_training_cutoff_time=lambda last_test_day: [
             last_test_day - datetime.timedelta(days=day_offset) for day_offset in (1, 2)
         ],
     )
@@ -1479,7 +1460,7 @@ def test_prewarm_encode_partition_cache_rejects_too_low_maximum_contexts():
     with pytest.raises(ValueError, match="--prewarm-instance-count"):
         pipeline._build_encode_cache_prewarm_jobs(
             algorithm_pipeline=algorithm_pipeline,
-            last_test_days=[datetime.date(2026, 3, 27), datetime.date(2026, 3, 26)],
+            last_test_days=[datetime.date(2000, 3, 27), datetime.date(2000, 3, 26)],
             maximum_contexts=1,
         )
 
@@ -1495,7 +1476,7 @@ def test_prewarm_job_name_is_unique_per_attempt(monkeypatch, tmp_path):
         output_base_dir=str(tmp_path / "out"),
         hyperparameter_base_dir=str(tmp_path / "hp"),
         evaluation_function=lambda path: {},
-        last_test_time=datetime.date(2026, 3, 26),
+        training_cutoff_time=datetime.date(2000, 3, 26),
         number_of_runs=1,
     )
     algorithm_pipeline = types.SimpleNamespace(hyper_parameter_version="")
@@ -1506,13 +1487,13 @@ def test_prewarm_job_name_is_unique_per_attempt(monkeypatch, tmp_path):
         base_prefix="bt-demo",
         algorithm_spec=AlgorithmSpec("example-algorithm", tmp_path / "algo.jar", "abcdef1234567890"),
         algorithm_pipeline=algorithm_pipeline,
-        last_test_day=datetime.date(2026, 3, 26),
+        last_test_day=datetime.date(2000, 3, 26),
     )
     training_job_name_b = pipeline._prewarm_job_name(
         base_prefix="bt-demo",
         algorithm_spec=AlgorithmSpec("example-algorithm", tmp_path / "algo.jar", "abcdef1234567890"),
         algorithm_pipeline=algorithm_pipeline,
-        last_test_day=datetime.date(2026, 3, 26),
+        last_test_day=datetime.date(2000, 3, 26),
     )
 
     assert training_job_name_a != training_job_name_b
@@ -1532,16 +1513,18 @@ def test_run_one_cycle_locally_accepts_materialized_algorithm_definition_dict(mo
             *,
             algorithm_pipeline_context,
             algorithm_definition,
-            last_test_time,
+            training_cutoff_time,
             parameter_version,
             evaluation_func,
             execute_performance_test,
             encode_test_data,
             execute_audit,
+            data_environment,
         ):
             seen["algorithm_definition"] = algorithm_definition
+            self.parameter_version = parameter_version
             seen["parameter_version"] = parameter_version
-            seen["last_test_time"] = last_test_time
+            seen["training_cutoff_time"] = training_cutoff_time
 
         def run_all(self, clean):
             return {"clean": clean}
@@ -1556,8 +1539,8 @@ def test_run_one_cycle_locally_accepts_materialized_algorithm_definition_dict(mo
             output_base_path=tmp_path / "out",
         ),
         algorithm_definition={"algorithm_name": "example-algorithm", "algorithm_version": "1.2.3", "dependencies": []},
-        parameter_version="last_test_date_2026-03-26",
-        last_test_time=datetime.date(2026, 3, 26),
+        parameter_version="last_test_date_2000-03-26",
+        training_cutoff_time=datetime.date(2000, 3, 26),
         evaluation_function=lambda path: {},
         clean=True,
         system_performance_test=False,
@@ -1588,7 +1571,7 @@ def test_run_backtest_on_git_reference_cache_refresh_uses_effective_cache_base_d
         output_base_dir="/tmp/out",
         hyperparameter_base_dir="/tmp/hp",
         evaluation_function=lambda path: {},
-        last_test_time=datetime.date(2026, 2, 17),
+        training_cutoff_time=datetime.date(2000, 2, 17),
         number_of_runs=1,
         algorithm_definition_override={
             "hotvect_execution_parameters": {"cache_base_dir": "/tmp/cache", "cache": "run"}
@@ -1625,7 +1608,7 @@ def test_run_backtest_on_git_reference_cache_refresh_does_not_force_run_cache_mo
         output_base_dir="/tmp/out",
         hyperparameter_base_dir="/tmp/hp",
         evaluation_function=lambda path: {},
-        last_test_time=datetime.date(2026, 2, 17),
+        training_cutoff_time=datetime.date(2000, 2, 17),
         number_of_runs=1,
         algorithm_definition_override={"hotvect_execution_parameters": {"cache": "partition"}},
         cache_base_dir="s3://bucket/prefix/hotvect-cache",
@@ -1662,7 +1645,7 @@ def test_run_backtest_on_git_reference_prewarm_forces_partition_only_encode_cach
         output_base_dir="/tmp/out",
         hyperparameter_base_dir="/tmp/hp",
         evaluation_function=lambda path: {},
-        last_test_time=datetime.date(2026, 2, 17),
+        training_cutoff_time=datetime.date(2000, 2, 17),
         number_of_runs=1,
         algorithm_definition_override={
             "hotvect_execution_parameters": {
@@ -1715,7 +1698,7 @@ def test_run_backtest_on_git_references_passes_cache_settings_to_each_git_ref(mo
         output_base_dir="/tmp/out",
         hyperparameter_base_dir="/tmp/hp",
         evaluation_function=lambda path: {},
-        last_test_time=datetime.date(2026, 2, 17),
+        training_cutoff_time=datetime.date(2000, 2, 17),
         number_of_runs=1,
         concurrency_setting=ConcurrencySetting(
             total_backtest_pipelines=1,
@@ -1759,7 +1742,7 @@ def test_run_backtest_on_git_references_passes_prewarm_to_each_git_ref(monkeypat
         output_base_dir="/tmp/out",
         hyperparameter_base_dir="/tmp/hp",
         evaluation_function=lambda path: {},
-        last_test_time=datetime.date(2026, 2, 17),
+        training_cutoff_time=datetime.date(2000, 2, 17),
         number_of_runs=1,
         concurrency_setting=ConcurrencySetting(
             total_backtest_pipelines=1,
@@ -1798,7 +1781,7 @@ def test_run_backtest_on_git_references_preserves_explicit_empty_override_dict(m
         output_base_dir="/tmp/out",
         hyperparameter_base_dir="/tmp/hp",
         evaluation_function=lambda path: {},
-        last_test_time=datetime.date(2026, 2, 17),
+        training_cutoff_time=datetime.date(2000, 2, 17),
         number_of_runs=1,
         concurrency_setting=ConcurrencySetting(
             total_backtest_pipelines=1,
@@ -1811,6 +1794,45 @@ def test_run_backtest_on_git_references_preserves_explicit_empty_override_dict(m
     assert [r.algo_git_reference for r in results] == ["ref1", "ref2"]
     assert calls[0]["algorithm_definition_override"] == {}
     assert calls[1]["algorithm_definition_override"] == {"training_container": "override-image"}
+
+
+@pytest.mark.parametrize("job_time", ["2000-02-15", "20000215T000000Z", "20000215T234500Z"])
+def test_backtest_downloader_discovers_and_downloads_date_and_cutoff_jobs(job_time, tmp_path, monkeypatch):
+    from hotvect.backtest import SageMakerBacktestResultsDownloader
+
+    downloads = []
+
+    class FakeS3:
+        def download_file(self, bucket, key, destination):
+            downloads.append((bucket, key))
+            Path(destination).write_text("{}")
+
+    class FakeSession:
+        def __init__(self, **kwargs):
+            pass
+
+        def client(self, service_name):
+            assert service_name == "s3"
+            return FakeS3()
+
+    monkeypatch.setattr("boto3.Session", FakeSession)
+    downloader = SageMakerBacktestResultsDownloader(
+        s3_base_prefix="s3://bucket/prefix",
+        dest_base_dir=str(tmp_path),
+        from_including_test_date=datetime.date(2000, 2, 15),
+        to_including_test_date=datetime.date(2000, 2, 15),
+    )
+    key = f"prefix/job-{job_time}/algo@1.0.0/result.json"
+    relevant = {}
+    downloader._add_or_replace_key_if_relevant(
+        {"Key": key, "LastModified": datetime.datetime.now(datetime.UTC)}, relevant
+    )
+    assert list(relevant) == [
+        (datetime.datetime.fromisoformat(job_time).replace(tzinfo=datetime.UTC), "algo", "1.0.0", None)
+    ]
+    result = next(iter(relevant.values()))
+    downloader._download_result_from_s3(result, "algo@1.0.0/result.json", "result.json")
+    assert downloads == [("bucket", key)]
 
 
 def test_backtest_downloader_rejects_tar_path_traversal(tmp_path):
@@ -1836,13 +1858,14 @@ def test_backtest_downloader_rejects_tar_path_traversal(tmp_path):
     downloader._dest_base_dir.mkdir(parents=True, exist_ok=True)
 
     result = _SuccessfulSageMakerResultsComponents(
-        backtest_test_date="2026-02-15",
+        test_data_time=datetime.datetime(2000, 2, 15, tzinfo=datetime.UTC),
+        result_directory="last_test_date_2000-02-15",
         algorithm_name="algo",
         algorithm_version="1.0.0",
         training_job="job",
         hyperparameter=None,
         execution_date=datetime.datetime.now(datetime.UTC),
-        key="prefix/job-2026-02-15/algo@1.0.0/result.json",
+        key="prefix/job-2000-02-15/algo@1.0.0/result.json",
     )
 
     with pytest.raises(ValueError, match="outside base directory"):
@@ -1865,13 +1888,14 @@ def test_backtest_downloader_raises_download_error(tmp_path):
     downloader._dest_base_dir.mkdir(parents=True, exist_ok=True)
 
     result = _SuccessfulSageMakerResultsComponents(
-        backtest_test_date="2026-02-15",
+        test_data_time=datetime.datetime(2000, 2, 15, tzinfo=datetime.UTC),
+        result_directory="last_test_date_2000-02-15",
         algorithm_name="algo",
         algorithm_version="1.0.0",
         training_job="job",
         hyperparameter=None,
         execution_date=datetime.datetime.now(datetime.UTC),
-        key="prefix/job-2026-02-15/algo@1.0.0/result.json",
+        key="prefix/job-2000-02-15/algo@1.0.0/result.json",
     )
 
     with pytest.raises(RuntimeError, match="download failed"):
@@ -1879,20 +1903,22 @@ def test_backtest_downloader_raises_download_error(tmp_path):
 
 
 def test_backtest_downloader_rejects_unsafe_algorithm_components(tmp_path, monkeypatch):
-    import hotvect.backtest as backtest_module
     from hotvect.backtest import SageMakerBacktestResultsDownloader
 
     fake_s3_client = object()
 
     class FakeSession:
+        def __init__(self, **kwargs):
+            pass
+
         def client(self, service_name):
             assert service_name == "s3"
             return fake_s3_client
 
-    def mock_boto3_session():
+    def mock_boto3_session(**kwargs):
         return FakeSession()
 
-    monkeypatch.setattr(backtest_module.boto3, "Session", mock_boto3_session)
+    monkeypatch.setattr("boto3.Session", mock_boto3_session)
 
     downloader = SageMakerBacktestResultsDownloader(
         s3_base_prefix="s3://bucket/prefix",
@@ -1901,7 +1927,7 @@ def test_backtest_downloader_rejects_unsafe_algorithm_components(tmp_path, monke
 
     relevant = {}
     key = {
-        "Key": "prefix/job-2026-02-15/../../evil@1.0.0/result.json",
+        "Key": "prefix/job-2000-02-15/../../evil@1.0.0/result.json",
         "LastModified": datetime.datetime.now(datetime.UTC),
     }
 
@@ -1910,22 +1936,24 @@ def test_backtest_downloader_rejects_unsafe_algorithm_components(tmp_path, monke
 
 
 def test_backtest_downloader_applies_regexes_to_parsed_fields(tmp_path, monkeypatch):
-    import hotvect.backtest as backtest_module
     from hotvect.backtest import SageMakerBacktestResultsDownloader
 
     fake_s3_client = object()
 
     class FakeSession:
+        def __init__(self, **kwargs):
+            pass
+
         def client(self, service_name):
             assert service_name == "s3"
             return fake_s3_client
 
-    monkeypatch.setattr(backtest_module.boto3, "Session", FakeSession)
+    monkeypatch.setattr("boto3.Session", FakeSession)
 
     downloader = SageMakerBacktestResultsDownloader(
         s3_base_prefix="s3://bucket/prefix.with.regex-characters",
         dest_base_dir=str(tmp_path),
-        training_job_id_pattern=r"^exp-example-.*-test$",
+        training_job_id_pattern=r"^example-job-.*-trial$",
         algorithm_name_pattern=r"^example-ranking-algorithm$",
         algorithm_version_pattern=r"^1\.0\.1$",
     )
@@ -1934,7 +1962,7 @@ def test_backtest_downloader_applies_regexes_to_parsed_fields(tmp_path, monkeypa
     downloader._add_or_replace_key_if_relevant(
         {
             "Key": (
-                "prefix.with.regex-characters/exp-example-abc123-def456-test-2000-04-14/"
+                "prefix.with.regex-characters/example-job-alpha-beta-trial-2000-04-14/"
                 "example-ranking-algorithm@1.0.1-example-run/result.json"
             ),
             "LastModified": datetime.datetime.now(datetime.UTC),
@@ -1942,33 +1970,37 @@ def test_backtest_downloader_applies_regexes_to_parsed_fields(tmp_path, monkeypa
         relevant,
     )
 
-    assert list(relevant) == [("2000-04-14", "example-ranking-algorithm", "1.0.1", "example-run")]
+    assert list(relevant) == [
+        (datetime.datetime(2000, 4, 14, tzinfo=datetime.UTC), "example-ranking-algorithm", "1.0.1", "example-run")
+    ]
 
 
 @pytest.mark.parametrize(
     "key",
     [
-        "prefix/job-2026-06-15/algo@1.0.0-override/metadata/last_test_date_2026-06-15/result.json",
-        "prefix/job-2026-06-15/child@algo-1.0.0-override/metadata/deps/child@algo-10.1.0-override/last_test_date_2026-06-15/result.json",
+        "prefix/job-2000-06-15/algo@1.0.0-override/metadata/last_test_date_2000-06-15/result.json",
+        "prefix/job-2000-06-15/child@algo-1.0.0-override/metadata/deps/child@algo-10.1.0-override/last_test_date_2000-06-15/result.json",
     ],
 )
 def test_backtest_downloader_ignores_nested_composite_result_json_keys(
     key: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    import hotvect.backtest as backtest_module
     from hotvect.backtest import SageMakerBacktestResultsDownloader
 
     fake_s3_client = object()
 
     class FakeSession:
+        def __init__(self, **kwargs):
+            pass
+
         def client(self, service_name):
             assert service_name == "s3"
             return fake_s3_client
 
-    def mock_boto3_session():
+    def mock_boto3_session(**kwargs):
         return FakeSession()
 
-    monkeypatch.setattr(backtest_module.boto3, "Session", mock_boto3_session)
+    monkeypatch.setattr("boto3.Session", mock_boto3_session)
 
     downloader = SageMakerBacktestResultsDownloader(
         s3_base_prefix="s3://bucket/prefix",
@@ -1983,3 +2015,72 @@ def test_backtest_downloader_ignores_nested_composite_result_json_keys(
 
     downloader._add_or_replace_key_if_relevant(nested_key, relevant)
     assert relevant == {}
+
+
+@pytest.mark.parametrize(
+    "cutoff", ["2000-10-22T00:00:00+00:00", "2000-10-22T02:00:00+02:00", "2000-10-21T19:00:00-05:00"]
+)
+def test_public_backtest_normalizes_cutoff_before_naming_outputs(tmp_path, monkeypatch, cutoff):
+    from zipfile import ZipFile
+
+    from hotvect.backtest import BacktestPipeline
+    from hotvect.pyhotvect import AlgorithmPipeline
+    from hotvect.sagemaker.job_name import build_backtest_training_job_name
+    from hotvect.training.invocation import TrainingOptions
+    from hotvect.utils import AlgorithmSpec
+
+    jar = tmp_path / "algorithm.jar"
+    with ZipFile(jar, "w") as archive:
+        archive.writestr(
+            "state-algorithm-definition.json",
+            json.dumps(
+                {
+                    "algorithm_name": "state",
+                    "algorithm_version": "1.0.0",
+                    "snapshot_generator_factory_classname": "example.Factory",
+                    "source_data": {},
+                }
+            ),
+        )
+
+    def generate(self, *, stage, cmd):
+        assert stage == "generate-state"
+        request = json.loads(Path(cmd[cmd.index("--request") + 1]).read_text())
+        assert request["training_cutoff_time"] == "2000-10-22T00:00:00+00:00"
+        destination = Path(request["destination_dir"])
+        destination.mkdir(parents=True)
+        (destination / "state.txt").write_text("state")
+        Path(self._stage_metadata_file(stage)).write_text("{}")
+
+    monkeypatch.setattr(AlgorithmPipeline, "_stream_output_to_stage_log", generate)
+    pipeline = BacktestPipeline(
+        algo_repo_url="https://example.invalid/repo.git",
+        algo_git_reference="abcdef",
+        data_base_dir=str(tmp_path / "data"),
+        output_base_dir=str(tmp_path / "out"),
+        hyperparameter_base_dir=str(tmp_path / "hp"),
+        evaluation_function=lambda _: {},
+        training_cutoff_time=datetime.datetime.fromisoformat(cutoff),
+        number_of_runs=1,
+        training_options=TrainingOptions(),
+    )
+    monkeypatch.setattr(pipeline, "_prepare_algorithm_jar", lambda _: AlgorithmSpec("state", jar, "abcdef"))
+    result = pipeline.run_all(n_process=1, max_threads_per_process=1, system_performance_test=False, clean=False)
+    assert result.error is None
+    [iteration] = result.backtest_iteration_results
+    assert iteration.parameter_version.startswith("training_cutoff_time_20001022T000000Z-")
+    assert iteration.test_data_time == "2000-10-22T00:00:00+00:00"
+    [result_path] = (tmp_path / "out" / "meta").rglob("result.json")
+    assert result_path.parent.name == iteration.parameter_version
+    assert json.loads(result_path.read_text())["test_data_time"] == iteration.test_data_time
+    assert build_backtest_training_job_name(
+        prefix="bt",
+        git_commit_hash="abcdef",
+        hyperparameter_version="",
+        training_cutoff_time=datetime.datetime.fromisoformat(cutoff),
+    ) == build_backtest_training_job_name(
+        prefix="bt",
+        git_commit_hash="abcdef",
+        hyperparameter_version="",
+        training_cutoff_time=datetime.datetime.fromisoformat(iteration.test_data_time),
+    )

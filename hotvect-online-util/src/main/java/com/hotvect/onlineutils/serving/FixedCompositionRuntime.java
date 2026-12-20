@@ -3,8 +3,11 @@ package com.hotvect.onlineutils.serving;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.hotvect.api.algodefinition.AlgorithmDefinition;
 import com.hotvect.api.algodefinition.AlgorithmRuntimeId;
+import com.hotvect.api.algodefinition.outcome.OutcomeGenerator;
+import com.hotvect.api.data.OfflineRequest;
 import com.hotvect.api.data.Response;
 import com.hotvect.api.data.ranking.RankingRequest;
+import com.hotvect.api.data.topk.MultiThemedTopKResponse;
 import com.hotvect.api.data.topk.TopKRequest;
 import com.hotvect.api.execution.ExecutionContext;
 import com.hotvect.onlineutils.experimentmanagement.algodownload.AlgorithmDownloadClient;
@@ -44,11 +47,26 @@ public final class FixedCompositionRuntime implements AutoCloseable {
     }
 
     public <SHARED, ACTION> Response<ACTION> invoke(RankingRequest<SHARED, ACTION> request) {
-        return OfflineAlgorithmInvocation.invoke(context().algorithmInstance().algorithm(), request);
+        return AlgorithmInvocation.invoke(context().algorithmInstance().algorithm(), request);
     }
 
     public <SHARED, ACTION> Response<ACTION> invoke(TopKRequest<SHARED> request) {
-        return OfflineAlgorithmInvocation.invoke(context().algorithmInstance().algorithm(), request);
+        return AlgorithmInvocation.invoke(context().algorithmInstance().algorithm(), request);
+    }
+
+    public <SHARED, ACTION> MultiThemedTopKResponse<ACTION> invokeMultiThemedTopK(TopKRequest<SHARED> request) {
+        return AlgorithmInvocation.invokeMultiThemedTopK(context().algorithmInstance().algorithm(), request);
+    }
+
+    @SuppressWarnings("unchecked")
+    public <REQ extends OfflineRequest, OUTCOME> OutcomeGenerator<REQ, OUTCOME> outcomeGenerator() {
+        Object algorithm = context().algorithmInstance().algorithm();
+        if (!(algorithm instanceof OutcomeGenerator<?, ?> generator)) {
+            throw new IllegalStateException(
+                    "Fixed composition root " + rootDefinition().algorithmId()
+                            + " is not an OutcomeGenerator: " + algorithm.getClass().getName());
+        }
+        return (OutcomeGenerator<REQ, OUTCOME>) generator;
     }
 
     /** Returns the borrowed context, valid until this runtime closes. */
@@ -89,8 +107,15 @@ public final class FixedCompositionRuntime implements AutoCloseable {
                 downloadClient);
     }
 
+    /** Owns the selected root code for readers that only need its declared schema. */
+    public record RootArtifact(AlgorithmDefinition definition, ClassLoader classLoader, AutoCloseable owner)
+            implements AutoCloseable {
+        @Override public void close() throws Exception { owner.close(); }
+    }
+
     public static final class Builder {
         private Path compositionPath;
+        private OfflineRoot root;
         private final OfflineCompositionLoader.Options options = new OfflineCompositionLoader.Options();
 
         private Builder() {
@@ -98,6 +123,12 @@ public final class FixedCompositionRuntime implements AutoCloseable {
 
         public Builder composition(Path compositionPath) {
             this.compositionPath = Objects.requireNonNull(compositionPath, "compositionPath must not be null");
+            return this;
+        }
+
+        /** Binds a newly trained root; the source supplies its reachable external dependencies. */
+        public Builder root(OfflineRoot root) {
+            this.root = Objects.requireNonNull(root, "root must not be null");
             return this;
         }
 
@@ -147,17 +178,50 @@ public final class FixedCompositionRuntime implements AutoCloseable {
         }
 
         public FixedCompositionRuntime build() throws Exception {
+            return buildValidated(true);
+        }
+
+        /**
+         * Builds a fixed composition runtime whose root is an {@link OutcomeGenerator} rather than a
+         * serving algorithm, preserving full shared and replayable feature-state dependency loading.
+         */
+        public FixedCompositionRuntime buildOutcomeGenerator() throws Exception {
+            return buildValidated(false);
+        }
+
+        public RootArtifact inspectRootArtifact() throws Exception {
+            return OfflineCompositionLoader.load(options, (repository, client, resolveContext) -> {
+                var composition = FixedAlgorithmComposition.read(compositionPath);
+                if (root != null) composition = composition.withRoot(root);
+                var inspection = repository.inspectEffectiveAlgorithm(composition.algorithm(composition.root()),
+                        composition.rootDefinition());
+                return new RootArtifact(inspection.definition(), inspection.artifactClassLoader(),
+                        () -> Closeables.closeAll("Could not close root artifact", inspection, repository, client));
+            });
+        }
+
+        private FixedCompositionRuntime buildValidated(boolean servingRoot) throws Exception {
             Path selectedCompositionPath = Objects.requireNonNull(compositionPath, "composition is required");
             return OfflineCompositionLoader.load(options, (repository, downloadClient, resolveExecutionContext) -> {
                 FixedAlgorithmComposition composition = FixedAlgorithmComposition.read(selectedCompositionPath);
+                if (root != null) {
+                    composition = composition.withRoot(root);
+                }
                 try (FixedCompositionPreparer preparer = new FixedCompositionPreparer(composition, repository)) {
-                    AlgorithmDefinition rootDefinition = preparer.inspect();
+                    AlgorithmDefinition rootDefinition = preparer.inspect(root != null);
                     ExecutionContext executionContext = resolveExecutionContext.apply(List.of(rootDefinition));
                     AlgorithmRepository.CachedAlgorithmGraph rootGraph = preparer.prepareInspected(executionContext);
                     try {
-                        OfflineServingRootValidator.validate(
-                                "Fixed composition root " + composition.root(), rootGraph.instance());
-                        return new FixedCompositionRuntime(composition, repository, downloadClient, rootGraph);
+                        if (servingRoot) {
+                            OfflineServingRootValidator.validate(
+                                    "Fixed composition root " + composition.root(), rootGraph.instance());
+                        } else if (!(rootGraph.instance().algorithm() instanceof OutcomeGenerator<?, ?>)) {
+                            throw new IllegalArgumentException(
+                                    "Fixed composition root " + composition.root()
+                                            + " must implement OutcomeGenerator, got: "
+                                            + rootGraph.instance().algorithm().getClass().getName());
+                        }
+                        return new FixedCompositionRuntime(preparer.composition(), repository, downloadClient, rootGraph);
                     } catch (RuntimeException | Error failure) {
                         Closeables.closeAfterFailure(failure, rootGraph);
                         throw failure;
