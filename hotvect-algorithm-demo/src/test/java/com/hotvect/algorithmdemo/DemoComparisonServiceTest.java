@@ -91,6 +91,36 @@ class DemoComparisonServiceTest {
         assertEquals("missing", error.getDetails());
     }
 
+    @Test
+    void projectedExtraDataIsTheConsumerMetadataOfTheRunType() {
+        var search = OM.createObjectNode().put("type", "interactive_search");
+        search.putObject("metadata").put("title", "Boots");
+        search.putObject("additional_properties").put("debug", "only");
+        var themed = OM.createObjectNode().put("type", "themed_topk");
+        themed.putObject("action_list_metadata").put("title", "Theme");
+
+        assertEquals("{\"title\":\"Boots\"}", DemoComparisonService.responseExtraDataFromRun(search).toString());
+        assertEquals("{\"title\":\"Theme\"}", DemoComparisonService.responseExtraDataFromRun(themed).toString());
+        assertEquals("{}", DemoComparisonService.responseExtraDataFromRun(OM.createObjectNode().put("type", "topk"))
+                .toString());
+    }
+
+    @Test
+    void projectedCandidatesCarryOnlyConsumerExtraData() {
+        var run = OM.createObjectNode().put("type", "interactive_search");
+        run.putObject("metadata").put("title", "Boots");
+        var decisions = run.putArray("decisions");
+        var first = decisions.addObject().put("action_id", "sku-1");
+        first.putObject("metadata").put("lowest_price", 1299).put("campaign_id", "campaign");
+        first.putObject("additional_properties").put("lowest_price", 9999).put("retrieval_rank", 0);
+        decisions.addObject().put("action_id", "sku-2");
+
+        var response = DemoComparisonService.demoResponseFromRun(run, OM.createObjectNode());
+        assertEquals("[{\"id\":\"sku-1\",\"extra_data\":{\"lowest_price\":1299,\"campaign_id\":\"campaign\"}},"
+                + "{\"id\":\"sku-2\"}]", response.get("processed_candidates").toString());
+        assertEquals("{\"title\":\"Boots\"}", response.get("extra_data").toString());
+    }
+
     private static ArrayNode views(com.fasterxml.jackson.databind.node.ObjectNode... views) {
         ArrayNode out = OM.createArrayNode();
         for (com.fasterxml.jackson.databind.node.ObjectNode view : views) {

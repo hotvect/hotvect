@@ -47,8 +47,8 @@ against `hv <command> --help` when the working tree and installed package might 
 - **Overrides are recursive merges**. If you need to override a dependency algorithm, it must be nested under
   `dependencies.<dependency_algorithm_name>`. (See [Override files](../guides/patterns/override-files/index.md) and
   [Parent/child algorithms](../guides/patterns/parent-child/index.md).)
-- **Run-level caching is keyed by `parameter_version`** (default `last_test_date_YYYY-MM-DD`). A changed
-  `--last-test-time` normally changes that key. The date-partition encode cache is different: it intentionally reuses
+- **Run-level caching is keyed by `parameter_version`** (default `training_cutoff_time_YYYYMMDDTHHMMSSZ`). A changed
+  `--training-cutoff-time` normally changes that key. The date-partition encode cache is different: it intentionally reuses
   overlapping partitions across runs.
 - **Use an `s3://...` cache for SageMaker reuse across jobs**. Local cache paths are accepted but disappear with the
   container when the job ends.

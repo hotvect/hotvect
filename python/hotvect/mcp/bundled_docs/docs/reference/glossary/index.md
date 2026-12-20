@@ -35,7 +35,9 @@ Use these definitions when a guide or log assumes Hotvect vocabulary.
 | **Execution context** | Pair of workload mode (`REALTIME` or `BATCH`) and input semantic (`ONLINE` or `OFFLINE`) supplied to factories. |
 | **Feature** | Named value produced by transformation code for model input or downstream computation. |
 | **Hyperparameters** | Choices evaluated under an optional offline hyperparameter version. Accepted values must be committed under a new algorithm version before online use. |
+| **InteractiveSearch** | Search that also returns a future with suggested next requests. |
 | **Local-state storage** | Runtime capability that allocates an opaque private filesystem directory for an algorithm instance. It is separate from offline generated state and from a parameter package; the algorithm owns cleanup. |
+| **MultiThemedTopK** | Selection of ordered themed lists for one request. A positive `k` limits the number of themes. |
 | **Outer algorithm** | Public entrypoint targeted by a caller or top-level workflow. It can compose child algorithms. |
 | **Outcome** | Observation associated with a past decision, used for training or evaluation. |
 | **Parameter ID** | Identity recorded inside a parameter artifact for one training or state-generation result. |
@@ -43,15 +45,16 @@ Use these definitions when a guide or log assumes Hotvect vocabulary.
 | **Parameter version** | Offline workflow name for one parameter-producing run, commonly derived from its test-date anchor; it becomes the packaged parameter identity. |
 | **Parameter ZIP** | The current physical parameter-package format: model files, generated state, metadata, and any included child artifacts needed for inference. |
 | **Parameters** | Learned or generated inference-time values such as model weights, trees, lookup data, or thresholds. |
-| **Public shape** | Caller-facing decision interface: ranker, scorer, bulk scorer, TopK, or ThemedTopK. |
+| **Public shape** | Caller-facing decision interface. See the [shape and command matrix](../../concepts/complete-algorithm/index.md#which-surfaces-execute-each-shape). |
 | **Ranker** | Public shape that receives candidate actions and returns them as ordered decisions. |
 | **Reward** | Numeric training/evaluation signal derived from an observed outcome. |
 | **Reward function** | Algorithm-owned mapping from an offline outcome to its numeric reward. |
+| **Search** | Selection of actions for a query, with the total eligible count and ordered filters. |
 | **Shared value** | Request-level payload or derived value reused across candidate actions. |
 | **Slot** | Named runtime-selection domain with a default variant, active experiments, shard configuration, and forced assignments. |
 | **State generation** | Offline workflow role that materializes and optionally packages lookup data, aggregates, or other state. |
 | **TopK** | Algorithm shape that owns selecting up to `k` actions; unlike ranking, its request does not carry a candidate list. |
-| **ThemedTopK** | TopK shape whose response also carries an action-list ID and string metadata for the selected list. |
+| **ThemedTopK** | TopK shape whose response also carries an action-list ID and structured metadata for the selected list. |
 | **Transformer** | Algorithm-side component that produces a namespaced record of typed feature values for each action. Generated ranking transformers are the recommended path for feature-rich algorithms. |
 | **Variant** | Experiment or default choice that references a released algorithm and parameter identity plus assignment metadata. |
 | **Vectorizer** | Lower-level algorithm-side component that produces a fixed-order numerical `SparseVector` for each action. |

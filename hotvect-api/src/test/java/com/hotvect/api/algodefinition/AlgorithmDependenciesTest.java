@@ -26,6 +26,19 @@ class AlgorithmDependenciesTest {
     }
 
     @Test
+    void exposesAnOptionalDependencyOnlyWhenBound() {
+        Algorithm first = new Algorithm() {};
+        TypeToken<Algorithm> algorithmType = new TypeToken<>() {};
+        AlgorithmDependencies dependencies = new AlgorithmDependencies(Map.of(
+                "bound", instance("first", first, new TypeToken<Algorithm>() {})));
+
+        assertSame(first, dependencies.optional("bound", algorithmType).orElseThrow());
+        assertEquals(Optional.empty(), dependencies.optional("unbound", algorithmType));
+        assertThrows(IllegalArgumentException.class, () -> dependencies.optional(
+                "bound", new TypeToken<com.hotvect.api.algorithms.Scorer<String>>() {}));
+    }
+
+    @Test
     void exposesUncheckedSingletonSelections() {
         Algorithm first = new Algorithm() {};
         AlgorithmDependencies dependencies = new AlgorithmDependencies(Map.of(

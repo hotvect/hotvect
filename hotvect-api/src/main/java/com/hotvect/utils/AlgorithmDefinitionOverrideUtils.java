@@ -19,18 +19,23 @@ public final class AlgorithmDefinitionOverrideUtils {
             "hyperparameter_version",
             "hotvect_version",
             "dependencies",
-            "generator_factory_classname",
+            "snapshot_generator_factory_classname",
+            "patch_generator_factory_classname",
+            "generator_runtime",
             "decoder_factory_classname",
             "transformer_factory_classname",
             "vectorizer_factory_classname",
             "reward_function_factory_classname",
             "encoder_factory_classname",
             "algorithm_factory_classname",
+            "outcome_generator_factory_classname",
             "transformer_parameters",
             "vectorizer_parameters",
             "train_decoder_parameters",
             "test_decoder_parameters",
             "algorithm_parameters",
+            "outcome_generator_parameters",
+            "demo",
             "catboost_options",
             "train_data_spec",
             "test_data_spec",
@@ -40,11 +45,15 @@ public final class AlgorithmDefinitionOverrideUtils {
             "test_data_prefix",
             "number_of_training_days",
             "training_lag_days",
+            "preserve_training_data_partitions",
             "training_command",
+            "training",
+            "evaluation",
             "training_container",
             "git_describe",
             "source_data",
             "state_output_filename",
+            "parameter_updates",
             "hotvect_execution_parameters",
             "sagemaker_training_job_definition");
 
@@ -61,16 +70,15 @@ public final class AlgorithmDefinitionOverrideUtils {
     /**
      * Applies one override using the dependency rules for the selected execution mode.
      *
-     * <p>Offline execution treats statically shared dependencies as private. Their version suffixes
-     * are therefore accepted but normalized away, and their definitions may be patched by the
-     * enclosing experiment.</p>
+     * <p>Shared children retain their declared identity and cannot be patched by a parent,
+     * including during offline execution.</p>
      */
     public static JsonNode applyOverride(
             JsonNode baseDefinition,
             JsonNode overrideNode,
             AlgorithmDefinitionReader.DependencyResolution dependencyResolution) {
-        ObjectNode target = asObjectNode(baseDefinition, "Base algorithm definition");
-        ObjectNode patch = asObjectNode(overrideNode, "Algorithm definition override");
+        ObjectNode target = normalizeTraining(asObjectNode(baseDefinition, "Base algorithm definition"));
+        ObjectNode patch = normalizeTraining(asObjectNode(overrideNode, "Algorithm definition override"));
         AlgorithmDefinitionReader.DependencyResolution resolvedDependencyResolution =
                 java.util.Objects.requireNonNull(dependencyResolution, "dependencyResolution must not be null");
         validateOverrideFields(target, patch);
@@ -91,8 +99,8 @@ public final class AlgorithmDefinitionOverrideUtils {
             JsonNode baseFragment,
             JsonNode overrideNode,
             AlgorithmDefinitionReader.DependencyResolution dependencyResolution) {
-        ObjectNode target = asObjectNode(baseFragment, "Base algorithm definition override fragment");
-        ObjectNode patch = asObjectNode(overrideNode, "Algorithm definition override fragment");
+        ObjectNode target = normalizeTraining(asObjectNode(baseFragment, "Base algorithm definition override fragment"));
+        ObjectNode patch = normalizeTraining(asObjectNode(overrideNode, "Algorithm definition override fragment"));
         AlgorithmDefinitionReader.DependencyResolution resolvedDependencyResolution =
                 java.util.Objects.requireNonNull(dependencyResolution, "dependencyResolution must not be null");
         validateOverrideFragmentDependencyScopes(target, resolvedDependencyResolution);
@@ -110,12 +118,39 @@ public final class AlgorithmDefinitionOverrideUtils {
         return merged;
     }
 
+    private static ObjectNode normalizeTraining(ObjectNode definition) {
+        ObjectNode result = definition.deepCopy();
+        if (result.has("training_command")) {
+            JsonNode training = result.get("training");
+            checkArgument(training == null || (training.isObject() && !training.has("command")),
+                    "Declare training.command or training_command, not both");
+            ObjectNode normalized = training == null ? result.putObject("training") : (ObjectNode) training;
+            normalized.set("command", result.remove("training_command"));
+            org.slf4j.LoggerFactory.getLogger(AlgorithmDefinitionOverrideUtils.class)
+                    .warn("training_command is deprecated; use training.command");
+        }
+        JsonNode dependencies = result.get("dependencies");
+        if (dependencies != null && dependencies.isObject()) {
+            ObjectNode children = (ObjectNode) dependencies;
+            children.fieldNames().forEachRemaining(name -> {
+                if (children.get(name).isObject()) {
+                    children.set(name, normalizeTraining((ObjectNode) children.get(name)));
+                }
+            });
+        }
+        return result;
+    }
+
     private static ObjectNode asObjectNode(JsonNode node, String description) {
         checkArgument(node != null && node.isObject(), "%s must be a JSON object but was %s", description, node);
         return (ObjectNode) node;
     }
 
     private static void validateOverrideFields(ObjectNode target, ObjectNode patch) {
+        if (patch.has("generator_factory_classname")) {
+            throw new IllegalArgumentException("generator_factory_classname was renamed to "
+                    + "snapshot_generator_factory_classname in Hotvect v12; update the algorithm definition override");
+        }
         TreeSet<String> unknown = new TreeSet<>();
         patch.fieldNames().forEachRemaining(fieldName -> {
             if (!target.has(fieldName) && !ALGORITHM_DEFINITION_FIELDS.contains(fieldName)) {
@@ -144,6 +179,14 @@ public final class AlgorithmDefinitionOverrideUtils {
 
             if ("dependencies".equals(fieldName)) {
                 mergeDependencies(target, patchValue, validateDependenciesAgainstBase, dependencyResolution);
+            } else if ("training".equals(fieldName) && validateDependenciesAgainstBase
+                    && !target.has(fieldName) && patchValue.isObject()) {
+                // A normalized command-deletion patch must not create a null command.
+                ObjectNode training = JsonNodeFactory.instance.objectNode();
+                mergeGenericObject(training, (ObjectNode) patchValue);
+                if (!training.isEmpty()) {
+                    target.set(fieldName, training);
+                }
             } else {
                 mergeGenericField(target, fieldName, patchValue);
             }
@@ -218,10 +261,10 @@ public final class AlgorithmDefinitionOverrideUtils {
 
             DependencyEntry existing = mergedDependencies.get(childName);
             boolean scoped = existing != null && existing.declaration().has("scope");
-            boolean staticShared = scoped && "shared".equals(existing.declaration().path("scope").asText());
-            if (scoped
-                    && (!staticShared || dependencyResolution == AlgorithmDefinitionReader.DependencyResolution.ONLINE)
-                    && !childPatch.isEmpty()) {
+            if (scoped && !childName.equals(field.getKey())) {
+                throw new IllegalArgumentException("Scoped dependency overrides require an unversioned name: " + field.getKey());
+            }
+            if (scoped && !childPatch.isEmpty()) {
                 throw new IllegalArgumentException(
                         "Override for scoped dependency " + childName + " must be empty");
             }
@@ -229,10 +272,7 @@ public final class AlgorithmDefinitionOverrideUtils {
                     ? JsonNodeFactory.instance.objectNode()
                     : existing.declaration().deepCopy();
             String declarationKey = existing == null ? field.getKey() : existing.declarationKey();
-            if (staticShared && dependencyResolution == AlgorithmDefinitionReader.DependencyResolution.OFFLINE) {
-                baseChildOverride.remove("scope");
-                declarationKey = childName;
-            } else if (existing == null && dependencyResolution == AlgorithmDefinitionReader.DependencyResolution.OFFLINE) {
+            if (existing == null && dependencyResolution == AlgorithmDefinitionReader.DependencyResolution.OFFLINE) {
                 declarationKey = childName;
             }
             ObjectNode mergedChildOverride = mergeOverrideObjects(

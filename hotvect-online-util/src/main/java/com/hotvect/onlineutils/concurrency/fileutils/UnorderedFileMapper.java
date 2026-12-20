@@ -48,13 +48,15 @@ public class UnorderedFileMapper<T> extends VerboseCallable<Map<String, Object>>
     private final Integer writeQueueSize;
     private final Integer nReaderThreads;
     private final Integer numberOfShards;
+    private final Function<File, RecordReader<T>> open;
 
     /**
      * Creates an UnorderedFileMapper using provided parameters from the Builder.
      *
      * @param builder the Builder instance containing configuration parameters
      */
-    private UnorderedFileMapper(Builder builder) {
+    private UnorderedFileMapper(Builder<T> builder) {
+        this.open = builder.open;
         this.meterRegistry = builder.meterRegistry;
         this.batchSize = ConcurrentUtils.getBatchSize(Optional.of(builder.batchSize));
         this.source = builder.source;
@@ -121,6 +123,7 @@ public class UnorderedFileMapper<T> extends VerboseCallable<Map<String, Object>>
         this.source = source;
         this.dest = dest;
         this.extension = null;
+        this.open = RecordReader::create;
         this.flatmapTransformation = flatMapFunction;
         this.nComputationThreads = ConcurrentUtils.getThreadNumForCpuBoundTasks(Optional.of(nComputationThreads));
         this.readQueueSize = null;
@@ -151,7 +154,7 @@ public class UnorderedFileMapper<T> extends VerboseCallable<Map<String, Object>>
         UnorderedMultiFileReader<T> reader = new UnorderedMultiFileReader<>(
                 actualReadQueueSize,
                 this.source,
-                actualNReaderThreads
+                actualNReaderThreads, open
         );
 
         MultiFileState<T, ByteBuffer> state = new MultiFileState<>(reader.getReadState(), actualWriteQueueSize);
@@ -339,6 +342,12 @@ public class UnorderedFileMapper<T> extends VerboseCallable<Map<String, Object>>
         private Integer writeQueueSize = null;
         private Integer nReaderThreads = null;
         private Integer numberOfShards = null;
+        private Function<File, RecordReader<T>> open = RecordReader::create;
+
+        public Builder<T> recordReader(Function<File, RecordReader<T>> open) {
+            this.open = open;
+            return this;
+        }
 
         /**
          * Builder constructor with required parameters.

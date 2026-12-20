@@ -2,6 +2,7 @@ package com.hotvect.offlineutils.commandline;
 
 
 import com.hotvect.onlineutils.concurrency.CpuIntensiveAggregator;
+import com.hotvect.onlineutils.concurrency.ConcurrentUtils;
 import io.micrometer.core.instrument.MeterRegistry;
 import com.codahale.metrics.Timer;
 import com.codahale.metrics.UniformReservoir;
@@ -11,26 +12,21 @@ import com.google.common.util.concurrent.RateLimiter;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Maps;
-import com.hotvect.api.algodefinition.AlgorithmDependencies;
 import com.hotvect.api.algodefinition.AlgorithmRuntimeId;
+import com.hotvect.api.algodefinition.AlgorithmInstance;
 import com.hotvect.api.algorithms.*;
 import com.hotvect.api.codec.common.ExampleDecoder;
 import com.hotvect.api.data.common.Example;
 import com.hotvect.api.data.OfflineRequest;
 import com.hotvect.api.data.ranking.RankingExample;
 import com.hotvect.api.data.topk.TopKExample;
-import com.hotvect.api.execution.ExecutionContext;
 import com.hotvect.api.execution.InputSemantic;
 import com.hotvect.api.execution.WorkloadMode;
 import com.hotvect.offlineutils.hotdeploy.AlgorithmOfflineSupporterFactory;
 import com.hotvect.onlineutils.util.MathUtils;
 import com.hotvect.onlineutils.util.StreamUtils;
-import com.hotvect.onlineutils.hotdeploy.AlgorithmInstanceFactory;
-import com.hotvect.onlineutils.hotdeploy.AlgorithmGraph;
 import com.hotvect.onlineutils.serving.AlgorithmSelection;
-import com.hotvect.onlineutils.serving.AlgorithmRuntimeContext;
 import com.hotvect.onlineutils.serving.EmsPredictionRuntime;
-import com.hotvect.onlineutils.serving.FixedCompositionRuntime;
 import com.hotvect.onlineutils.serving.SelectedAlgorithmRuntime;
 import com.hotvect.onlineutils.concurrency.fileutils.FileFormat;
 import com.hotvect.onlineutils.concurrency.fileutils.FileUtils;
@@ -78,56 +74,17 @@ public class PerformanceTestTask<EXAMPLE extends Example<? extends OfflineReques
     protected Map<String, Object> perform() throws Exception {
         WorkloadMode workloadMode = resolveWorkloadMode(offlineTaskContext.options().performanceTestWorkloadMode);
         return switch (offlineTaskContext.source()) {
-            case OfflineTaskContext.DirectRuntime direct -> performLocalAlgorithmTest(direct, workloadMode);
-            case OfflineTaskContext.FixedRuntime fixed -> performFixedCompositionTest(fixed, workloadMode);
+            case OfflineTaskContext.PredictionRuntime prediction -> {
+                Function<String, List<Example<?, ?>>> decoder = decoderFor(prediction.instance(), prediction.classLoader());
+                Map<String, Object> metadata = performTest(
+                        input -> predictionInputs(decoder.apply(input), prediction.instance().algorithm()), workloadMode);
+                offlineTaskContext.addSourceMetadata(metadata, executionContextDescription(workloadMode));
+                yield metadata;
+            }
             case OfflineTaskContext.EmsRuntime ems -> performEmsCompositionTest(ems, workloadMode);
+            case OfflineTaskContext.EncodingRuntime ignored -> throw new IllegalArgumentException("Encoding runtime cannot run model performance tests");
+            case OfflineTaskContext.ArtifactContext ignored -> throw new IllegalArgumentException("Performance testing requires a prepared model");
         };
-    }
-
-    private Map<String, Object> performLocalAlgorithmTest(
-            OfflineTaskContext.DirectRuntime source,
-            WorkloadMode workloadMode) throws Exception {
-        Optional<Path> localStateRoot = Optional.of(offlineTaskContext.localStateRoot());
-
-        try (AlgorithmOfflineSupporterFactory algorithmSupporterFactory =
-                     new AlgorithmOfflineSupporterFactory(this.offlineTaskContext.classLoader());
-             AlgorithmInstanceFactory algorithmInstanceFactory = new AlgorithmInstanceFactory(
-                     offlineTaskContext.classLoader(),
-                     new AlgorithmInstanceFactory.Options(
-                             InputSemantic.OFFLINE,
-                             false,
-                             false,
-                             localStateRoot));
-             AlgorithmGraph<ALGO> algorithmGraph = algorithmInstanceFactory.loadGraph(
-                     this.offlineTaskContext.algorithmDefinition(),
-                     source.algorithmSource().parameters(),
-                     AlgorithmDependencies.empty(),
-                     ExecutionContext.of(workloadMode, InputSemantic.OFFLINE)
-             )) {
-            ExampleDecoder<EXAMPLE> decoder =
-                    algorithmSupporterFactory.getTestDecoder(offlineTaskContext.algorithmDefinition());
-            localStateRoot.ifPresent(path -> LOGGER.info("Using performance-test local state root: {}", path));
-            LOGGER.info("Loaded algorithm graph rooted at:{}", algorithmGraph.root());
-            return performTest(
-                    input -> directPerformanceInputs(decoder.apply(input), algorithmGraph.algorithm()),
-                    workloadMode);
-        }
-    }
-
-    private Map<String, Object> performFixedCompositionTest(
-            OfflineTaskContext.FixedRuntime source,
-            WorkloadMode workloadMode) throws Exception {
-        FixedCompositionRuntime runtime = source.runtime();
-        AlgorithmRuntimeContext context = runtime.context();
-        Function<String, List<Example<?, ?>>> decoder = decoderFor(context);
-        Map<String, Object> metadata = performTest(
-                input -> fixedPerformanceInputs(decoder.apply(input), context),
-                workloadMode);
-        metadata.put("composition_source", runtime.compositionSource().toUri().toString());
-        metadata.put("composition", runtime.canonicalComposition());
-        metadata.put("algorithm_runtime_id", runtime.runtimeId());
-        metadata.put("composition_execution_context", executionContextDescription(workloadMode));
-        return metadata;
     }
 
     private Map<String, Object> performEmsCompositionTest(
@@ -216,6 +173,10 @@ public class PerformanceTestTask<EXAMPLE extends Example<? extends OfflineReques
         metadata.put("sample_pool_size", sampledData.size());
         metadata.put("samples", samplePerTest);
         metadata.put("workload_mode", workloadMode.name().toLowerCase(Locale.ROOT));
+        int threads = ConcurrentUtils.getThreadNumForCpuBoundTasks(Optional.of(options.maxThreads));
+        metadata.put("max_threads", threads);
+        metadata.put("batch_size", ConcurrentUtils.getBatchSize(Optional.of(options.batchSize)));
+        metadata.put("queue_length", ConcurrentUtils.getQueueLength(threads, Optional.of(options.queueLength)));
         return metadata;
     }
 
@@ -460,18 +421,10 @@ public class PerformanceTestTask<EXAMPLE extends Example<? extends OfflineReques
     }
 
 
-    private List<PerformanceInput> directPerformanceInputs(List<EXAMPLE> examples, ALGO algorithm) {
+    private List<PerformanceInput> predictionInputs(List<Example<?, ?>> examples, Algorithm algorithm) {
         return examples.stream()
                 .<PerformanceInput>map(example -> (responseTimer, rateLimiter) ->
                         invokeMeasured(responseTimer, rateLimiter, () -> invokeAlgorithm(algorithm, example)))
-                .toList();
-    }
-
-    private List<PerformanceInput> fixedPerformanceInputs(
-            List<Example<?, ?>> examples,
-            AlgorithmRuntimeContext context) {
-        return examples.stream()
-                .<PerformanceInput>map(example -> new FixedPerformanceInput(context, example))
                 .toList();
     }
 
@@ -482,7 +435,7 @@ public class PerformanceTestTask<EXAMPLE extends Example<? extends OfflineReques
         EmsPredictionRuntime runtime = source.runtime();
         SelectedAlgorithmRuntime selected = runtime.select(assignmentKey);
         return emsDecoders
-                .computeIfAbsent(selected.context().runtimeId(), ignored -> decoderFor(selected.context()))
+                .computeIfAbsent(selected.context().runtimeId(), ignored -> decoderFor(selected.context().algorithmInstance(), selected.context().rootArtifactClassLoader()))
                 .apply(input)
                 .stream()
                 .<PerformanceInput>map(example -> new EmsPerformanceInput(
@@ -494,10 +447,9 @@ public class PerformanceTestTask<EXAMPLE extends Example<? extends OfflineReques
     }
 
     @SuppressWarnings({"rawtypes", "unchecked"})
-    private Function<String, List<Example<?, ?>>> decoderFor(AlgorithmRuntimeContext context) {
-        AlgorithmOfflineSupporterFactory supporter = new AlgorithmOfflineSupporterFactory(
-                context.rootArtifactClassLoader());
-        ExampleDecoder decoder = supporter.getTestDecoder(context.algorithmInstance().algorithmDefinition());
+    private Function<String, List<Example<?, ?>>> decoderFor(AlgorithmInstance<?> instance, ClassLoader loader) {
+        var supporter = new AlgorithmOfflineSupporterFactory(loader);
+        ExampleDecoder decoder = supporter.getTestDecoder(instance.algorithmDefinition());
         return input -> (List<Example<?, ?>>) (List<?>) decoder.apply(input);
     }
 
@@ -580,18 +532,6 @@ public class PerformanceTestTask<EXAMPLE extends Example<? extends OfflineReques
 
     private interface PerformanceInput {
         void invoke(Timer responseTimer, RateLimiter rateLimiter);
-    }
-
-    private record FixedPerformanceInput(
-            AlgorithmRuntimeContext context,
-            Example<?, ?> example) implements PerformanceInput {
-        @Override
-        public void invoke(Timer responseTimer, RateLimiter rateLimiter) {
-            invokeMeasured(
-                    responseTimer,
-                    rateLimiter,
-                    () -> invokeAlgorithm(context.algorithmInstance().algorithm(), example));
-        }
     }
 
     private record EmsPerformanceInput(

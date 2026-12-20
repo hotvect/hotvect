@@ -21,42 +21,34 @@ package com.hotvect.core.util;
 
 public class DoubleFormatUtils {
 
-    /**
-     * Source code adopted from https://stackoverflow.com/a/10554128/234901
-     * @param val
-     * @param precision
-     * @param sb
-     */
-    public static void format(double val, int precision, StringBuilder sb) {
-        if (!Double.isFinite(val)) {
+    /** Writes a finite value in decimal notation, rounded to at most {@code precision} fractional digits. */
+    public static void format(double value, int precision, StringBuilder target) {
+        if (!Double.isFinite(value)) {
             throw new UnsupportedOperationException();
         }
+        if (precision < 0 || precision > 18) {
+            throw new IllegalArgumentException("Precision must be between 0 and 18");
+        }
+        long scale = tenPow(precision);
+        long scaledValue = Math.round(Math.abs(value) * scale);
+        if (value < 0) {
+            target.append('-');
+        }
+        target.append(scaledValue / scale);
 
-        if (val < 0) {
-            sb.append('-');
-            val = -val;
+        long fraction = scaledValue % scale;
+        if (fraction != 0) {
+            int point = target.length();
+            // The leading digit of scale pads the fraction to exactly precision digits.
+            target.append(scale + fraction);
+            target.setCharAt(point, '.');
+            int end = target.length();
+            while (target.charAt(end - 1) == '0') {
+                end--;
+            }
+            target.setLength(end);
         }
-        long exp = tenPow(precision);
-        long lval = (long)(val * exp + 0.5);
-        sb.append(lval / exp);
-        long fval = lval % exp;
-        if (fval == 0) {
-            return;
-        } else {
-            sb.append('.');
-        }
-
-        for (int p = precision - 1; p > 0 && fval < tenPow(p); p--) {
-            sb.append('0');
-        }
-        // Remove rightmost zeros from fval
-        while (fval % 10 == 0) {
-            fval /= 10;
-        }
-
-        sb.append(fval);
     }
-
 
     /**
      * Rounds the given source value at the given precision

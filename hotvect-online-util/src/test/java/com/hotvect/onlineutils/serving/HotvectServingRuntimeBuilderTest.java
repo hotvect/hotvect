@@ -7,11 +7,16 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.google.common.reflect.TypeToken;
+import com.hotvect.api.algorithms.InteractiveSearch;
+import com.hotvect.api.algorithms.MultiThemedTopK;
 import com.hotvect.api.algorithms.Ranker;
+import com.hotvect.api.algorithms.Search;
 import com.hotvect.api.algorithms.ThemedTopK;
 import com.hotvect.api.algorithms.TopK;
 import com.hotvect.api.data.ranking.RankingRequest;
 import com.hotvect.api.data.ranking.RankingResponse;
+import com.hotvect.api.data.topk.InteractiveSearchResponse;
+import com.hotvect.api.data.topk.SearchResponse;
 import com.hotvect.api.data.topk.ThemedTopKResponse;
 import com.hotvect.api.data.topk.TopKRequest;
 import com.hotvect.api.data.topk.TopKResponse;
@@ -164,6 +169,11 @@ class HotvectServingRuntimeBuilderTest {
             assertEquals(
                     "Touchpoint recommendations serves TopK, not ThemedTopK",
                     failure.getMessage());
+            assertEquals(
+                    "Touchpoint recommendations serves TopK, not Search",
+                    assertThrows(
+                            IllegalArgumentException.class,
+                            () -> runtime.invokeSearch("recommendations", "customer-1", request)).getMessage());
         }
     }
 
@@ -212,6 +222,150 @@ class HotvectServingRuntimeBuilderTest {
                     IllegalArgumentException.class,
                     () -> runtime.invokeThemedTopK("recommendations", "customer-1", "99", request));
             assertEquals("Forced variant ID 99 is not active for root slot root-slot", missingVariant.getMessage());
+        }
+    }
+
+    @Test
+    void invokesGroupedRootAndConsumesItsResponseInsideTheGeneration() throws Exception {
+        var artifact = createArtifactFixture("builder-grouped", """
+                package fixtures;
+                import com.fasterxml.jackson.databind.JsonNode;
+                import com.hotvect.api.algodefinition.common.SimpleAlgorithmFactory;
+                import com.hotvect.api.algorithms.MultiThemedTopK;
+                import com.hotvect.api.data.topk.MultiThemedTopKResponse;
+                import com.hotvect.api.data.topk.ThemedTopKResponse;
+                import java.util.List;
+                import java.util.Map;
+                import java.util.Optional;
+
+                public final class BuilderAlgorithmFactory implements SimpleAlgorithmFactory<MultiThemedTopK<String, String>> {
+                    public MultiThemedTopK<String, String> apply(Optional<JsonNode> parameters) {
+                        return request -> MultiThemedTopKResponse.newResponse(
+                                List.of(ThemedTopKResponse.newResponse(request.shared(), List.of(), Map.of())));
+                    }
+                }
+                """);
+        var slot = ServingSlot.builder("root-slot", new TypeToken<MultiThemedTopK<String, String>>() {})
+                .touchpoints(Set.of("directory")).build();
+        var ems = new RecordingEmsClient(slotWithTargetedVariant(artifact.metadata()), false);
+        try (var runtime = runtimeBuilder(ems, new RecordingDownloadClient(artifact), slot).build()) {
+            var request = new TopKRequest<>("r", Instant.EPOCH, "kids", 1);
+            var grouped = runtime.invokeMultiThemedTopK("directory", "shopper", request);
+            assertEquals("kids", grouped.result().themes().getFirst().getActionListId());
+            assertEquals("2", runtime.invokeMultiThemedTopK("directory", "shopper", "2", request)
+                    .selection().assignments().get("root-slot").variantId());
+            assertThrows(IllegalStateException.class, () -> runtime.consumeMultiThemedTopK(
+                    "directory", "shopper", request, response -> { throw new IllegalStateException("disconnected"); }));
+            runtime.refreshNow();
+            var projection = runtime.consumeMultiThemedTopK("directory", "shopper", request,
+                    response -> response.themes().getFirst().getActionListId());
+            assertEquals("kids", projection.result());
+        }
+    }
+
+    @Test
+    void invokesSearchThroughGeneralAndTypedApis() throws Exception {
+        ArtifactFixture artifact = createArtifactFixture("builder-search", """
+                package fixtures;
+
+                import com.fasterxml.jackson.databind.JsonNode;
+                import com.hotvect.api.algodefinition.common.SimpleAlgorithmFactory;
+                import com.hotvect.api.algorithms.Search;
+                import com.hotvect.api.data.FeatureStoreResponseContainer;
+                import com.hotvect.api.data.topk.SearchResponse;
+                import java.util.List;
+                import java.util.Map;
+                import java.util.Optional;
+
+                public final class BuilderAlgorithmFactory implements SimpleAlgorithmFactory<Search<String, String>> {
+                    @Override
+                    public Search<String, String> apply(Optional<JsonNode> parameters) {
+                        return request -> SearchResponse.newResponse(
+                                List.of(), 7, List.of(), Map.of(), FeatureStoreResponseContainer.empty(), Map.of());
+                    }
+                }
+                """);
+        RecordingDownloadClient downloadClient = new RecordingDownloadClient(artifact);
+        RecordingEmsClient emsClient = new RecordingEmsClient(slotWithTargetedVariant(artifact.metadata()), false);
+        ServingSlot searchSlot = ServingSlot.builder("root-slot", new TypeToken<Search<String, String>>() {})
+                .touchpoints(Set.of("search"))
+                .build();
+
+        try (HotvectServingRuntime runtime = runtimeBuilder(emsClient, downloadClient, searchSlot).build()) {
+            TopKRequest<String> request = new TopKRequest<>(
+                    "request-1",
+                    Instant.parse("2000-01-01T00:00:00Z"),
+                    "shared",
+                    10);
+
+            SearchResponse<?> general = assertInstanceOf(
+                    SearchResponse.class,
+                    runtime.<String, String>invoke("search", "customer-1", request).result());
+            AlgorithmExecution<SearchResponse<String>> typed = runtime.invokeSearch("search", "customer-1", request);
+            AlgorithmExecution<SearchResponse<String>> forced =
+                    runtime.invokeSearch("search", "customer-1", "2", request);
+
+            assertEquals(7, general.eligibleCount());
+            assertEquals(general, typed.result());
+            assertEquals("1", typed.selection().assignments().get("root-slot").variantId());
+            assertEquals("2", forced.selection().assignments().get("root-slot").variantId());
+            assertEquals("Touchpoint search serves Search, not InteractiveSearch", assertThrows(
+                    IllegalArgumentException.class,
+                    () -> runtime.invokeInteractiveSearch("search", "customer-1", request)).getMessage());
+        }
+    }
+
+    @Test
+    void invokesInteractiveSearchThroughSearchAndTypedApis() throws Exception {
+        ArtifactFixture artifact = createArtifactFixture("builder-interactive-search", """
+                package fixtures;
+
+                import com.fasterxml.jackson.databind.JsonNode;
+                import com.hotvect.api.algodefinition.common.SimpleAlgorithmFactory;
+                import com.hotvect.api.algorithms.InteractiveSearch;
+                import com.hotvect.api.data.FeatureStoreResponseContainer;
+                import com.hotvect.api.data.topk.InteractiveSearchResponse;
+                import com.hotvect.api.data.topk.SearchSuggestion;
+                import com.hotvect.api.data.topk.SearchSuggestions;
+                import java.util.List;
+                import java.util.Map;
+                import java.util.Optional;
+                import java.util.concurrent.CompletableFuture;
+
+                public final class BuilderAlgorithmFactory
+                        implements SimpleAlgorithmFactory<InteractiveSearch<String, String>> {
+                    @Override
+                    public InteractiveSearch<String, String> apply(Optional<JsonNode> parameters) {
+                        return request -> InteractiveSearchResponse.newResponse(List.of(), 7, List.of(),
+                                CompletableFuture.completedFuture(new SearchSuggestions(List.of(
+                                        new SearchSuggestion("Boots", null,
+                                                Map.of("query", "boots", "categories", List.of()), 3)), Map.of())),
+                                Map.of(), FeatureStoreResponseContainer.empty(), Map.of());
+                    }
+                }
+                """);
+        RecordingDownloadClient downloadClient = new RecordingDownloadClient(artifact);
+        RecordingEmsClient emsClient = new RecordingEmsClient(slotWithTargetedVariant(artifact.metadata()), false);
+        ServingSlot searchSlot = ServingSlot.builder(
+                        "root-slot", new TypeToken<InteractiveSearch<String, String>>() {})
+                .touchpoints(Set.of("search"))
+                .build();
+
+        try (HotvectServingRuntime runtime = runtimeBuilder(emsClient, downloadClient, searchSlot).build()) {
+            TopKRequest<String> request = new TopKRequest<>(
+                    "request-1",
+                    Instant.parse("2000-01-01T00:00:00Z"),
+                    "shared",
+                    10);
+
+            AlgorithmExecution<InteractiveSearchResponse<String>> typed =
+                    runtime.invokeInteractiveSearch("search", "customer-1", request);
+            AlgorithmExecution<InteractiveSearchResponse<String>> forced =
+                    runtime.invokeInteractiveSearch("search", "customer-1", "2", request);
+
+            assertEquals("Boots", typed.result().suggestions().join().suggestions().getFirst().label());
+            assertEquals(typed.result(), runtime.<String, String>invokeSearch("search", "customer-1", request).result());
+            assertEquals("2", forced.selection().assignments().get("root-slot").variantId());
         }
     }
 

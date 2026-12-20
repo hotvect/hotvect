@@ -1,8 +1,10 @@
 package com.hotvect.onlineutils.serving;
 
 import com.hotvect.api.algodefinition.AlgorithmDefinition;
+import com.hotvect.api.algodefinition.AlgorithmId;
 import com.hotvect.api.data.Response;
 import com.hotvect.api.data.ranking.RankingRequest;
+import com.hotvect.api.data.topk.MultiThemedTopKResponse;
 import com.hotvect.api.data.topk.TopKRequest;
 import com.hotvect.api.execution.ExecutionContext;
 import com.hotvect.onlineutils.experimentmanagement.ExperimentManagementStateSource;
@@ -12,6 +14,10 @@ import com.hotvect.onlineutils.util.Closeables;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.ArrayList;
+import java.util.IdentityHashMap;
+import java.util.Map;
+import java.util.Set;
 import java.util.Objects;
 import java.util.function.Function;
 
@@ -21,23 +27,28 @@ import java.util.function.Function;
  */
 public final class EmsPredictionRuntime implements AutoCloseable {
     private final String rootSlot;
-    private final AlgorithmRepository algorithmRepository;
-    private final ExperimentManagementStateSource stateSource;
-    private final AlgorithmDownloadClient downloadClient;
+    private final AutoCloseable[] owners;
+    private final Map<PreparedComposition, SelectedAlgorithmRuntime> selections = new IdentityHashMap<>();
+    private final List<SelectedAlgorithmRuntime> preparedCompositions;
+    private final Map<AlgorithmId, Set<String>> historicalParameterIds;
     private final ServingSnapshot snapshot;
     private boolean closed;
 
     private EmsPredictionRuntime(
             String rootSlot,
             AlgorithmRepository algorithmRepository,
-            ExperimentManagementStateSource stateSource,
-            AlgorithmDownloadClient downloadClient,
-            ServingSnapshot snapshot) {
+            ServingSnapshot snapshot,
+            AutoCloseable... owners) {
         this.rootSlot = rootSlot;
-        this.algorithmRepository = algorithmRepository;
-        this.stateSource = stateSource;
-        this.downloadClient = downloadClient;
         this.snapshot = snapshot;
+        this.owners = owners;
+        this.historicalParameterIds = algorithmRepository.historicalParameterIds();
+        this.preparedCompositions = snapshot.roots(rootSlot).values().stream().map(composition -> {
+            var selected = new SelectedAlgorithmRuntime(new AlgorithmRuntimeContext(composition.rootGraph()),
+                    AlgorithmSelection.from(rootSlot, composition));
+            selections.put(composition, selected);
+            return selected;
+        }).toList();
     }
 
     public static Builder builder() {
@@ -49,7 +60,7 @@ public final class EmsPredictionRuntime implements AutoCloseable {
             RankingRequest<SHARED, ACTION> request) {
         SelectedAlgorithmRuntime selected = select(assignmentKey);
         return new AlgorithmExecution<>(
-                OfflineAlgorithmInvocation.invoke(selected.context().algorithmInstance().algorithm(), request),
+                AlgorithmInvocation.invoke(selected.context().algorithmInstance().algorithm(), request),
                 selected.selection());
     }
 
@@ -58,22 +69,45 @@ public final class EmsPredictionRuntime implements AutoCloseable {
             TopKRequest<SHARED> request) {
         SelectedAlgorithmRuntime selected = select(assignmentKey);
         return new AlgorithmExecution<>(
-                OfflineAlgorithmInvocation.invoke(selected.context().algorithmInstance().algorithm(), request),
+                AlgorithmInvocation.invoke(selected.context().algorithmInstance().algorithm(), request),
+                selected.selection());
+    }
+
+    public <SHARED, ACTION> AlgorithmExecution<MultiThemedTopKResponse<ACTION>> invokeMultiThemedTopK(
+            String assignmentKey, TopKRequest<SHARED> request) {
+        SelectedAlgorithmRuntime selected = select(assignmentKey);
+        return new AlgorithmExecution<>(
+                AlgorithmInvocation.invokeMultiThemedTopK(selected.context().algorithmInstance().algorithm(), request),
                 selected.selection());
     }
 
     /** Returns a borrowed selection, valid until this runtime closes. */
     public SelectedAlgorithmRuntime select(String assignmentKey) {
         requireOpen();
-        PreparedComposition composition = snapshot.select(rootSlot, assignmentKey);
-        return new SelectedAlgorithmRuntime(
-                new AlgorithmRuntimeContext(composition.rootGraph()),
-                AlgorithmSelection.from(rootSlot, composition));
+        return selections.get(snapshot.select(rootSlot, assignmentKey));
+    }
+
+    /** Keeps retained dependency variants and assigns only the candidate's remaining reachable slots. */
+    public SelectedAlgorithmRuntime selectCandidate(AlgorithmSelection recorded, String assignmentKey) {
+        requireOpen();
+        return selections.get(snapshot.selectCandidate(rootSlot, recorded, assignmentKey));
     }
 
     public List<AlgorithmDefinition> rootDefinitions() {
         requireOpen();
         return snapshot.rootDefinitions(rootSlot);
+    }
+
+    /** Borrowed, already prepared compositions; enumerating these performs no assignment or artifact access. */
+    public List<SelectedAlgorithmRuntime> preparedCompositions() {
+        requireOpen();
+        return preparedCompositions;
+    }
+
+    /** Exact state versions available for recorded-selection replay, including equivalent production IDs. */
+    public Map<AlgorithmId, Set<String>> historicalParameterIds() {
+        requireOpen();
+        return historicalParameterIds;
     }
 
     /** Closes task-owned resources synchronously, after all task work has finished. */
@@ -83,12 +117,7 @@ public final class EmsPredictionRuntime implements AutoCloseable {
             return;
         }
         closed = true;
-        Closeables.closeAll(
-                "Could not close EMS prediction runtime",
-                snapshot,
-                algorithmRepository,
-                stateSource,
-                downloadClient);
+        Closeables.closeAll("Could not close EMS prediction runtime", owners);
     }
 
     private void requireOpen() {
@@ -97,12 +126,45 @@ public final class EmsPredictionRuntime implements AutoCloseable {
         }
     }
 
+    /** Owns all periods and their shared artifacts/history. Close after all prediction work finishes. */
+    public static final class Periods implements AutoCloseable {
+        private final List<EmsPredictionRuntime> runtimes;
+        private final AutoCloseable[] owners;
+        private boolean closed;
+
+        private Periods(List<EmsPredictionRuntime> runtimes, AlgorithmRepository repository,
+                AlgorithmDownloadClient downloadClient) {
+            this.runtimes = List.copyOf(runtimes);
+            var resources = new ArrayList<AutoCloseable>(runtimes);
+            resources.add(repository);
+            resources.add(downloadClient);
+            this.owners = resources.toArray(AutoCloseable[]::new);
+        }
+
+        /** Borrowed periods, valid until this owner closes. */
+        public List<EmsPredictionRuntime> runtimes() { return runtimes; }
+
+        @Override
+        public void close() {
+            if (closed) return;
+            closed = true;
+            Closeables.closeAll("Could not close EMS prediction periods", owners);
+        }
+    }
+
     public static final class Builder {
         private String rootSlot;
+        private OfflineRoot root;
         private ExperimentManagementStateSource stateSource;
         private final OfflineCompositionLoader.Options options = new OfflineCompositionLoader.Options();
 
         private Builder() {
+        }
+
+        /** Fixes the pipeline root while retaining per-request assignment of dependency slots. */
+        public Builder root(OfflineRoot root) {
+            this.root = Objects.requireNonNull(root, "root must not be null");
+            return this;
         }
 
         public Builder rootSlot(String rootSlot) {
@@ -171,32 +233,61 @@ public final class EmsPredictionRuntime implements AutoCloseable {
                     "stateSource is required");
             try {
                 return OfflineCompositionLoader.load(options, (repository, downloadClient, resolveExecutionContext) -> {
-                    validatePinnedRoot(selectedRoot, selectedStateSource);
-                    ServingSnapshotPreparer preparer = new ServingSnapshotPreparer(
-                            java.util.Set.of(selectedRoot),
-                            repository,
-                            selectedStateSource,
-                            (slotName, instance) -> OfflineServingRootValidator.validate(
-                                    "EMS prediction root " + slotName, instance));
-                    try (ServingSnapshotPreparer.Preparation preparation = preparer.inspect()) {
-                        ExecutionContext executionContext = resolveExecutionContext.apply(
-                                preparation.rootDefinitions(selectedRoot));
-                        ServingSnapshot snapshot = preparer.prepareInspected(preparation, executionContext);
-                        try {
-                            OfflineServingRootValidator.validateCompatible(
-                                    "EMS prediction root " + selectedRoot, snapshot.rootInstances(selectedRoot));
-                            validatePinnedSlotClosure(selectedStateSource, snapshot);
-                            return new EmsPredictionRuntime(
-                                    selectedRoot, repository, selectedStateSource, downloadClient, snapshot);
-                        } catch (RuntimeException | Error failure) {
-                            Closeables.closeAfterFailure(failure, snapshot);
-                            throw failure;
-                        }
-                    }
+                    ServingSnapshot snapshot = prepare(selectedRoot, selectedStateSource, repository, resolveExecutionContext);
+                    return new EmsPredictionRuntime(selectedRoot, repository, snapshot,
+                            snapshot, repository, selectedStateSource, downloadClient);
                 });
             } catch (Exception | Error failure) {
                 Closeables.closeAfterFailure(failure, selectedStateSource);
                 throw failure;
+            }
+        }
+
+        /** Prepares an exported history using one repository and its common feature-history inventory. */
+        public Periods buildPeriods(List<? extends ExperimentManagementStateSource> stateSources) throws Exception {
+            String selectedRoot = Objects.requireNonNull(rootSlot, "rootSlot is required");
+            var runtimes = new ArrayList<EmsPredictionRuntime>();
+            try {
+                return OfflineCompositionLoader.load(options, (repository, downloadClient, resolveExecutionContext) -> {
+                    try {
+                        for (var source : stateSources) {
+                            ServingSnapshot snapshot = prepare(selectedRoot, source, repository, resolveExecutionContext);
+                            runtimes.add(new EmsPredictionRuntime(selectedRoot, repository, snapshot, snapshot, source));
+                        }
+                        return new Periods(runtimes, repository, downloadClient);
+                    } catch (Exception | Error failure) {
+                        Closeables.closeAfterFailure(failure, runtimes.toArray(AutoCloseable[]::new));
+                        throw failure;
+                    }
+                });
+            } catch (Exception | Error failure) {
+                // Prepared periods already closed their source; also close the failed and unvisited sources.
+                Closeables.closeAfterFailure(failure,
+                        stateSources.subList(runtimes.size(), stateSources.size()).toArray(AutoCloseable[]::new));
+                throw failure;
+            }
+        }
+
+        private ServingSnapshot prepare(String selectedRoot, ExperimentManagementStateSource source,
+                AlgorithmRepository repository,
+                Function<List<AlgorithmDefinition>, ExecutionContext> resolveExecutionContext) throws Exception {
+            validatePinnedRoot(selectedRoot, source);
+            ServingSnapshotPreparer preparer = new ServingSnapshotPreparer(
+                    Set.of(selectedRoot), repository, source,
+                    (slotName, instance) -> OfflineServingRootValidator.validate("EMS prediction root " + slotName, instance),
+                    root);
+            try (ServingSnapshotPreparer.Preparation preparation = preparer.inspect()) {
+                ExecutionContext executionContext = resolveExecutionContext.apply(preparation.rootDefinitions(selectedRoot));
+                ServingSnapshot snapshot = preparer.prepareInspected(preparation, executionContext);
+                try {
+                    OfflineServingRootValidator.validateCompatible(
+                            "EMS prediction root " + selectedRoot, snapshot.rootInstances(selectedRoot));
+                    if (root == null) validatePinnedSlotClosure(source, snapshot);
+                    return snapshot;
+                } catch (RuntimeException | Error failure) {
+                    Closeables.closeAfterFailure(failure, snapshot);
+                    throw failure;
+                }
             }
         }
 

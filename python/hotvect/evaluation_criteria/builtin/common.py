@@ -58,7 +58,7 @@ def sort_refs_by_perf_rank(refs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         key=lambda ref: (
             _float_metric_or_default(metric_value(ref, "p99_ms", default=None), float("inf")),
             -_float_metric_or_default(metric_value(ref, "throughput_rps", default=None), float("-inf")),
-            _float_metric_or_default(metric_value(ref, "peak_rss_gib", default=None), float("inf")),
+            _float_metric_or_default(metric_value(ref, "peak_heap_gib", default=None), float("inf")),
             entity_id(ref, default=""),
         ),
     )

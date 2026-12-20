@@ -27,8 +27,8 @@ class TestShowDataDependencyCommand(unittest.TestCase):
                 "v77.0.0",
                 "--scratch-dir",
                 "./scratch",
-                "--last-test-time",
-                "2026-01-03",
+                "--training-cutoff-time",
+                "2000-01-03T00:00:00Z",
                 *extra_args,
             ]
         )

@@ -1,24 +1,11 @@
-import importlib.util
 import sys
-from importlib.machinery import SourceFileLoader
 from pathlib import Path
 
-
-def _load_hv_module():
-    for parent in Path(__file__).resolve().parents:
-        candidate = parent / "bin" / "hv"
-        if candidate.exists():
-            loader = SourceFileLoader("hv_cli", str(candidate))
-            spec = importlib.util.spec_from_loader(loader.name, loader)
-            assert spec is not None
-            module = importlib.util.module_from_spec(spec)
-            loader.exec_module(module)
-            return module
-    raise FileNotFoundError("Could not locate bin/hv relative to test file")
+from hotvect.cli import common as cli_common
+from hotvect.cli import main as cli_main
 
 
 def _run_hv_performance_test(monkeypatch, tmp_path: Path, *, physical_cores: int, extra_args: list[str] | None = None):
-    hv = _load_hv_module()
 
     captured: dict[str, object] = {}
 
@@ -26,8 +13,8 @@ def _run_hv_performance_test(monkeypatch, tmp_path: Path, *, physical_cores: int
         captured["cmd"] = cmd
         captured["metadata_dir"] = metadata_dir
 
-    monkeypatch.setattr(hv, "_tee_subprocess_output_to_metadata_dir", _capture_cmd)
-    monkeypatch.setattr(hv, "_enable_file_logging", lambda _path: None)
+    monkeypatch.setattr(cli_common, "_tee_subprocess_output_to_metadata_dir", _capture_cmd)
+    monkeypatch.setattr(cli_common, "_enable_file_logging", lambda _path: None)
 
     import psutil
 
@@ -49,7 +36,7 @@ def _run_hv_performance_test(monkeypatch, tmp_path: Path, *, physical_cores: int
         args.extend(extra_args)
 
     monkeypatch.setattr(sys, "argv", args)
-    hv.main()
+    cli_main.main()
     return captured["cmd"]
 
 

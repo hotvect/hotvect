@@ -14,6 +14,20 @@ from hotvect.algorithm_definition_overrides import (
 )
 
 
+def test_override_snapshot_factory_and_reject_old_field():
+    base = {"snapshot_generator_factory_classname": "example.SnapshotFactory"}
+    effective = apply_algorithm_definition_override(
+        base, {"snapshot_generator_factory_classname": "example.OtherSnapshotFactory"}
+    )
+    assert effective["snapshot_generator_factory_classname"] == "example.OtherSnapshotFactory"
+
+    with pytest.raises(
+        ValueError,
+        match="generator_factory_classname was renamed to snapshot_generator_factory_classname in Hotvect v12",
+    ):
+        apply_algorithm_definition_override(base, {"generator_factory_classname": "example.OldFactory"})
+
+
 def test_apply_override_preserves_sibling_dependencies_from_array_base():
     base = {
         "algorithm_name": "parent-algo",
@@ -296,28 +310,20 @@ def test_merge_override_fragments_rejects_dependency_scope_already_present_in_ba
         )
 
 
-def test_offline_override_treats_shared_dependency_as_private_and_ignores_versions():
+def test_offline_override_preserves_shared_identity_and_rejects_child_overrides():
     base = {
         "algorithm_name": "root",
         "algorithm_version": "1",
         "algorithm_factory_classname": "example.RootFactory",
         "dependencies": {"shared-child@2": {"scope": "shared"}},
     }
-
-    effective = apply_algorithm_definition_override(
-        base,
-        {"dependencies": {"shared-child@999": {"algorithm_parameters": {"threshold": 0.7}}}},
-        offline=True,
-    )
-
-    assert effective["dependencies"] == {"shared-child": {"algorithm_parameters": {"threshold": 0.7}}}
-
-    merged = merge_algorithm_definition_override_fragments(
-        {"dependencies": {"shared-child@999": {"algorithm_parameters": {"threshold": 0.7}}}},
-        {"dependencies": {"shared-child": {"algorithm_parameters": {"limit": 3}}}},
-        offline=True,
-    )
-    assert merged == {"dependencies": {"shared-child": {"algorithm_parameters": {"threshold": 0.7, "limit": 3}}}}
+    assert apply_algorithm_definition_override(base, {"dependencies": {"shared-child": {}}}, offline=True) == base
+    for patch in (
+        {"shared-child@999": {}},
+        {"shared-child": {"algorithm_parameters": {"threshold": 0.7}}},
+    ):
+        with pytest.raises(ValueError, match="Scoped dependency|scoped dependency"):
+            apply_algorithm_definition_override(base, {"dependencies": patch}, offline=True)
 
 
 @pytest.mark.parametrize("base_override", [[], "", 0, False])
@@ -407,3 +413,50 @@ def test_apply_override_accepts_recognized_training_backend_fields():
     assert effective["catboost_options"] == {"iterations": 24}
     assert effective["training_container"] == "hotvect-training:10.49.0"
     assert effective["git_describe"] == "v10.49.0-1-gabc1234"
+
+
+def test_apply_override_accepts_incremental_training_fields():
+    base = {"algorithm_name": "state", "algorithm_version": "1.0.0"}
+    override = {"parameter_updates": {"snapshot_interval": "P1D"}, "preserve_training_data_partitions": True}
+
+    assert apply_algorithm_definition_override(base, override) == {**base, **override}
+
+
+@pytest.mark.parametrize("old_in_base", [True, False])
+def test_training_command_normalizes_before_override_merge(old_in_base):
+    base_command = {"training_command": "old"} if old_in_base else {"training": {"command": "old"}}
+    patch = {"training": {"command": "new"}} if old_in_base else {"training_command": "new"}
+    base = {"algorithm_name": "algo", "algorithm_version": "1", **base_command}
+    with pytest.warns(FutureWarning, match="training_command is deprecated"):
+        result = apply_algorithm_definition_override(base, patch)
+    assert result["training"] == {"command": "new"}
+    assert "training_command" not in result
+    assert base == {"algorithm_name": "algo", "algorithm_version": "1", **base_command}
+
+
+def test_training_command_normalizes_nested_override_fragments():
+    old = {"dependencies": {"child": {"training_command": "old"}}}
+    new = {"dependencies": {"child": {"training": {"command": "new", "project": "./trainer"}}}}
+    with pytest.warns(FutureWarning, match="training_command is deprecated"):
+        merged = merge_algorithm_definition_override_fragments(old, new)
+    assert merged == new
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_both_training_command_spellings_are_rejected(override):
+    conflicting = {"training_command": "train", "training": {"command": "train"}}
+    with pytest.raises(ValueError, match="not both"):
+        apply_algorithm_definition_override({} if override else conflicting, conflicting if override else None)
+
+
+def test_deprecated_null_command_override_removes_canonical_command():
+    with pytest.warns(FutureWarning, match="training_command is deprecated"):
+        result = apply_algorithm_definition_override({"training": {"command": "train"}}, {"training_command": None})
+    assert result["training"] == {}
+
+
+def test_deprecated_null_command_override_is_noop_without_training():
+    base = {"algorithm_name": "algo", "algorithm_version": "1", "generator_factory_classname": "example.State"}
+    with pytest.warns(FutureWarning, match="training_command is deprecated"):
+        patch = merge_algorithm_definition_override_fragments({}, {"training_command": None})
+    assert apply_algorithm_definition_override(base, patch) == base

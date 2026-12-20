@@ -124,14 +124,6 @@ class LocalStateStoragePropagationTest {
     public static final class StorageNonCompositeFactory
             implements NonCompositeAlgorithmFactory<Object, StorageAlgorithm> {
         @Override
-        public StorageAlgorithm apply(
-                Object dependency,
-                Map<String, InputStream> parameters,
-                Optional<JsonNode> hyperparameter) {
-            throw new AssertionError("Legacy non-composite factory overload should not be used");
-        }
-
-        @Override
         public StorageAlgorithm create(
                 ExecutionContext executionContext,
                 Optional<LocalStateStorage> localStateStorage,

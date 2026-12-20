@@ -17,7 +17,7 @@ The goal is not merely to run every command. It is to preserve enough identity a
 - which runtime handled a local or online decision;
 - which online result belongs to that variant.
 
-Hotvect supplies the local workflow, package contracts, EMS client integration, and typed operator CLI. The
+Hotvect supplies the local workflow, package contracts, EMS client integration, and inspection CLI. The
 standalone EMS service supplies the server; artifact publication and EMS mutations remain authorized remote operations.
 Those boundaries are marked explicitly below.
 
@@ -110,7 +110,7 @@ hv algorithm train \
   --algorithm-jar "$ALGORITHM_JAR" \
   --data-base-dir "$DATA_DIR" \
   --output-base-dir "$TRAIN_OUTPUT" \
-  --last-test-time "$TEST_DATE" \
+  --training-cutoff-time "$TEST_DATE" \
   --target evaluate
 ```
 
@@ -146,7 +146,7 @@ hv algorithm backtest \
   --data-base-dir "$DATA_DIR" \
   --output-base-dir "$BACKTEST_OUTPUT" \
   --scratch-dir "$BACKTEST_SCRATCH" \
-  --last-test-time "$TEST_DATE" \
+  --training-cutoff-time "$TEST_DATE" \
   --number-of-runs 1 \
   --no-performance-test
 ```
@@ -217,10 +217,9 @@ The algorithm ID and parameter ID are the join keys used later by EMS metadata, 
 
     In the deployed EMS control plane, register the algorithm and parameter records, create or update a variant that
     references their exact identities, attach it to the intended slot and experiment, and apply the approved ramp-up.
-    Use typed `hv exp` commands with `--reason`: `algorithm create`, `algorithm parameter create`,
-    `experiment create`, `variant algorithm`, and `experiment ramp-up`. When EMS requires dual approval, the
-    command creates a server-stored request. Another operator reviews and applies it in EMS UI; use `approval get`
-    for CLI inspection. Follow the [dual-approved EMS mutations guide](../ems-dual-approval/index.md).
+    Use the authorized EMS UI, API, or automation for your environment. `hv exp` cannot create or ramp experiments: its
+    only write command submits initial package training. Starting or ramping an experiment changes live assignment and
+    requires the normal operational approval.
 
 ## 5. Read back what EMS will serve
 

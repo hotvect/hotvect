@@ -17,6 +17,7 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
 import java.util.zip.GZIPInputStream;
+import java.util.function.Function;
 
 public class FileUtils {
     public static BufferedReader toBufferedReader(File source){
@@ -70,13 +71,17 @@ public class FileUtils {
     }
 
     public static <T> Stream<T> readData(List<File> sources) {
+        return readData(sources, RecordReader::create);
+    }
+
+    public static <T> Stream<T> readData(List<File> sources, Function<File, RecordReader<T>> open) {
         List<File> files = flattenFiles(sources);
         if (files.isEmpty()) {
             return Stream.empty();
         }
 
         FileFormat.validateUniformFormat(files);
-        MultiFileRecordIterator<T> iterator = new MultiFileRecordIterator<>(files);
+        MultiFileRecordIterator<T> iterator = new MultiFileRecordIterator<>(files, open);
         return StreamSupport.stream(Spliterators.spliteratorUnknownSize(iterator, Spliterator.ORDERED), false)
                 .onClose(iterator::close);
     }
@@ -87,10 +92,12 @@ public class FileUtils {
 
     private static final class MultiFileRecordIterator<T> implements Iterator<T>, AutoCloseable {
         private final List<File> files;
+        private final Function<File, RecordReader<T>> open;
         private int fileIndex = 0;
         private RecordReader<T> currentReader;
 
-        private MultiFileRecordIterator(List<File> files) {
+        private MultiFileRecordIterator(List<File> files, Function<File, RecordReader<T>> open) {
+            this.open = open;
             this.files = files;
         }
 
@@ -106,7 +113,7 @@ public class FileUtils {
                     return false;
                 }
 
-                currentReader = RecordReader.create(files.get(fileIndex++));
+                currentReader = open.apply(files.get(fileIndex++));
             }
         }
 

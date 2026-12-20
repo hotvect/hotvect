@@ -11,6 +11,7 @@ from hotvect.experiment_management.commands import (
     _create_online_results_store_from_args,
     _resolve_online_results_root_from_args,
 )
+from hotvect.extra import config as hv_config
 
 
 def _capture_print(monkeypatch):
@@ -26,7 +27,6 @@ def test_create_client_from_args_uses_cli_timeout_overrides(monkeypatch):
         token_provider_ttl_ms=1000,
         connect_timeout_seconds=4.5,
         read_timeout_seconds=19.0,
-        config_path="",
     )
     recorded = {}
 
@@ -69,7 +69,6 @@ def test_create_client_from_args_uses_config_timeouts_when_cli_omits_them(monkey
         token_provider_ttl_ms=1000,
         connect_timeout_seconds=None,
         read_timeout_seconds=None,
-        config_path=str(config_path),
     )
     recorded = {}
 
@@ -83,7 +82,8 @@ def test_create_client_from_args_uses_config_timeouts_when_cli_omits_them(monkey
     monkeypatch.setattr("hotvect.experiment_management.commands.TokenProviderAuth", lambda provider: provider)
     monkeypatch.setattr("hotvect.experiment_management.commands.ExperimentManagementClient", FakeClient)
 
-    _create_client_from_args(args)
+    with hv_config.use_config_path(config_path):
+        _create_client_from_args(args)
 
     assert recorded["base_url"] == "http://localhost:9999"
     assert recorded["connect_timeout"] == 6.0
@@ -102,7 +102,6 @@ def test_snapshot_export_uses_configured_auth_and_passes_token_only_through_chil
         token_provider_ttl_ms=123_000,
         connect_timeout_seconds=4.5,
         read_timeout_seconds=17.0,
-        config_path="",
     )
     captured = {}
 
@@ -149,7 +148,6 @@ def test_hv_exp_slot_list(monkeypatch):
         url="http://localhost:9999",
         token_provider_command="echo tok",
         token_provider_ttl_ms=1000,
-        config_path="",
     )
 
     class FakeSlot:
@@ -179,7 +177,6 @@ def test_hv_exp_slot_get(monkeypatch):
         url="http://localhost:9999",
         token_provider_command="echo tok",
         token_provider_ttl_ms=1000,
-        config_path="",
     )
 
     class FakeActiveInfo:
@@ -207,7 +204,6 @@ def test_hv_exp_experiment_list_all(monkeypatch):
         url="http://localhost:9999",
         token_provider_command="echo tok",
         token_provider_ttl_ms=1000,
-        config_path="",
     )
 
     class FakeSlot:
@@ -244,7 +240,6 @@ def test_hv_exp_experiment_get_resolves_slot(monkeypatch):
         url="http://localhost:9999",
         token_provider_command="echo tok",
         token_provider_ttl_ms=1000,
-        config_path="",
     )
 
     class FakeSlot:
@@ -286,7 +281,6 @@ def test_hv_exp_experiment_rampup_log_resolves_slot_and_filters(monkeypatch):
         url="http://localhost:9999",
         token_provider_command="echo tok",
         token_provider_ttl_ms=1000,
-        config_path="",
     )
 
     class FakeSlot:
@@ -336,7 +330,6 @@ def test_hv_exp_default_variant_list(monkeypatch):
         url="http://localhost:9999",
         token_provider_command="echo tok",
         token_provider_ttl_ms=1000,
-        config_path="",
     )
 
     class FakeVariant:
@@ -367,7 +360,6 @@ def test_hv_exp_algorithm_list_active_slot_filter(monkeypatch):
         url="http://localhost:9999",
         token_provider_command="echo tok",
         token_provider_ttl_ms=1000,
-        config_path="",
     )
 
     class FakeAlgo:
@@ -414,7 +406,6 @@ def test_hv_exp_algorithm_parameter_list_filters_name_and_version(monkeypatch):
         url="http://localhost:9999",
         token_provider_command="echo tok",
         token_provider_ttl_ms=1000,
-        config_path="",
     )
 
     class FakeAlgorithm:
@@ -456,7 +447,6 @@ def test_hv_exp_algorithm_list_in_use_slot_filter(monkeypatch):
         url="http://localhost:9999",
         token_provider_command="echo tok",
         token_provider_ttl_ms=1000,
-        config_path="",
     )
 
     class FakeVariant:
@@ -501,7 +491,6 @@ def test_hv_exp_algorithm_list_in_use_uses_active_variants_endpoint(monkeypatch)
         url="http://localhost:9999",
         token_provider_command="echo tok",
         token_provider_ttl_ms=1000,
-        config_path="",
     )
     payload = {
         "algorithms": [
@@ -564,7 +553,6 @@ def test_hv_exp_algorithm_list_in_use_all_slots(monkeypatch):
         url="http://localhost:9999",
         token_provider_command="echo tok",
         token_provider_ttl_ms=1000,
-        config_path="",
     )
 
     class FakeVariant:
@@ -607,9 +595,12 @@ def test_resolve_online_results_root_from_config_path(tmp_path):
         encoding="utf-8",
     )
 
-    args = SimpleNamespace(config_path=str(config_path), output_base_dir="")
+    args = SimpleNamespace(output_base_dir="")
 
-    assert _resolve_online_results_root_from_args(args) == tmp_path / "output" / "meta" / "online-evaluation-results"
+    with hv_config.use_config_path(config_path):
+        assert (
+            _resolve_online_results_root_from_args(args) == tmp_path / "output" / "meta" / "online-evaluation-results"
+        )
 
 
 def test_hv_exp_experiment_results_list_skips_ems_client(monkeypatch):
@@ -681,7 +672,6 @@ def test_create_online_results_store_from_args_uses_slot_mapping_from_config(mon
     args = SimpleNamespace(
         s3_base_prefix="",
         role_arn="",
-        config_path="",
     )
 
     class FakeSlot:
@@ -705,8 +695,8 @@ def test_create_online_results_store_from_args_uses_slot_mapping_from_config(mon
             return object()
 
     monkeypatch.setattr(
-        "hotvect.experiment_management.commands._load_hotvect_config_from_args",
-        lambda _args: {
+        "hotvect.extra.config.load_config",
+        lambda: {
             "experiment_management": {
                 "url": "http://localhost:1111",
                 "token_provider_command": "echo tok",
@@ -730,7 +720,6 @@ def test_create_online_results_store_from_args_requires_experiment_id():
     args = SimpleNamespace(
         s3_base_prefix="",
         role_arn="",
-        config_path="",
     )
 
     try:
@@ -745,7 +734,6 @@ def test_create_online_results_store_from_args_rejects_missing_slot_mapping(monk
     args = SimpleNamespace(
         s3_base_prefix="",
         role_arn="",
-        config_path="",
     )
 
     class FakeSlot:
@@ -764,8 +752,8 @@ def test_create_online_results_store_from_args_rejects_missing_slot_mapping(monk
             return [FakeExperiment()]
 
     monkeypatch.setattr(
-        "hotvect.experiment_management.commands._load_hotvect_config_from_args",
-        lambda _args: {
+        "hotvect.extra.config.load_config",
+        lambda: {
             "experiment_management": {
                 "url": "http://localhost:1111",
                 "token_provider_command": "echo tok",

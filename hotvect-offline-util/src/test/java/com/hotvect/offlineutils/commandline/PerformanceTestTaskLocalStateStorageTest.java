@@ -64,7 +64,13 @@ class PerformanceTestTaskLocalStateStorageTest {
     @Test
     void realtimePerformanceTestLoadsNestedStateAndCleansPrivateDirectories() throws Exception {
         Path metadataDirectory = tempDir.resolve("metadata");
-        Map<String, Object> result = task(true, metadataDirectory).perform();
+        var task = task(true, metadataDirectory);
+        Map<String, Object> result;
+        try (var context = task.offlineTaskContext) {
+            result = task.perform();
+            assertFalse(STORAGE_STATE_CLOSED.get());
+            assertTrue(Files.exists(ALLOCATED_STATE_DIRECTORY.get()));
+        }
 
         Path allocatedStateDirectory = ALLOCATED_STATE_DIRECTORY.get();
         assertNotNull(allocatedStateDirectory);
@@ -82,7 +88,11 @@ class PerformanceTestTaskLocalStateStorageTest {
     @Test
     void realtimePerformanceTestMakesStorageAvailableWithoutAllocatingIt() throws Exception {
         Path metadataDirectory = tempDir.resolve("legacy-metadata");
-        Map<String, Object> result = task(false, metadataDirectory).perform();
+        var task = task(false, metadataDirectory);
+        Map<String, Object> result;
+        try (var context = task.offlineTaskContext) {
+            result = task.perform();
+        }
 
         assertTrue(LEGACY_FACTORY_RECEIVED_STORAGE.get());
         assertNull(ALLOCATED_STATE_DIRECTORY.get());
@@ -108,11 +118,11 @@ class PerformanceTestTaskLocalStateStorageTest {
         options.maxThreads = 1;
         options.batchSize = 1;
 
-        OfflineTaskContext context = new OfflineTaskContext(
+        OfflineTaskContext context = OfflineTaskContext.forDirect("performance-test",
                 new URLClassLoader(new URL[0], getClass().getClassLoader()),
                 new SimpleMeterRegistry(),
                 options,
-                algorithmDefinition(usesNestedState));
+                algorithmDefinition(usesNestedState), null);
         return new PerformanceTestTask<>(context);
     }
 
@@ -183,7 +193,7 @@ class PerformanceTestTaskLocalStateStorageTest {
             assertEquals(ExecutionContext.of(WorkloadMode.REALTIME, InputSemantic.OFFLINE), executionContext);
             Path stateDirectory = localStateStorage
                     .orElseThrow(() -> new IllegalStateException(
-                            "Realtime LMDB config feature state requires local state storage"))
+                            "Example feature state requires local state storage"))
                     .allocateDirectory();
             try {
                 Files.writeString(stateDirectory.resolve("state.marker"), "loaded");

@@ -58,7 +58,7 @@ hv train \
   --algorithm-jar "$ALGORITHM_JAR" \
   --data-base-dir examples/product-search-and-ranking/example-data \
   --output-base-dir "$OUTPUT" \
-  --last-test-time 2000-01-03 \
+  --training-cutoff-time 2000-01-03T00:00:00Z \
   --target evaluate
 ```
 

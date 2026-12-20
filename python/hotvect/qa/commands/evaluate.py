@@ -42,7 +42,9 @@ Examples:
             """,
         )
         parser.add_argument("--criteria", required=True, help="Criteria id: exact, noninferiority, or superiority")
-        parser.add_argument("--last-test-date", required=True, help="Offline anchor date in YYYY-MM-DD format")
+        cutoff = parser.add_mutually_exclusive_group(required=True)
+        cutoff.add_argument("--training-cutoff-time", help="ISO date (UTC midnight) or aware cutoff timestamp")
+        cutoff.add_argument("--last-test-date", help="Offline anchor date in YYYY-MM-DD format")
         parser.add_argument("--days", required=True, help="Number of offline comparison days; must be at least 2")
         parser.add_argument("--proof-dir", required=True, help="Directory with <dt>/control and <dt>/treatment results")
         parser.add_argument("--output", default="", help="Optional path to write the evaluation JSON")
@@ -53,6 +55,7 @@ Examples:
         result = evaluate_proof_directory(
             criteria_id=args.criteria,
             last_test_date=args.last_test_date,
+            training_cutoff_time=args.training_cutoff_time,
             days=args.days,
             proof_dir=args.proof_dir,
         )
@@ -70,17 +73,21 @@ Examples:
 def evaluate_proof_directory(
     *,
     criteria_id: str,
-    last_test_date: str,
+    last_test_date: str | None = None,
+    training_cutoff_time: str | None = None,
     days: Any,
     proof_dir: str,
 ) -> dict[str, Any]:
-    offline_context = _resolve_offline_context(last_test_date=last_test_date, backtest_days=days)
+    offline_context = _resolve_offline_context(
+        last_test_date=last_test_date, backtest_days=days, training_cutoff_time=training_cutoff_time
+    )
     _require_multi_day_evaluation(offline_context)
     control_results = _proof_result_paths(proof_dir=proof_dir, offline_context=offline_context, role="control")
     treatment_results = _proof_result_paths(proof_dir=proof_dir, offline_context=offline_context, role="treatment")
     return evaluate_existing_results(
         criteria_id=criteria_id,
         last_test_date=last_test_date,
+        training_cutoff_time=training_cutoff_time,
         days=days,
         control_results=control_results,
         treatment_results=treatment_results,
@@ -90,12 +97,15 @@ def evaluate_proof_directory(
 def evaluate_existing_results(
     *,
     criteria_id: str,
-    last_test_date: str,
+    last_test_date: str | None = None,
+    training_cutoff_time: str | None = None,
     days: Any,
     control_results: list[str],
     treatment_results: list[str],
 ) -> dict[str, Any]:
-    offline_context = _resolve_offline_context(last_test_date=last_test_date, backtest_days=days)
+    offline_context = _resolve_offline_context(
+        last_test_date=last_test_date, backtest_days=days, training_cutoff_time=training_cutoff_time
+    )
     _require_multi_day_evaluation(offline_context)
     policy = load_builtin_policy(criteria_id)
     if policy.manifest.scenario != "qa":
@@ -152,6 +162,7 @@ def evaluate_existing_results(
         "summary": judgment.get("summary"),
         "reasons": judgment.get("reasons", []),
         "dates_used": comparison["dates_used"],
+        "training_cutoff_times": comparison["training_cutoff_times"],
         "control_id": comparison["control_id"],
         "treatment_id": comparison["treatment_id"],
         "control_algorithm_ids": comparison["control_algorithm_ids"],

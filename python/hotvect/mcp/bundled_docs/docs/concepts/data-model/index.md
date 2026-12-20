@@ -20,7 +20,8 @@ A `RankingRequest<SHARED, ACTION>` contains:
 | --- | --- |
 | `exampleId` | Stable identifier for this request or offline example |
 | `shared` | Data shared by all candidates in the request |
-| `actions` | Ordered `AvailableAction<ACTION>` candidates |
+| `actions()` | Ordered `AvailableAction<ACTION>` candidates |
+| `occurredAt()` | Original request time when known, used for historical state selection |
 | `additionalProperties` | Optional request metadata propagated outside the typed payload |
 
 Each `AvailableAction` contains a stable `actionId`, the application-owned action payload, and optional action metadata.
@@ -75,7 +76,10 @@ two-argument decision builder otherwise uses `-1`.
 | `BulkScorer<SHARED, ACTION>` | `RankingRequest` with candidates | `BulkScoreResponse` with one aligned `ScoringDecision` per input action; it preserves request order |
 | `Ranker<SHARED, ACTION>` | `RankingRequest` with candidates | Ordered `RankingResponse`; the ranker owns reordering and final policy |
 | `TopK<SHARED, ACTION>` | `TopKRequest` without candidates | Up to `k` selected decisions; the algorithm owns candidate sourcing and selection |
-| `ThemedTopK` | The same TopK request boundary | TopK decisions plus an action-list ID and string list metadata |
+| `ThemedTopK` | The same TopK request | One ordered list, its ID and structured list metadata |
+| `MultiThemedTopK` | `TopKRequest` with a theme limit | Ordered themes, each carrying its own ID, metadata and ordered decisions |
+| `Search` | `TopKRequest` with application-defined query context | Decisions, total eligible action count, ordered filters and consumer metadata |
+| `InteractiveSearch` | The same Search request | Search results plus a future containing suggested next requests |
 
 Use bulk scoring when another component deliberately owns final ordering. Use ranking when the caller expects the
 algorithm itself to return the ordered decision.
@@ -89,7 +93,9 @@ example ID + offline ranking request + observed outcomes
 ```
 
 `OfflineRankingRequest` extends the ranking request with a `FeatureStoreResponseContainer`. This lets recorded examples
-carry feature-store results that were obtained outside the offline JVM.
+carry feature-store results that were obtained outside the offline JVM. Offline ranking and TopK decoders can also
+attach the recorded `AlgorithmRuntimeId` for historical state selection. Use the original event time for
+`occurredAt()` when it is available. [State dependencies in online and offline execution](../../reference/java-api/index.md#state-dependencies-in-online-and-offline-execution)
 
 A `RankingOutcome` associates an observed outcome with a ranking decision. Fully labelled examples are positional in
 the current contract: outcome position and action ID must agree with the corresponding request action. Some reporting
@@ -127,14 +133,19 @@ It normally does not reuse the offline file decoder.
 candidate list used by ranking. Candidate retrieval or generation is part of the TopK algorithm's responsibility.
 
 A `TopKResponse` contains selected `TopKDecision` values. `ThemedTopK` narrows that response to
-`ThemedTopKResponse`, which also carries an action-list ID and string metadata for the selected list.
+`ThemedTopKResponse`, which also carries an action-list ID and a `Map<String, Object>` describing the list.
+Per-action consumer fields belong in `TopKDecision.metadata()`. A grouped `MultiThemedTopKResponse` exposes
+the individual themed responses in `themes()`. Here a positive `k` limits the number of themes. Each algorithm
+defines the number of actions per theme. [Build a TopK algorithm](../../guides/topk-algorithms/index.md)
 
 Choose ranking when the caller supplies candidates to order. Choose TopK when the algorithm owns selecting up to `k`
 actions from its available source.
 
 ## Feature-store responses are carried, not fetched by the data model
 
-Offline requests and responses can carry a `FeatureStoreResponseContainer`, keyed by view name. The container is a data
+When a host already has feature-store results, use `FeatureStoreRankingRequest` or `FeatureStoreTopKRequest` to
+pass them to an online algorithm. Both implement `FeatureStoreRequest`, which is also the parent of `OfflineRequest`.
+Readers can use that common contract to access the `FeatureStoreResponseContainer`, keyed by view name. The container is a data
 contract; it is not a network client. In generated ranking transformers, algorithm-side factory code passes a
 `FeatureStoreRetriever` into the generated transformer. If a containing application owns the client, the algorithm
 must explicitly bridge that host dependency into its retriever; the Hotvect loader does not inject one automatically.

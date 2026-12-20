@@ -40,6 +40,19 @@ public class Options extends ServerOptions implements Callable<Integer> {
     public String defaultSelectJsonPath;
 
     @CommandLine.Option(
+            names = {"--ui-start-query"},
+            description = "Initial UI state as the query string of a demo share link, without '?' (UI only; explicit URL state overrides it)"
+    )
+    public String uiStartQuery;
+
+    @CommandLine.Option(
+            names = {"--slot-assignments-json-path"},
+            description = "Machine-form JSON path of the per-slot EMS assignments recorded in each example, e.g. "
+                    + ".debug__json.slot_assignments (optional; shown for online columns)"
+    )
+    public String slotAssignmentsJsonPath;
+
+    @CommandLine.Option(
             names = {"--ui"},
             description = "Enable the browser UI routes and static assets (requires --source-path)"
     )
@@ -59,6 +72,12 @@ public class Options extends ServerOptions implements Callable<Integer> {
             }
             if (defaultSelectJsonPath != null) {
                 throw new IllegalArgumentException("--default-select-json-path is only supported with --ui");
+            }
+            if (uiStartQuery != null) {
+                throw new IllegalArgumentException("--ui-start-query is only supported with --ui");
+            }
+            if (slotAssignmentsJsonPath != null) {
+                throw new IllegalArgumentException("--slot-assignments-json-path is only supported with --ui");
             }
         }
         DemoUiExtension demoUiExtension = ui ? new DemoUiExtension(this) : null;

@@ -4,9 +4,9 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.google.common.reflect.TypeToken;
 import com.hotvect.api.algodefinition.AlgorithmDependencies;
 import com.hotvect.api.algodefinition.storage.LocalStateStorage;
-import com.hotvect.api.algodefinition.topk.CompositeTopKFactory;
+import com.hotvect.api.algodefinition.common.CompositeAlgorithmFactory;
 import com.hotvect.api.algorithms.Ranker;
-import com.hotvect.api.algorithms.TopK;
+import com.hotvect.api.algorithms.Search;
 import com.hotvect.api.data.AvailableAction;
 import com.hotvect.api.data.OfflineRequest;
 import com.hotvect.api.data.ranking.OfflineRankingRequest;
@@ -15,7 +15,7 @@ import com.hotvect.api.data.ranking.RankingRequest;
 import com.hotvect.api.data.ranking.RankingResponse;
 import com.hotvect.api.data.topk.TopKDecision;
 import com.hotvect.api.data.topk.TopKRequest;
-import com.hotvect.api.data.topk.TopKResponse;
+import com.hotvect.api.data.topk.SearchResponse;
 import com.hotvect.api.execution.ExecutionContext;
 
 import java.io.InputStream;
@@ -25,19 +25,20 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
-public final class ProductSearchTopKFactory implements CompositeTopKFactory<ProductQuery, Product> {
+public final class ProductSearchTopKFactory implements CompositeAlgorithmFactory<Search<ProductQuery, Product>> {
     static final String CATALOG_DEPENDENCY = "example-product-search-index";
     static final String RANKER_DEPENDENCY = "example-product-ranker";
 
     @Override
-    public TopK<ProductQuery, Product> create(
+    public Search<ProductQuery, Product> create(
             ExecutionContext executionContext,
             Optional<LocalStateStorage> localStateStorage,
             Optional<JsonNode> configuration,
             Map<String, InputStream> parameters,
             AlgorithmDependencies dependencies
     ) {
-        ProductCatalogState catalog = dependencies.only(CATALOG_DEPENDENCY);
+        ProductCatalogState catalog = dependencies.only(CATALOG_DEPENDENCY,
+                new TypeToken<ProductCatalogState>() {});
         Ranker<ProductQuery, Product> ranker = dependencies.only(
                 RANKER_DEPENDENCY,
                 new TypeToken<Ranker<ProductQuery, Product>>() {});
@@ -57,11 +58,13 @@ public final class ProductSearchTopKFactory implements CompositeTopKFactory<Prod
             }
 
             Map<String, Object> metadata = new LinkedHashMap<>(rankingResponse.additionalProperties());
-            metadata.put("catalog_size", catalog.size());
             metadata.put("retrieval_policy", ProductCatalogState.RETRIEVAL_POLICY);
             metadata.put("retrieved_candidates", candidates.size());
-            return TopKResponse.newResponse(
+            return SearchResponse.newResponse(
                     List.copyOf(decisions),
+                    catalog.size(),
+                    List.of(),
+                    Map.of(),
                     rankingResponse.featureStoreResponseContainer(),
                     Map.copyOf(metadata)
             );
@@ -77,9 +80,13 @@ public final class ProductSearchTopKFactory implements CompositeTopKFactory<Prod
                     request.exampleId(),
                     request.shared(),
                     candidates,
-                    offlineRequest.featureStoreResponseContainer()
+                    offlineRequest.featureStoreResponseContainer(),
+                    Map.of(),
+                    request.occurredAt(),
+                    offlineRequest.recordedRuntimeId()
             );
         }
-        return RankingRequest.ofAvailableActions(request.exampleId(), request.shared(), candidates);
+        return RankingRequest.ofAvailableActions(request.exampleId(), request.shared(), candidates,
+                Map.of(), request.occurredAt());
     }
 }

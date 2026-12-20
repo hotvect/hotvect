@@ -21,7 +21,7 @@ references or multiple historical dates.
 
 - `ALGORITHM_NAME`: algorithm name inside the JAR
 - `ALGO_JAR`: path to algorithm jar
-- `LAST_TEST_TIME`: `YYYY-MM-DD`
+- `TRAINING_CUTOFF_TIME`: `YYYY-MM-DDTHH:MM:SSZ`
 - `DATA_BASE_DIR`: training/test data base dir
 - `OUTPUT_BASE_DIR`: dedicated output directory for this run
 - `OVERRIDE_JSON`: optional override file path
@@ -34,7 +34,7 @@ hv algorithm train \
   --algorithm-jar "$ALGO_JAR" \
   --data-base-dir "$DATA_BASE_DIR" \
   --output-base-dir "$OUTPUT_BASE_DIR" \
-  --last-test-time "$LAST_TEST_TIME"
+  --training-cutoff-time "$TRAINING_CUTOFF_TIME"
 ```
 
 ## Optional: add a deterministic override
@@ -64,7 +64,7 @@ hv algorithm train ... --cache /tmp/hotvect-cache --cache-refresh
 Notes:
 
 - `--cache-refresh` requires an effective `cache_base_dir` and effective cache mode `run`.
-- Caching is keyed by `parameter_version` (default `last_test_date_YYYY-MM-DD`).
+- Caching is keyed by `parameter_version` (default `training_cutoff_time_YYYYMMDDTHHMMSSZ`).
 
 ## Validate cache hits
 

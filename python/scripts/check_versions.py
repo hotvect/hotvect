@@ -6,19 +6,14 @@ Useful to run from the CI/CD. It only uses built-in libraries to make easy to ru
 It assumes that git is installed in the system.
 """
 
+import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
-from _version_common import (
-    find_pom_files,
-    get_delivery_yaml_version,
-    get_git_pom_version,
-    get_pom_version,
-    get_pyproject_version,
-)
+from _version_common import SDK_PYPROJECT, check_sdk_dependency, get_maven_revision, get_pyproject_version
 
 MAIN_POM_PATH = Path("pom.xml")
-DELIVERY_YAML_PATH = Path("delivery.yaml")
 
 
 def main():
@@ -37,50 +32,35 @@ def main():
 
     #  Check pyproject.toml
     try:
-        py_version = get_pyproject_version(pyproject_path)
-        print(f"📦 pyproject.toml => {py_version}")
-        if py_version != target_version:
-            print(f"\n❌ pyproject.toml version mismatch: {py_version} != {target_version}")
-            sys.exit(1)
+        for path in (pyproject_path, base_dir / SDK_PYPROJECT):
+            py_version = get_pyproject_version(path)
+            print(f"📦 {path.relative_to(base_dir)} => {py_version}")
+            if py_version != target_version:
+                raise ValueError(f"{path} version mismatch: {py_version} != {target_version}")
+        check_sdk_dependency(pyproject_path, target_version)
     except Exception as e:
         print(f"❌ Failed to read pyproject.toml: {e}")
         sys.exit(1)
 
-    #  Check delivery.yaml
-    delivery_yaml_path = base_dir / DELIVERY_YAML_PATH
-    try:
-        delivery_version = get_delivery_yaml_version(delivery_yaml_path)
-        print(f"🚀 delivery.yaml => {delivery_version}")
-        if delivery_version != target_version:
-            print(f"\n❌ delivery.yaml version mismatch: {delivery_version} != {target_version}")
-            sys.exit(1)
-    except Exception as e:
-        print(f"❌ Failed to read delivery.yaml: {e}")
+    # Check the root revision and that modules inherit it.
+    maven_revision = get_maven_revision(base_dir / MAIN_POM_PATH)
+    print(f"📄 {MAIN_POM_PATH} => {maven_revision}")
+    if maven_revision != target_version:
+        print(f"❌ Maven version mismatch: {maven_revision} != {target_version}")
         sys.exit(1)
 
-    #  Check all pom.xml files
-    mismatches = []
-    for pom_file in find_pom_files(base_dir):
-        pom_version = get_pom_version(pom_file)
-        print(f"📄 {pom_file.relative_to(base_dir)} => {pom_version}")
-        if pom_version != target_version:
-            mismatches.append((pom_file, pom_version))
-
-    if mismatches:
-        print("\n❌ Version mismatches found:")
-        for path, version in mismatches:
-            print(f"  {path.relative_to(base_dir)} => {version}")
-        sys.exit(1)
-
-    #  Git check for specific pom.xml
+    # Compare the release version at the target commit.
     if git_rev:
-        old_version = get_git_pom_version(MAIN_POM_PATH, git_rev)
-        print(f"📂 {MAIN_POM_PATH} at {git_rev} => {old_version}")
+        file_at_revision = subprocess.check_output(
+            ["git", "show", f"{git_rev}:python/pyproject.toml"], cwd=base_dir, text=True
+        )
+        old_version = tomllib.loads(file_at_revision)["project"]["version"]
+        print(f"python/pyproject.toml at {git_rev} => {old_version}")
         if old_version == target_version:
-            print(f"\n❌ Version in {MAIN_POM_PATH} has not changed from {git_rev}")
+            print(f"\n❌ Version has not changed from {git_rev}")
             sys.exit(1)
         else:
-            print(f"✅ Version in {MAIN_POM_PATH} has changed from previous revision.")
+            print("✅ Version has changed from previous revision.")
 
     print("\n✅ All versions match.")
 

@@ -85,6 +85,6 @@ test.describe('demo UI API', () => {
     });
     expect(resp.status()).toBe(400);
     const body = await resp.json();
-    expect(JSON.stringify(body)).toContain('Cannot set both example_json and override_json');
+    expect(JSON.stringify(body)).toContain('Cannot set example_json together with edits or override_json');
   });
 });

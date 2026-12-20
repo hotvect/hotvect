@@ -4,19 +4,25 @@ import com.hotvect.onlineutils.experimentmanagement.ExperimentManagementStateSou
 import com.hotvect.onlineutils.experimentmanagement.algodownload.AlgorithmDownloadClient;
 import com.hotvect.onlineutils.experimentmanagement.generated.SlotActiveInfo;
 import com.hotvect.onlineutils.experimentmanagement.models.Slot;
+import com.hotvect.onlineutils.experimentmanagement.models.AlgorithmMetadata;
+import com.hotvect.onlineutils.experimentmanagement.models.AlgorithmWithRevisions;
+import com.hotvect.api.algodefinition.AlgorithmId;
+import com.hotvect.api.execution.ExecutionContext;
+import com.hotvect.api.execution.InputSemantic;
 import com.hotvect.onlineutils.serving.EmsPredictionRuntime;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.Map;
+import java.util.List;
+import com.hotvect.onlineutils.experimentmanagement.models.ParameterRevision;
 import java.util.Objects;
 import java.util.TreeMap;
 
 /** Captures the complete active EMS state reachable from one offline-prediction root slot. */
 public final class EmsSnapshotExporter {
-    public static final int PROVENANCE_SCHEMA_VERSION = 1;
-    public static final String READ_CONSISTENCY = "independently_fetched_per_slot_non_transactional";
+    public static final String READ_CONSISTENCY = "independently_fetched_slots_and_algorithms_non_transactional";
 
     private final ExperimentManagementServiceClient serviceClient;
     private final AlgorithmDownloadClient downloadClient;
@@ -59,6 +65,7 @@ public final class EmsSnapshotExporter {
         try (EmsPredictionRuntime ignored = EmsPredictionRuntime.builder()
                 .rootSlot(rootSlot)
                 .stateSource(stateSource)
+                .executionContext(ExecutionContext.realtime(InputSemantic.OFFLINE))
                 .downloadClient(downloadClient)
                 .algorithmParentClassLoader(algorithmParentClassLoader)
                 .meterRegistry(meterRegistry)
@@ -78,6 +85,8 @@ public final class EmsSnapshotExporter {
         private final Map<String, Slot> mappedSlots = new TreeMap<>();
         private final Map<String, SlotActiveInfo> capturedSlots = new TreeMap<>();
         private final Map<String, Instant> slotCapturedAt = new TreeMap<>();
+        private final Map<String, AlgorithmMetadata> algorithms = new TreeMap<>();
+        private final Map<String, List<ParameterRevision>> revisions = new TreeMap<>();
 
         private CapturingStateSource(ExperimentManagementServiceClient serviceClient, Clock clock) {
             this.serviceClient = serviceClient;
@@ -107,14 +116,56 @@ public final class EmsSnapshotExporter {
                 Instant captureCompletedAt) {
             return new EmsStateSnapshotDocument(
                     capturedSlots,
+                    algorithms,
+                    revisions,
                     new EmsStateSnapshotDocument.CaptureProvenance(
-                            PROVENANCE_SCHEMA_VERSION,
                             serviceClient.baseUri().toString(),
                             requestedRootSlot,
                             captureStartedAt,
                             captureCompletedAt,
                             slotCapturedAt,
-                            READ_CONSISTENCY));
+                            READ_CONSISTENCY), java.util.Set.of());
+        }
+
+        @Override
+        public AlgorithmWithRevisions getAlgorithm(AlgorithmId id) throws Exception {
+            AlgorithmMetadata metadata = algorithms.get(id.value());
+            if (metadata == null) {
+                var selection = serviceClient.getAlgorithm(id);
+                metadata = selection.metadata();
+                algorithms.put(id.value(), metadata);
+                remember(id, selection.parameterRevisions());
+            }
+            return new AlgorithmWithRevisions(metadata, revisions.getOrDefault(id.value(), List.of()));
+        }
+
+        @Override
+        public ParameterRevision getParameterRevision(String parameterId) throws Exception {
+            var revision = serviceClient.getParameterRevision(parameterId);
+            algorithms.values().stream().filter(algorithm -> parameterId.equals(algorithm.latestAlgorithmParameter()))
+                    .forEach(algorithm -> remember(algorithm.algorithmId(), List.of(revision)));
+            return revision;
+        }
+
+        @Override
+        public ParameterRevision getLatestSnapshot(AlgorithmId id, Instant through) throws Exception {
+            var snapshot = serviceClient.getLatestSnapshot(id, through);
+            if (snapshot != null) remember(id, List.of(snapshot));
+            return snapshot;
+        }
+
+        @Override
+        public List<ParameterRevision> getParameterRevisions(AlgorithmId id, Instant from, Instant through) throws Exception {
+            List<ParameterRevision> selected = serviceClient.getParameterRevisions(id, from, through);
+            remember(id, selected);
+            return selected;
+        }
+
+        private void remember(AlgorithmId id, List<ParameterRevision> selected) {
+            var retained = new java.util.LinkedHashMap<String, ParameterRevision>();
+            revisions.getOrDefault(id.value(), List.of()).forEach(revision -> retained.put(revision.parameterId(), revision));
+            selected.forEach(revision -> retained.put(revision.parameterId(), revision));
+            revisions.put(id.value(), List.copyOf(retained.values()));
         }
 
         @Override

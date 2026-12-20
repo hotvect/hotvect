@@ -75,6 +75,7 @@ If you are new to Hotvect, follow the five steps below before choosing an advanc
     [Open data dependencies](patterns/data-dependencies/index.md){ .hv-btn }
     [Open overrides](patterns/override-files/index.md){ .hv-btn }
     [Open parent/child algorithms](patterns/parent-child/index.md){ .hv-btn }
+    [Prepare training with published parameters](training-preparation/index.md){ .hv-btn }
 
 -   **Run remotely**
 

@@ -92,6 +92,8 @@ class ServeApplicationWebTest {
             HttpResponse<String> response = get(HttpClient.newHttpClient(), port, "/");
             assertEquals(200, response.statusCode());
             assertTrue(response.body().contains("Hotvect"));
+            assertEquals("no-store", response.headers().firstValue("Cache-Control").orElseThrow());
+            assertTrue(response.headers().firstValue("Last-Modified").isEmpty());
         }
 
         verify(runtimeCatalog).close();

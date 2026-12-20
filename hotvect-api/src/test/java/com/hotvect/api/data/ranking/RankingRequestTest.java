@@ -5,6 +5,7 @@ import com.hotvect.api.data.FeatureStoreResponseContainer;
 import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 
@@ -165,12 +166,13 @@ class RankingRequestTest {
     }
 
     @Test
-    void legacyRankingExampleConstructorPreservesRequestAdditionalProperties() {
+    void rankingExampleConversionPreservesRequestTimeAndAdditionalProperties() {
         RankingRequest<String, String> request = RankingRequest.ofAvailableActions(
                 "example",
                 "shared",
                 List.of(AvailableAction.of("sku-a", "a")),
-                Map.of("source", "request")
+                Map.of("source", "request"),
+                Instant.EPOCH
         );
 
         RankingExample<String, String, Double> example = new RankingExample<>(
@@ -180,6 +182,7 @@ class RankingRequestTest {
         );
 
         assertEquals(Map.of("source", "request"), example.request().additionalProperties());
+        assertEquals(Instant.EPOCH, example.request().occurredAt());
     }
 
     private static boolean assertionsEnabled() {

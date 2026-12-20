@@ -14,6 +14,7 @@ related_docs:
   - ../reuse-outputs/index.md
 related_commands:
   - hv algorithm generate-state
+  - hv algorithm generate-snapshot
   - hv algorithm encode
   - hv algorithm train
   - hv algorithm predict
@@ -57,8 +58,8 @@ and dates.
 
 This flow has two preparation branches:
 
-- a **trainable definition** has `training_command`, so Hotvect encodes training examples and runs the trainer;
-- a **state-producing definition** has `generator_factory_classname`, so Hotvect generates files and skips the
+- a **trainable definition** has `training.command`, so Hotvect encodes training examples and runs the trainer;
+- a **state-producing definition** has `snapshot_generator_factory_classname`, so Hotvect generates files and skips the
   encode/train/inference path for that definition.
 
 A definition with neither field can still describe a parameterless or pre-parameterized algorithm. Hotvect skips
@@ -96,22 +97,17 @@ The roots depend on the command:
 Within those roots, Hotvect groups artifacts by algorithm/hyperparameter identity and parameter version. Use
 `result.json` rather than guessing which optional stages ran.
 
-## The test-time anchor
+## The UTC cutoff
 
-`last_test_time` anchors date-based input selection. It is the date being predicted or evaluated, not the final day of
-training.
+`training_cutoff_time = C` is the exclusive end of the unlagged training input window.
+A source reads `[C - lag - window, C - lag)`; held-out tests read forward from C.
 
-For this synthetic example:
+For `C = 2000-01-08T00:00:00Z`, a training source with `window: P7D`, `lag: PT0S`, and
+`partition_duration: P1D` reads the committed partitions labelled `2000-01-01` through `2000-01-07`.
+A test source with `window: P1D` reads `2000-01-08`. Readiness of that forward test partition does not move C.
 
-- `last_test_time = 2000-01-08`
-- `training_lag_days = 1`
-- `number_of_training_days = 7`
-
-Hotvect selects training partitions from `2000-01-01` through `2000-01-07` and uses `2000-01-08` as the test date.
-The same rule lets a backtest reconstruct what data would have been available at each historical anchor.
-
-`prediction_spec` has its own `number_of_days` and `lag_days` because an explicit predict run need not use the
-historical test slice.
+`prediction_spec` declares its own `window`, `lag`, and `partition_duration`. It uses the same committed-input
+selection as training, independently of the forward held-out test window.
 
 ## Stage by stage
 
@@ -149,17 +145,21 @@ source at that boundary, including when it came from a cache hit; see
 
 ### `generate-state`
 
-`generate-state` runs only for a definition with `generator_factory_classname`.
+The pipeline's `generate-state` stage runs `generate-snapshot` for a definition with
+`snapshot_generator_factory_classname` (a `SnapshotGeneratorFactory`, or a deprecated `StateGeneratorFactory` that receives
+only the request's source files and destination). Stage names, cache paths and
+execution-parameter keys remain `generate-state`. The direct legacy `hv algorithm generate-state`
+command instead requires `StateGeneratorFactory` and the original source/destination arguments.
 
 - **Input:** paths resolved from the definition's `source_data` entries.
-- **Output:** a generated file or directory under the algorithm's directory in the parameter source.
+- **Output:** the files written into the algorithm's directory in the parameter source.
 - **Next consumer:** parameter packaging, then usually a parent algorithm or runtime factory.
 
 Examples of neutral state artifacts are an ID mapping, aggregate counts, or a directory of fixed lookup files. The
 generator's output is an offline lifecycle role; it is not a separate public algorithm request or response type.
 
-If `state_output_filename` is present, it selects the relative file or directory to write. Otherwise the algorithm's
-directory in the parameter source is the state root. The definition's own run skips encode, train, predict, evaluate,
+The algorithm's directory in the parameter source is the state root and the generator's destination directory. The
+deprecated `state_output_filename` can redirect it to a relative subdirectory; it logs a warning and should be omitted. The definition's own run skips encode, train, predict, evaluate,
 and performance-test after generating and recording the state.
 
 ### Prepare encode parameters
@@ -178,14 +178,14 @@ state or transformer loading fails during encode.
 - **Input:** training partitions, train decoder, feature transformer or vectorizer, reward function, and encoder.
 - **Output:** an `encoded/` directory of `part-*` files plus `encoded-schema-description` in the algorithm's parameter
   source directory when the encoder supplies a schema.
-- **Next consumer:** the command in `training_command`.
+- **Next consumer:** the command in `training.command`.
 
 Part-file extensions come from the encoder, for example `.jsonl`, `.tsv`, or `.tfrecord`. Encoded output is a directory,
 not one guaranteed file.
 
 ### `train`
 
-`train` exists when the algorithm definition contains `training_command`.
+`train` exists when the algorithm definition contains `training.command`.
 
 - **Input:** the encoded directory, schema description, effective definition, algorithm JAR, encode-parameter source
   directory,
@@ -193,7 +193,7 @@ not one guaranteed file.
 - **Output:** trainer-owned files under the algorithm's `model_parameter/` directory in the parameter source.
 - **Next consumer:** predict-parameter packaging.
 
-Hotvect renders `training_command` and executes it. The trainer decides the internal model layout; Hotvect does not
+Hotvect renders `training.command` and executes it. The trainer decides the internal model layout; Hotvect does not
 infer a model format from the directory contents.
 
 ### Package predict parameters
@@ -260,7 +260,7 @@ path.
 A skipped stage is often expected. Common reasons are:
 
 - a cached or explicitly supplied parameter package made encode and train unnecessary;
-- the definition has no `training_command`;
+- the definition has no `training.command`;
 - the definition is state-producing;
 - the selected target is `parameters` or `predict`;
 - no dated test partition exists for an evaluate run;

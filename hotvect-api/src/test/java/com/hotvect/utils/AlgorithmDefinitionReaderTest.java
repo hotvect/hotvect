@@ -16,14 +16,71 @@ import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class AlgorithmDefinitionReaderTest {
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
     private final AlgorithmDefinitionReader reader = new AlgorithmDefinitionReader();
 
     @Test
-    void parsesEveryDependencyPolicyIntoOneImmutableDeclarationModel() throws Exception {
+    void parsesSnapshotFactoryWithoutChangingTheJavaAccessor() throws Exception {
+        AlgorithmDefinition definition = reader.parse("""
+                {"algorithm_name":"state", "algorithm_version":"1",
+                 "snapshot_generator_factory_classname":"example.SnapshotFactory"}
+                """);
+        assertEquals("example.SnapshotFactory", definition.generateStateFactoryName());
+    }
+
+    @Test
+    void rejectsTheOldGeneratorFieldEvenAlongsideAnotherFactory() throws Exception {
+        for (String otherFactory : List.of("", "algorithm_factory_classname", "snapshot_generator_factory_classname")) {
+            ObjectNode definition = (ObjectNode) OBJECT_MAPPER.readTree("""
+                    {"algorithm_name":"state", "algorithm_version":"1",
+                     "generator_factory_classname":"example.OldFactory"}
+                    """);
+            if (!otherFactory.isEmpty()) {
+                definition.put(otherFactory, "example.NewFactory");
+            }
+            IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                    () -> reader.parse(definition));
+            assertEquals("generator_factory_classname was renamed to "
+                    + "snapshot_generator_factory_classname in Hotvect v12; update the algorithm definition",
+                    failure.getMessage());
+        }
+    }
+
+    @Test
+    void servingLoadsRetainedDefinitionsWithoutUsingTheirGenerationMetadata() throws Exception {
+        JsonNode source = OBJECT_MAPPER.readTree("""
+                {"algorithm_name":"state", "algorithm_version":"1",
+                 "algorithm_factory_classname":"example.StateFactory",
+                 "generator_factory_classname":"example.OldGeneratorFactory"}
+                """);
+
+        AlgorithmDefinition definition = reader.parseCommitted(source);
+
+        assertEquals("example.StateFactory", definition.algorithmFactoryName());
+        assertNull(definition.generateStateFactoryName());
+        assertFalse(definition.rawAlgorithmDefinition().has("generator_factory_classname"));
+        assertTrue(source.has("generator_factory_classname"));
+        assertThrows(IllegalArgumentException.class,
+                () -> new AlgorithmDefinitionReader(InputSemantic.OFFLINE).parseCommitted(source));
+    }
+
+    @Test
+    void servingStillRejectsDefinitionsWithOnlyAnOldGenerationFactory() {
+        assertThrows(IllegalArgumentException.class, () -> reader.parseCommitted("""
+                {"algorithm_name":"state", "algorithm_version":"1",
+                 "generator_factory_classname":"example.OldGeneratorFactory"}
+                """));
+    }
+
+
+
+    @Test
+    void parsesEveryDependencyScopeIntoOneImmutableDeclarationModel() throws Exception {
         AlgorithmDefinition definition = reader.parse("""
                 {
                   "algorithm_name": "root",
@@ -32,11 +89,19 @@ class AlgorithmDefinitionReaderTest {
                   "dependencies": {
                     "private-child": {"algorithm_parameters": {"weight": 0.7}},
                     "shared-child@3": {"scope": "shared"},
-                    "candidate-slot": {"scope": "slot"}
+                    "candidate-slot": {"scope": "slot"},
+                    "optional-slot": {"scope": "slot", "optional": true},
+                    "explicit-required-slot": {"scope": "slot", "optional": false}
                   }
                 }
                 """);
 
+        assertEquals(
+                new AlgorithmDependencyDeclaration.Slot("optional-slot", true),
+                definition.dependencyDeclarations().get("optional-slot"));
+        assertEquals(
+                new AlgorithmDependencyDeclaration.Slot("explicit-required-slot"),
+                definition.dependencyDeclarations().get("explicit-required-slot"));
         AlgorithmDependencyDeclaration.Private privateDependency = assertInstanceOf(
                 AlgorithmDependencyDeclaration.Private.class,
                 definition.dependencyDeclarations().get("private-child"));
@@ -155,8 +220,20 @@ class AlgorithmDefinitionReaderTest {
                         }
                         """));
         assertEquals(
-                "Slot-backed dependency child must contain only scope: slot",
+                "Slot-backed dependency child must contain only scope: slot and optionally optional: true|false",
                 slotShape.getMessage());
+
+        IllegalArgumentException optionalType = assertThrows(
+                IllegalArgumentException.class,
+                () -> reader.parse("""
+                        {
+                          "algorithm_name": "root",
+                          "algorithm_version": "1",
+                          "algorithm_factory_classname": "example.RootFactory",
+                          "dependencies": {"child": {"scope": "slot", "optional": "yes"}}
+                        }
+                        """));
+        assertEquals("Slot-backed dependency child optional must be a boolean", optionalType.getMessage());
 
         IllegalArgumentException sharedShape = assertThrows(
                 IllegalArgumentException.class,
@@ -231,43 +308,20 @@ class AlgorithmDefinitionReaderTest {
     }
 
     @Test
-    void offlineTreatsSharedDeclarationsAsPrivateAndIgnoresDependencyVersions() throws Exception {
-        AlgorithmDefinitionReader offlineReader = new AlgorithmDefinitionReader(
-                InputSemantic.OFFLINE);
-
+    void offlinePreservesExactSharedIdentity() throws Exception {
+        AlgorithmDefinitionReader offlineReader = new AlgorithmDefinitionReader(InputSemantic.OFFLINE);
         AlgorithmDefinition definition = offlineReader.parse("""
-                {
-                  "algorithm_name": "root",
-                  "algorithm_version": "1",
-                  "algorithm_factory_classname": "example.RootFactory",
-                  "dependencies": {
-                    "shared-without-version": {
-                      "scope": "shared",
-                      "algorithm_parameters": {"threshold": 0.7}
-                    },
-                    "shared-with-other-version@999": {"scope": "shared"},
-                    "private-with-version@3": {}
-                  }
-                }
+                {"algorithm_name":"root","algorithm_version":"1",
+                 "algorithm_factory_classname":"example.RootFactory",
+                 "dependencies":{"child@2":{"scope":"shared"}}}
                 """);
-
-        AlgorithmDependencyDeclaration.Private sharedWithOverride = assertInstanceOf(
-                AlgorithmDependencyDeclaration.Private.class,
-                definition.dependencyDeclarations().get("shared-without-version"));
-        assertEquals(
-                0.7,
-                sharedWithOverride.algorithmDefinitionOverride()
-                        .orElseThrow()
-                        .path("algorithm_parameters")
-                        .path("threshold")
-                        .asDouble());
-        assertFalse(sharedWithOverride.algorithmDefinitionOverride().orElseThrow().has("scope"));
-        assertEquals(
-                new AlgorithmDependencyDeclaration.Private("shared-with-other-version", Optional.empty()),
-                definition.dependencyDeclarations().get("shared-with-other-version"));
-        assertEquals(
-                new AlgorithmDependencyDeclaration.Private("private-with-version", Optional.empty()),
-                definition.dependencyDeclarations().get("private-with-version"));
+        assertEquals(new AlgorithmDependencyDeclaration.Shared(new AlgorithmId("child", "2")),
+                definition.dependencyDeclarations().get("child"));
+        assertThrows(IllegalArgumentException.class, () -> offlineReader.parse("""
+                {"algorithm_name":"root","algorithm_version":"1",
+                 "algorithm_factory_classname":"example.RootFactory",
+                 "dependencies":{"child":{"scope":"shared"}}}
+                """));
     }
 
     @Test
@@ -284,7 +338,7 @@ class AlgorithmDefinitionReaderTest {
                 }
                 """);
         assertEquals(
-                new AlgorithmDependencyDeclaration.Private("shared-child", Optional.empty()),
+                new AlgorithmDependencyDeclaration.Shared(new AlgorithmId("shared-child", "2")),
                 definition.dependencyDeclarations().get("shared-child"));
 
         IllegalArgumentException versionedPrivate = assertThrows(

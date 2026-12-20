@@ -24,7 +24,7 @@ import static com.google.common.base.Preconditions.checkArgument;
  *   "features": [
  *     {"name": "request_cos_hour", "type": "CATEGORICAL"},
  *     {"name": "candidate_price", "type": "NUMERICAL"},
- *     {"name": "history_config_sku_list", "type": "CATEGORICAL_SEQUENCE"}
+ *     {"name": "feature_categorical_sequence_01", "type": "CATEGORICAL_SEQUENCE"}
  *   ]
  * }
  */

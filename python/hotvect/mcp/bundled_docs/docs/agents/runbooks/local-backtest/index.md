@@ -20,7 +20,7 @@ Use this for an offline backtest. Do not use it to prove production latency: use
 
 - `ALGO_REPO_URL`: git URL or local path to algorithm repo
 - `GIT_REF`: branch/tag/commit
-- `LAST_TEST_TIME`: `YYYY-MM-DD`
+- `TRAINING_CUTOFF_TIME`: `YYYY-MM-DDTHH:MM:SSZ`
 - `DATA_BASE_DIR`: contains `<train_prefix>/dt=...` and `<test_prefix>/dt=...`
 - `OUTPUT_BASE_DIR`: dedicated destination for this run
 - `SCRATCH_DIR`: dedicated temporary build directory
@@ -35,7 +35,7 @@ hv algorithm backtest \
   --data-base-dir "$DATA_BASE_DIR" \
   --output-base-dir "$OUTPUT_BASE_DIR" \
   --scratch-dir "$SCRATCH_DIR" \
-  --last-test-time "$LAST_TEST_TIME" \
+  --training-cutoff-time "$TRAINING_CUTOFF_TIME" \
   --number-of-runs 1 \
   --no-performance-test
 ```

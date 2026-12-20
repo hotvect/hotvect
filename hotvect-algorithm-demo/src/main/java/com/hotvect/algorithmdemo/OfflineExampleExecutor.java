@@ -2,10 +2,13 @@ package com.hotvect.algorithmdemo;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hotvect.api.algodefinition.AlgorithmDefinition;
 import com.hotvect.api.algodefinition.AlgorithmInstance;
 import com.hotvect.api.algodefinition.common.ExampleDecoderFactory;
+import com.hotvect.api.algorithms.InteractiveSearch;
+import com.hotvect.api.algorithms.MultiThemedTopK;
 import com.hotvect.api.algorithms.Ranker;
 import com.hotvect.api.algorithms.TopK;
 import com.hotvect.api.codec.common.ExampleDecoder;
@@ -17,6 +20,9 @@ import com.hotvect.api.data.common.Outcome;
 import com.hotvect.api.data.ranking.RankingDecision;
 import com.hotvect.api.data.ranking.RankingRequest;
 import com.hotvect.api.data.ranking.RankingResponse;
+import com.hotvect.api.data.topk.InteractiveSearchResponse;
+import com.hotvect.api.data.topk.MultiThemedTopKResponse;
+import com.hotvect.api.data.topk.SearchResponse;
 import com.hotvect.api.data.topk.ThemedTopKResponse;
 import com.hotvect.api.data.topk.TopKDecision;
 import com.hotvect.api.data.topk.TopKRequest;
@@ -34,6 +40,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 
@@ -57,7 +65,41 @@ final class OfflineExampleExecutor {
         this.actionMetadata = Objects.requireNonNull(actionMetadata);
     }
 
+    /**
+     * The response of one example. For an InteractiveSearch, {@code suggestionsOrNull} completes with the validated
+     * {@code {"suggestions", "additional_properties"}} after the response is available; it is null otherwise.
+     */
+    record Execution(ObjectNode response, CompletableFuture<ObjectNode> suggestionsOrNull) {}
+
+    /** Runs one example and waits for its suggestions, if any, as {@code suggestions}. */
     ObjectNode runExample(
+            ObjectNode caseNode,
+            String expectedExampleIdOrNull,
+            String algorithmRuntimeIdOrNull) throws Exception {
+        Execution execution = execute(caseNode, expectedExampleIdOrNull, algorithmRuntimeIdOrNull);
+        ObjectNode response = execution.response();
+        if (execution.suggestionsOrNull() != null) {
+            ObjectNode suggestions = awaitSuggestions(execution.suggestionsOrNull());
+            response.set("suggestions", suggestions.get("suggestions"));
+            if (suggestions.has("filters")) response.set("filters", suggestions.get("filters"));
+            response.set("suggestion_additional_properties", suggestions.get("additional_properties"));
+        }
+        return response;
+    }
+
+    static ObjectNode awaitSuggestions(CompletableFuture<ObjectNode> suggestions) {
+        try {
+            return suggestions.join();
+        } catch (CompletionException error) {
+            if (error.getCause() instanceof RuntimeException cause) {
+                throw cause;
+            }
+            throw error;
+        }
+    }
+
+    /** Runs one example without waiting for its suggestions. */
+    Execution execute(
             ObjectNode caseNode,
             String expectedExampleIdOrNull,
             String algorithmRuntimeIdOrNull) throws Exception {
@@ -76,36 +118,43 @@ final class OfflineExampleExecutor {
         }
 
         Object algorithm = selected.algorithmInstance().algorithm();
-        ObjectNode response;
+        Execution execution;
         if (algorithm instanceof Ranker<?, ?> ranker) {
-            response = runRanker(decodedExampleId, ranker, (RankingRequest<?, ?>) example.request());
+            execution = new Execution(
+                    runRanker(decodedExampleId, ranker, (RankingRequest<?, ?>) example.request()), null);
         } else if (algorithm instanceof TopK<?, ?> topK) {
-            response = runTopK(decodedExampleId, topK, (TopKRequest<?>) example.request());
+            execution = runTopK(decodedExampleId, topK, (TopKRequest<?>) example.request(), caseNode,
+                    RequestControl.fromDefinition(selected.algorithmInstance().algorithmDefinition()));
+        } else if (algorithm instanceof MultiThemedTopK<?, ?> multiThemed) {
+            execution = new Execution(
+                    runMultiThemedTopK(decodedExampleId, multiThemed, (TopKRequest<?>) example.request()), null);
         } else {
             throw new ContractViolationException(
                     "Unsupported algorithm type: " + algorithm.getClass().getCanonicalName(), null);
         }
-        addServingIdentity(response, selected);
-        return response;
+        addServingIdentity(execution.response(), selected);
+        return execution;
     }
 
-    DecodedExampleId tryDecodeExampleIdOrNull(
+    String selectedRuntimeId(String algorithmRuntimeIdOrNull) {
+        return runtimeSelector.apply(algorithmRuntimeIdOrNull).identity().value();
+    }
+
+    String tryDecodeExampleIdOrNull(
             String caseJsonString,
             String algorithmRuntimeIdOrNull) throws Exception {
         SelectedRuntime selected = runtimeSelector.apply(algorithmRuntimeIdOrNull);
         try {
             List<?> decoded = decoderFor(selected).apply(caseJsonString);
             if (decoded == null || decoded.size() != 1) {
-                return new DecodedExampleId(selected.identity().value(), null);
+                return null;
             }
             @SuppressWarnings("unchecked")
             Example<OfflineRequest<?>, ?> example = (Example<OfflineRequest<?>, ?>) decoded.getFirst();
             String exampleId = example.exampleId();
-            return new DecodedExampleId(
-                    selected.identity().value(),
-                    exampleId == null || exampleId.isBlank() ? null : exampleId);
+            return exampleId == null || exampleId.isBlank() ? null : exampleId;
         } catch (RuntimeException ignored) {
-            return new DecodedExampleId(selected.identity().value(), null);
+            return null;
         }
     }
 
@@ -231,13 +280,18 @@ final class OfflineExampleExecutor {
                     decision.score(),
                     decision.probability(),
                     additionalProperties,
-                    actionMetadataFromProperties(actionId, additionalProperties, metadataById.get(actionId)));
+                    metadataById.get(actionId));
         }
         return root;
     }
 
     @SuppressWarnings({"rawtypes", "unchecked"})
-    private ObjectNode runTopK(String exampleId, TopK topK, TopKRequest request) {
+    private Execution runTopK(
+            String exampleId,
+            TopK topK,
+            TopKRequest request,
+            ObjectNode example,
+            List<RequestControl> requestControls) {
         TopKResponse<?> response = (TopKResponse<?>) topK.apply(request);
         List<TopKDecision<?>> decisions = (List<TopKDecision<?>>) response.decisions();
         List<String> actionIds = decisions.stream()
@@ -248,21 +302,82 @@ final class OfflineExampleExecutor {
                 actionMetadata.getAllIfEnabled(actionIds);
 
         ObjectNode root = OM.createObjectNode();
-        root.put("type", response instanceof ThemedTopKResponse ? "themed_topk" : "topk");
+        root.put("type", DemoWorkflow.algorithmType(topK));
         root.put("example_id", exampleId);
         root.set("additional_properties", OM.valueToTree(response.additionalProperties()));
         if (response instanceof ThemedTopKResponse<?> themed) {
             root.put("action_list_id", themed.getActionListId());
             root.set("action_list_metadata", OM.valueToTree(themed.getActionListMetadata()));
         }
-        var decisionsNode = root.putArray("decisions");
+        if (response instanceof SearchResponse<?> search) {
+            DemoWorkflow.validateSearchFilters(search.filters(), requestControls, example);
+            root.put("eligible_count", search.eligibleCount());
+            root.set("filters", OM.valueToTree(search.filters()));
+            root.set("metadata", OM.valueToTree(search.metadata()));
+        }
+        CompletableFuture<ObjectNode> suggestions = null;
+        if (topK instanceof InteractiveSearch<?, ?>) {
+            InteractiveSearchResponse<?> interactive = (InteractiveSearchResponse<?>) response;
+            interactive.themedTopK().ifPresent(theme -> root.put("action_list_id", theme.getActionListId()));
+            suggestions = interactive.suggestions().thenApply(completed -> {
+                DemoWorkflow.validateSearchSuggestions(completed.suggestions(), requestControls, example);
+                ObjectNode node = OM.createObjectNode();
+                node.set("suggestions", OM.valueToTree(completed.suggestions()));
+                node.set("additional_properties", OM.valueToTree(completed.additionalProperties()));
+                if (!completed.filterUpdates().isEmpty()) {
+                    var filters = completed.applyFilterUpdates(interactive.filters());
+                    DemoWorkflow.validateSearchFilters(filters, requestControls, example);
+                    node.set("filters", OM.valueToTree(filters));
+                }
+                return node;
+            });
+        }
+        putDecisions(root.putArray("decisions"), decisions, metadataById);
+        return new Execution(root, suggestions);
+    }
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private ObjectNode runMultiThemedTopK(String exampleId, MultiThemedTopK algorithm, TopKRequest request) {
+        MultiThemedTopKResponse<?> response = (MultiThemedTopKResponse<?>) algorithm.apply(request);
+        List<String> actionIds = response.themes().stream()
+                .flatMap(theme -> theme.decisions().stream())
+                .map(decision -> requireNonEmptyActionId(decision.actionId()))
+                .distinct()
+                .toList();
+        Map<String, ActionMetadataLookup.ActionMetadata> metadataById = actionMetadata.getAllIfEnabled(actionIds);
+
+        ObjectNode root = OM.createObjectNode();
+        root.put("type", DemoWorkflow.algorithmType(algorithm));
+        root.put("example_id", exampleId);
+        root.set("additional_properties", OM.valueToTree(response.additionalProperties()));
+        var themes = root.putArray("themes");
+        for (ThemedTopKResponse<?> theme : response.themes()) {
+            ObjectNode node = themes.addObject();
+            node.put("action_list_id", theme.getActionListId());
+            node.set("action_list_metadata", OM.valueToTree(theme.getActionListMetadata()));
+            node.set("additional_properties", OM.valueToTree(theme.additionalProperties()));
+            putDecisions(node.putArray("decisions"), (List) theme.decisions(), metadataById);
+        }
+        return root;
+    }
+
+    private static void putDecisions(ArrayNode decisionsNode, List<TopKDecision<?>> decisions,
+            Map<String, ActionMetadataLookup.ActionMetadata> metadataById) {
         for (int rank = 0; rank < decisions.size(); rank++) {
             TopKDecision<?> decision = decisions.get(rank);
             String actionId = requireNonEmptyActionId(decision.actionId());
+            Object actionLabel = decision.metadata().get("action_label");
+            if (actionLabel != null && (!(actionLabel instanceof String text) || text.isBlank())) {
+                throw new ContractViolationException(
+                        "Decision " + actionId + " metadata.action_label must be a nonblank string", null);
+            }
             Map<String, Object> additionalProperties = mergeAdditionalProperties(
                     topKActionProperties(decision.action()),
                     decision.additionalProperties());
             ObjectNode node = decisionsNode.addObject();
+            if (!decision.metadata().isEmpty()) {
+                node.set("metadata", OM.valueToTree(decision.metadata()));
+            }
             populateDecisionNode(
                     node,
                     rank,
@@ -270,9 +385,8 @@ final class OfflineExampleExecutor {
                     decision.score(),
                     decision.probability(),
                     additionalProperties,
-                    actionMetadataFromProperties(actionId, additionalProperties, metadataById.get(actionId)));
+                    actionMetadataFromProperties(actionId, decision.metadata(), metadataById.get(actionId)));
         }
-        return root;
     }
 
     private static void addServingIdentity(ObjectNode response, SelectedRuntime selected) {
@@ -351,10 +465,10 @@ final class OfflineExampleExecutor {
 
     private static ActionMetadataLookup.ActionMetadata actionMetadataFromProperties(
             String actionId,
-            Map<String, Object> additionalProperties,
+            Map<String, Object> properties,
             ActionMetadataLookup.ActionMetadata lookupMetadata) {
-        String actionName = stringProperty(additionalProperties, "action_name");
-        String actionImageUrl = stringProperty(additionalProperties, "action_image_url");
+        String actionName = stringProperty(properties, "action_name");
+        String actionImageUrl = stringProperty(properties, "action_image_url");
         if (actionName == null && lookupMetadata != null) {
             actionName = lookupMetadata.actionName();
         }
@@ -405,8 +519,5 @@ final class OfflineExampleExecutor {
             }
         }
         return result;
-    }
-
-    record DecodedExampleId(String algorithmRuntimeId, String exampleId) {
     }
 }

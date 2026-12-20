@@ -4,7 +4,7 @@
 
     <groupId>com.hotvect</groupId>
     <artifactId>hotvect-parent</artifactId>
-        <version>11.2.4</version>
+    <version>${revision}${changelist}</version>
     <packaging>pom</packaging>
 
     <name>Hotvect Project</name>
@@ -18,6 +18,7 @@
         <module>hotvect-processor</module>
         <module>hotvect-core</module>
         <module>hotvect-catboost</module>
+        <module>hotvect-onnx</module>
         <module>hotvect-tensorflow</module>
         <module>hotvect-python</module>
         <module>hotvect-online-util</module>
@@ -29,15 +30,58 @@
 
     <profiles>
         <profile>
+            <id>spark</id>
+            <modules>
+                <module>hotvect-spark</module>
+            </modules>
+        </profile>
+        <profile>
             <id>integration-test</id>
             <modules>
                 <module>hotvect-integration-test</module>
             </modules>
         </profile>
+        <profile>
+            <id>javadoc-notices</id>
+            <activation>
+                <file><exists>src/main/java</exists></file>
+            </activation>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-resources-plugin</artifactId>
+                        <version>${maven-resources-plugin.version}</version>
+                        <executions>
+                            <execution>
+                                <id>javadoc-legal-files</id>
+                                <phase>prepare-package</phase>
+                                <goals><goal>copy-resources</goal></goals>
+                                <configuration>
+                                    <outputDirectory>${project.build.directory}/reports/apidocs/META-INF</outputDirectory>
+                                    <resources>
+                                        <resource>
+                                            <directory>${project.build.outputDirectory}/META-INF</directory>
+                                            <includes>
+                                                <include>LICENSE</include>
+                                                <include>NOTICE</include>
+                                            </includes>
+                                        </resource>
+                                    </resources>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
     </profiles>
 
     <properties>
-        <hotvect.url>https://hotvect.docs.example.com/</hotvect.url>
+        <revision>12.11.0</revision>
+        <changelist/>
+
+        <hotvect.url>https://hotvect.docs.zalando.net/</hotvect.url>
 
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
 
@@ -56,6 +100,7 @@
 
         <jmh.version>1.37</jmh.version>
 
+        <flatten-maven-plugin.version>1.6.0</flatten-maven-plugin.version>
         <maven-clean-plugin.version>3.5.0</maven-clean-plugin.version>
         <maven-compiler-plugin.version>3.14.1</maven-compiler-plugin.version>
         <maven-install-plugin.version>3.1.4</maven-install-plugin.version>
@@ -71,7 +116,6 @@
     <developers>
         <developer>
             <name>Hotvect Team</name>
-            <email>team@example.com</email>
             <timezone>Europe/Berlin</timezone>
             <roles>
                 <role>committer</role>
@@ -94,17 +138,6 @@
         <tag>HEAD</tag>
     </scm>
 
-    <distributionManagement>
-        <repository>
-            <id>releases</id>
-            <url>https://example.com/maven/releases</url>
-        </repository>
-        <snapshotRepository>
-            <id>snapshots</id>
-            <url>https://example.com/maven/snapshots</url>
-        </snapshotRepository>
-    </distributionManagement>
-
     <dependencyManagement>
         <dependencies>
             <!-- Hotvect dependencies -->
@@ -121,6 +154,11 @@
             <dependency>
                 <groupId>com.hotvect</groupId>
                 <artifactId>hotvect-catboost</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.hotvect</groupId>
+                <artifactId>hotvect-onnx</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>
@@ -253,6 +291,19 @@
     </dependencyManagement>
 
     <build>
+        <resources>
+            <resource>
+                <directory>src/main/resources</directory>
+            </resource>
+            <resource>
+                <directory>${project.basedir}/..</directory>
+                <targetPath>META-INF</targetPath>
+                <includes>
+                    <include>LICENSE</include>
+                    <include>NOTICE</include>
+                </includes>
+            </resource>
+        </resources>
         <pluginManagement>
             <plugins>
                 <plugin>
@@ -294,6 +345,27 @@
         </pluginManagement>
 
         <plugins>
+            <plugin>
+                <groupId>org.codehaus.mojo</groupId>
+                <artifactId>flatten-maven-plugin</artifactId>
+                <version>${flatten-maven-plugin.version}</version>
+                <configuration>
+                    <flattenMode>resolveCiFriendliesOnly</flattenMode>
+                    <updatePomFile>true</updatePomFile>
+                </configuration>
+                <executions>
+                    <execution>
+                        <id>flatten</id>
+                        <phase>process-resources</phase>
+                        <goals><goal>flatten</goal></goals>
+                    </execution>
+                    <execution>
+                        <id>flatten-clean</id>
+                        <phase>clean</phase>
+                        <goals><goal>clean</goal></goals>
+                    </execution>
+                </executions>
+            </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-assembly-plugin</artifactId>

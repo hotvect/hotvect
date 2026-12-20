@@ -11,6 +11,7 @@ from datetime import date, timezone
 from pathlib import Path
 from typing import Any
 
+from hotvect.extra.result_paths import run_directory_time
 from hotvect.utils import resolve_path_within_base, safe_extract_tar_archive
 
 from .base import BaseCommand
@@ -23,13 +24,7 @@ def _parse_day(day_s: str | None) -> date | None:
 
 
 def _iso_z(dt) -> str:
-    # boto3 returns tz-aware datetime; keep output stable.
-    try:
-        dt_utc = dt.astimezone(timezone.utc).replace(microsecond=0)
-    except Exception:
-        return str(dt)
-    s = dt_utc.isoformat()
-    return s.replace("+00:00", "Z")
+    return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def _parse_algorithm_id(algorithm_id: str) -> tuple[str | None, str | None, str | None]:
@@ -174,13 +169,11 @@ class ResultsLsCommand(BaseCommand):
                 continue
 
             for run_dir in sorted([p for p in algo_dir.iterdir() if p.is_dir()]):
-                if not run_dir.name.startswith("last_test_date_"):
+                test_time = run_directory_time(run_dir.name)
+                if test_time is None:
                     continue
-                test_date_s = run_dir.name[len("last_test_date_") :]
-                try:
-                    test_day = date.fromisoformat(test_date_s)
-                except ValueError:
-                    continue
+                test_day = test_time.date()
+                test_date_s = test_day.isoformat()
                 if from_date and test_day < from_date:
                     continue
                 if to_date and test_day > to_date:
@@ -193,6 +186,7 @@ class ResultsLsCommand(BaseCommand):
                 mtime = result_path.stat().st_mtime
                 run = {
                     "test_date": test_date_s,
+                    "test_data_time": _iso_z(test_time),
                     "algorithm_id": algorithm_id,
                     "algorithm_name": algorithm_name,
                     "algorithm_version": algorithm_version,
@@ -200,13 +194,13 @@ class ResultsLsCommand(BaseCommand):
                     "result_json": {"path_or_key": str(result_path)},
                 }
 
-                key = (test_date_s, algorithm_id)
+                key = (test_time.isoformat(), algorithm_id)
                 prev = best.get(key)
                 if prev is None or prev.get("_mtime", -1) < mtime:
                     run["_mtime"] = mtime
                     best[key] = run
 
-        out = sorted(best.values(), key=lambda r: (r["test_date"], r["algorithm_id"]))
+        out = sorted(best.values(), key=lambda r: (r["test_data_time"], r["algorithm_id"]))
         for r in out:
             r.pop("_mtime", None)
         return out
@@ -246,7 +240,7 @@ class ResultsLsCommand(BaseCommand):
 
             relevant = downloader._find_relevant_executions()
 
-        # relevant already contains the latest run for each (test_date, algo_name, algo_version, hyperparameter)
+        # relevant already contains the latest run for each (UTC anchor, algo_name, algo_version, hyperparameter)
         # based on S3 LastModified.
         runs = []
         for c in relevant.values():
@@ -255,7 +249,8 @@ class ResultsLsCommand(BaseCommand):
                 algorithm_id = f"{algorithm_id}-{c.hyperparameter}"
             runs.append(
                 {
-                    "test_date": c.backtest_test_date,
+                    "test_date": c.test_data_time.date().isoformat(),
+                    "test_data_time": _iso_z(c.test_data_time),
                     "algorithm_id": algorithm_id,
                     "algorithm_name": c.algorithm_name,
                     "algorithm_version": c.algorithm_version,
@@ -268,7 +263,7 @@ class ResultsLsCommand(BaseCommand):
                 }
             )
 
-        return sorted(runs, key=lambda r: (r["test_date"], r["algorithm_id"], r.get("job_name") or ""))
+        return sorted(runs, key=lambda r: (r["test_data_time"], r["algorithm_id"], r.get("job_name") or ""))
 
 
 class ResultsDownloadCommand(BaseCommand):
@@ -352,7 +347,9 @@ class ResultsDownloadCommand(BaseCommand):
                 algorithm_id = f"{algorithm_id}-{c.hyperparameter}"
             matches.append(
                 {
-                    "test_date": c.backtest_test_date,
+                    "test_date": c.test_data_time.date().isoformat(),
+                    "test_data_time": _iso_z(c.test_data_time),
+                    "result_directory": c.result_directory,
                     "algorithm_id": algorithm_id,
                     "algorithm_name": c.algorithm_name,
                     "algorithm_version": c.algorithm_version,
@@ -362,18 +359,20 @@ class ResultsDownloadCommand(BaseCommand):
                         "s3": f"s3://{downloader._s3_source_bucket}/{c.key}",
                         "last_modified": _iso_z(c.execution_date),
                     },
+                    "include_metadata": args.include_metadata,
+                    "include_output_data": args.include_output_data,
                     "_key": c.key,
                 }
             )
 
-        matches.sort(key=lambda r: (r["test_date"], r["algorithm_id"], r.get("job_name") or ""))
+        matches.sort(key=lambda r: (r["test_data_time"], r["algorithm_id"], r.get("job_name") or ""))
 
         # Decide which ones we actually download (skip-existing is per canonical local result.json).
         download_these = []
         for m in matches:
             local_result = self._local_result_path(dest_base_dir=dest_base_dir, match=m)
             m["_local_result_json"] = str(local_result)
-            if (not args.no_skip_existing) and local_result.exists():
+            if (not args.no_skip_existing) and self._selected_result_exists(local_result, m):
                 m["skipped_existing"] = True
             else:
                 download_these.append(m)
@@ -410,6 +409,7 @@ class ResultsDownloadCommand(BaseCommand):
             local_result = Path(m["_local_result_json"])
             local_result.parent.mkdir(parents=True, exist_ok=True)
             downloader._s3_client.download_file(downloader._s3_source_bucket, m["_key"], str(local_result))
+            self._write_run_metadata(run_dir=local_result.parent, match=m)
             downloaded_result_json += 1
 
         # Ensure expected local files exist for all matches (including skipped).
@@ -417,12 +417,11 @@ class ResultsDownloadCommand(BaseCommand):
             expected = Path(m["_local_result_json"])
             if not expected.exists():
                 raise FileNotFoundError(f"Missing local result.json after download: {expected}")
-            self._write_run_metadata(run_dir=expected.parent, match=m)
             self._refresh_symlink_view(dest_base_dir=dest_base_dir, match=m)
 
         for m in matches:
-            m.pop("_key", None)
-            m.pop("_local_result_json", None)
+            for field in ("_key", "_local_result_json", "result_directory", "include_metadata", "include_output_data"):
+                del m[field]
 
         output = {
             "s3_prefix": s3_prefix,
@@ -454,7 +453,11 @@ class ResultsDownloadCommand(BaseCommand):
     @staticmethod
     def _reject_legacy_materialization(dest_base_dir: Path) -> None:
         meta_dir = dest_base_dir / "meta"
-        if any(not result_json.is_symlink() for result_json in meta_dir.glob("*/last_test_date_*/result.json")):
+        if any(
+            not result_json.is_symlink()
+            for result_json in meta_dir.glob("*/*/result.json")
+            if run_directory_time(result_json.parent.name) is not None
+        ):
             raise ValueError(
                 f"Destination contains legacy result materialization: {dest_base_dir}. Use a clean destination."
             )
@@ -462,9 +465,9 @@ class ResultsDownloadCommand(BaseCommand):
     @classmethod
     def _local_result_path(cls, *, dest_base_dir: Path, match: dict[str, Any]) -> Path:
         algorithm_id = _validate_path_component(str(match["algorithm_id"]), field_name="algorithm_id")
-        test_date = _validate_path_component(f"last_test_date_{match['test_date']}", field_name="test_date")
+        run_directory = _validate_path_component(match["result_directory"], field_name="result_directory")
         job_name = _validate_path_component(str(match["job_name"]), field_name="job_name")
-        relative = Path("runs") / job_name / "meta" / algorithm_id / test_date / "result.json"
+        relative = Path("runs") / job_name / "meta" / algorithm_id / run_directory / "result.json"
         return resolve_path_within_base(dest_base_dir, relative)
 
     @classmethod
@@ -472,14 +475,27 @@ class ResultsDownloadCommand(BaseCommand):
         job_name = _validate_path_component(str(match["job_name"]), field_name="job_name")
         return resolve_path_within_base(dest_base_dir, Path("runs") / job_name)
 
+    @staticmethod
+    def _selected_result_exists(result_path: Path, match: dict[str, Any]) -> bool:
+        metadata_path = result_path.with_name(RUN_METADATA_FILENAME)
+        if not result_path.is_file() or not metadata_path.is_file():
+            return False
+        metadata = json.loads(metadata_path.read_text())
+        return metadata["result_json"] == match["result_json"] and all(
+            not match[field] or metadata.get(field, False) for field in ("include_metadata", "include_output_data")
+        )
+
     @classmethod
     def _write_run_metadata(cls, *, run_dir: Path, match: dict[str, Any]) -> None:
         metadata_path = run_dir / RUN_METADATA_FILENAME
         payload = {
             "algorithm_id": match["algorithm_id"],
             "test_date": match["test_date"],
+            "test_data_time": match["test_data_time"],
             "job_name": match["job_name"],
             "result_json": match["result_json"],
+            "include_metadata": match["include_metadata"],
+            "include_output_data": match["include_output_data"],
         }
         metadata_path.write_text(json.dumps(payload, indent=2))
 
@@ -487,8 +503,14 @@ class ResultsDownloadCommand(BaseCommand):
     def _refresh_symlink_view(cls, *, dest_base_dir: Path, match: dict[str, Any]) -> None:
         meta_run_dir = resolve_path_within_base(
             dest_base_dir,
-            Path("meta") / match["algorithm_id"] / f"last_test_date_{match['test_date']}",
+            Path("meta") / match["algorithm_id"] / match["result_directory"],
         )
+        # Equivalent historical and timestamped midnight anchors share one view.
+        # Keep the existing directory name so historical paths remain usable.
+        for existing in sorted(meta_run_dir.parent.glob("*")):
+            if existing.is_dir() and run_directory_time(existing.name) == run_directory_time(meta_run_dir.name):
+                meta_run_dir = existing
+                break
         meta_run_dir.mkdir(parents=True, exist_ok=True)
 
         canonical_run_dir = cls._local_result_path(

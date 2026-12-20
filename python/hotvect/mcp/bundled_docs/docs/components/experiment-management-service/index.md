@@ -77,9 +77,7 @@ Those boundaries keep the control plane independent of the latency-sensitive req
 
 ## Server source and deployment
 
-The Spring Boot server implementation stays in the
-EMS server repository.
-That repository contains the persistence model, Flyway migrations, repositories, services, controllers, security,
+The standalone Spring Boot server contains the persistence model, Flyway migrations, repositories, services, controllers, security,
 OpenAPI generation, executable server JAR, container definition, and delivery configuration.
 
 Hotvect does not publish or embed the server. The documentation lives here because Hotvect's runtime and operator
@@ -130,7 +128,7 @@ EMS has three main consumer classes:
 3. **Operator clients** inspect and, when authorized, manage slots, variants, experiments, ramp-up, and explicit user
    assignments.
 
-The runtime read path is centered on:
+For a global slot, the Java runtime reads:
 
 ```text
 GET /slots/{slotName}/defaultVariantAndActiveExperiments
@@ -138,6 +136,9 @@ GET /slots/{slotName}/defaultVariantAndActiveExperiments
 
 That response is a serving snapshot description. It contains the default variant, active experiments, shard and
 allocation configuration, user forced assignments, and the artifact metadata needed to load each referenced runtime.
+On an EMS with project slots, the equivalent path starts with `/projects/{project}/slots/`. Shared algorithm
+and parameter lookups still use the service root. See
+[Choose the EMS slot namespace](../../guides/connect-online-runtime-to-ems/index.md#choose-the-ems-slot-namespace).
 
 See [EMS clients and operator tools](../ems-clients-and-tools/index.md) for the available clients.
 
@@ -159,11 +160,10 @@ not mutate an in-flight request or a previously installed algorithm object.
 
 On refresh, the runtime:
 
-1. fetches one slot snapshot from EMS;
-2. identifies every algorithm and parameter referenced by the default and active variants;
-3. downloads or reuses all required artifacts;
-4. constructs all required algorithm instances;
-5. atomically replaces the previous immutable slot snapshot.
+1. reads all configured root slots and discovers reachable dependency slots from their candidate definitions;
+2. resolves the algorithms and parameter identities for default and active variants, including shared state;
+3. downloads or reuses the required artifacts and prepares the reachable graph compositions;
+4. publishes one complete generation for the runtime.
 
 If artifact resolution or construction fails, the new snapshot is not installed. The containing application decides
 whether an initial failure prevents startup and how a later stale snapshot affects health and traffic.
@@ -185,12 +185,11 @@ Coordinate upgrades across:
 Deploy the server before requiring a newly introduced API from clients. Preserve existing runtime read
 contracts unless the client rollout is explicitly coordinated.
 
-The released EMS active-slot response contains one required `algorithm` object per variant. It does not include
-slot roles or plural algorithm selections. A parameterless algorithm omits both its parameter ID and parameter path.
-Multi-algorithm slot selection belongs to Stage 3 and is not represented by this contract.
-
-Deploy EMS before Hotvect clients that require this released contract. The change is intentionally not a dual-shape
-reader rollout: an incompatible response is rejected rather than normalized.
+The active-slot response contains one required `algorithm` object per variant. A parameterless algorithm
+omits both its parameter ID and parameter path. The Java client can read full snapshots from an EMS that
+provides cutoffs and predates the revision catalogue. Patch chains and bounded revision queries require
+catalogue endpoints. See [Check parameter compatibility](../../guides/connect-online-runtime-to-ems/index.md#check-parameter-compatibility)
+for the wire fields and the [Python EMS client](../../reference/python-ems-client/index.md) for its read contract.
 
 ## Operational checks
 

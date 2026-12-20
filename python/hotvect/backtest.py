@@ -10,14 +10,13 @@ import tarfile
 import tempfile
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, NamedTuple
 from urllib.parse import urlparse
 
-import boto3
 import psutil
 from mypy_boto3_s3 import S3Client
 from pebble import ProcessFuture, ProcessPool
@@ -28,23 +27,24 @@ from hotvect.algorithm_definition_overrides import (
     merge_algorithm_definition_override_fragments,
 )
 from hotvect.build_utils import clone_and_build_algorithm_jar
+from hotvect.dto import AlgorithmDefinition
+from hotvect.extra.result_paths import result_run_directory, result_test_time, run_directory_time
 from hotvect.jvm_args import normalize_pipeline_jvm_options
-from hotvect.pyhotvect import AlgorithmPipeline, AlgorithmPipelineContext, DataDependency
-from hotvect.sagemaker_config import (
-    HOTVECT_PREFERRED_INSTANCE_TYPES_KEY,
-    HOTVECT_SUBMISSION_OPTIONS_KEY,
-    validate_training_job_name_length,
-)
-from hotvect.sagemaker_job_name import build_backtest_training_job_name, generate_runid
+from hotvect.offline.task import EmsHistorySource, EmsSnapshotSource, FixedCompositionSource, OutcomeEvaluation
+from hotvect.parameter_store import make_parameter_id
+from hotvect.pyhotvect import AlgorithmPipeline, AlgorithmPipelineContext
+from hotvect.sagemaker.config import merge_job_definitions, validate_training_job_name_length
+from hotvect.sagemaker.job_name import build_backtest_training_job_name
+from hotvect.training.invocation import TrainingOptions, aws_session, prepare_invocation, training_graph
 from hotvect.utils import (
     AlgorithmSpec,
     ConcurrencySetting,
     DirectProcessPool,
-    get_boto_session_after_assuming_role,
+    generate_runid,
     hexigest_as_alphanumeric,
     read_algorithm_definition_from_jar,
     read_json,
-    recursive_dict_update,
+    resolve_data_dependency_s3_uri,
     resolve_path_within_base,
     safe_extract_tar_archive,
     trydelete,
@@ -52,49 +52,6 @@ from hotvect.utils import (
 )
 
 logger = logging.getLogger(__name__)
-
-
-def resolve_dependency_s3_uri(
-    dependency: DataDependency,
-    *,
-    auto_attach_data_environment: str,
-    auto_attach_data_default_s3_base: str | None,
-) -> str | None:
-    additional_props = dependency.additional_properties or {}
-    s3_uri_spec = additional_props.get("s3_uri")
-
-    if isinstance(s3_uri_spec, str):
-        return s3_uri_spec
-
-    if isinstance(s3_uri_spec, dict):
-        if dependency.data_type == "prediction":
-            if auto_attach_data_environment in s3_uri_spec:
-                return s3_uri_spec[auto_attach_data_environment]
-            available_envs = sorted(s3_uri_spec.keys())
-            raise ValueError(
-                f"Environment {auto_attach_data_environment!r} not found in prediction_spec.s3_uri for "
-                f"dependency '{dependency.data_prefix}'. Available environments: {available_envs}"
-            )
-        normalized_map = {str(k).lower(): v for k, v in s3_uri_spec.items()}
-        preferred_order = [
-            str(auto_attach_data_environment).lower(),
-            "production",
-            "prod",
-            "test",
-            "staging",
-        ]
-        for key in preferred_order:
-            if key in normalized_map:
-                return normalized_map[key]
-        if normalized_map:
-            first_value = next(iter(normalized_map.values()))
-            return first_value
-
-    if auto_attach_data_default_s3_base:
-        base = auto_attach_data_default_s3_base.rstrip("/") + "/"
-        return f"{base}{dependency.data_prefix}/"
-
-    return None
 
 
 def attach_input_data_config_for_dependencies(
@@ -119,22 +76,23 @@ def attach_input_data_config_for_dependencies(
 
     training_input_mode = training_job_definition.get("AlgorithmSpecification", {}).get("TrainingInputMode", "FastFile")
 
-    for dependency in dependencies:
-        channel_name = dependency.data_prefix
-        if not channel_name:
-            continue
+    from hotvect.training.execution import dependency_input_channels
+
+    channels = dependency_input_channels(
+        dependencies,
+        lambda dependency: resolve_data_dependency_s3_uri(
+            dependency,
+            environment=auto_attach_data_environment,
+            default_s3_base=auto_attach_data_default_s3_base,
+        ),
+    )
+    for channel_name, s3_uri in channels.items():
         if channel_name in existing_channels:
             continue
-
-        s3_uri = resolve_dependency_s3_uri(
-            dependency,
-            auto_attach_data_environment=auto_attach_data_environment,
-            auto_attach_data_default_s3_base=auto_attach_data_default_s3_base,
-        )
         if not s3_uri:
             raise ValueError(
                 f"Cannot resolve S3 URI for dependency '{channel_name}'. "
-                f"Provide a 's3_uri' in the algorithm definition or specify a default base via "
+                f"Provide 'uri' in the algorithm definition or specify a default base via "
                 f"'--auto-attach-data-default-s3-base'."
             )
 
@@ -194,7 +152,9 @@ def apply_sagemaker_job_overrides(job_definition: dict[str, Any], overrides: dic
     """
     if not overrides:
         return
-    recursive_dict_update(job_definition, copy.deepcopy(overrides))
+    merged = merge_job_definitions(job_definition, overrides)
+    job_definition.clear()
+    job_definition.update(merged)
 
 
 def legacy_sagemaker_params_to_overrides(params: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -229,9 +189,9 @@ def legacy_sagemaker_params_to_overrides(params: dict[str, Any] | None) -> dict[
     return overrides or None
 
 
-def apply_training_container(job_definition: dict[str, Any], algorithm_definition: dict[str, Any]) -> None:
+def apply_training_container(job_definition: dict[str, Any], algorithm_definition: Mapping[str, Any]) -> None:
     """
-    Apply the legacy algorithm definition training_container to the SageMaker TrainingImage.
+    Apply the algorithm definition training_container to the SageMaker TrainingImage.
 
     Args:
         job_definition: SageMaker training job definition to modify
@@ -246,13 +206,13 @@ def apply_training_container(job_definition: dict[str, Any], algorithm_definitio
 
 def apply_algorithm_sagemaker_job_configuration(
     job_definition: dict[str, Any],
-    algorithm_definition: dict[str, Any],
+    algorithm_definition: Mapping[str, Any],
 ) -> None:
     """
     Apply SageMaker job settings declared by an algorithm definition layer.
 
-    The caller controls layer precedence. Within one layer, the deprecated
-    training_container shorthand is applied before native
+    The caller controls layer precedence. Within one layer,
+    training_container is applied before native
     sagemaker_training_job_definition fields, so native SageMaker JSON wins.
     """
     apply_training_container(job_definition, algorithm_definition)
@@ -274,13 +234,17 @@ def _apply_algorithm_pipeline_sagemaker_job_configuration(
 ) -> None:
     job_definition.setdefault("AlgorithmSpecification", {}).setdefault("TrainingInputMode", "FastFile")
 
+    algorithm_definition_layers: list[tuple[str, Mapping[str, Any]]]
     if algorithm_pipeline.algorithm_definition_override is None:
         algorithm_definition_layers = [("algorithm definition", algorithm_pipeline.algorithm_definition)]
     else:
         assert algorithm_pipeline.committed_algorithm_definition is not None
         algorithm_definition_layers = [
             ("algorithm definition", algorithm_pipeline.committed_algorithm_definition),
-            ("algorithm definition override", algorithm_pipeline.algorithm_definition_override),
+            (
+                "algorithm definition override",
+                algorithm_pipeline.algorithm_definition_override,
+            ),
         ]
 
     for layer_name, algorithm_definition_layer in algorithm_definition_layers:
@@ -348,7 +312,7 @@ class BacktestPipeline:
         output_base_dir: str,
         hyperparameter_base_dir: str,
         evaluation_function: Callable[[str], dict[str, Any]],
-        last_test_time: date,
+        training_cutoff_time: date | datetime,
         number_of_runs: int,
         additional_jars: list[Path] = None,
         algorithm_definition_override: dict[str, Any] = None,
@@ -360,7 +324,12 @@ class BacktestPipeline:
         prewarm_encode_cache: bool = False,
         prewarm_instance_count: int | None = None,
         prewarm_instance_type: str | None = None,
+        training_options: TrainingOptions | None = None,
+        algorithm_source: FixedCompositionSource | EmsSnapshotSource | EmsHistorySource | None = None,
+        outcome_evaluation: OutcomeEvaluation | None = None,
     ):
+        self.algorithm_source = algorithm_source
+        self.outcome_evaluation = outcome_evaluation
         self.algo_repo_url = algo_repo_url
         self.algo_git_reference = algo_git_reference
         self.additional_jars = additional_jars if additional_jars else []
@@ -374,7 +343,7 @@ class BacktestPipeline:
         self.hyperparameter_dir.mkdir(parents=True, exist_ok=True)
 
         self.evaluation_function = evaluation_function
-        self.last_test_time = last_test_time
+        self.training_cutoff_time = result_test_time(training_cutoff_time.isoformat())
         self.number_of_runs = number_of_runs
         self.algorithm_definition_override = algorithm_definition_override
         self.algorithm_definition_override_metadata = copy.deepcopy(algorithm_definition_override_metadata)
@@ -385,6 +354,9 @@ class BacktestPipeline:
         self.prewarm_encode_cache = prewarm_encode_cache
         self.prewarm_instance_count = prewarm_instance_count
         self.prewarm_instance_type = prewarm_instance_type
+        self.training_options = training_options or TrainingOptions.read()
+        if self.training_options.parameter_store and self.prewarm_encode_cache:
+            raise ValueError("Parameter-store training cannot use encode-cache prewarming")
 
         logger.info(f"Initialized BacktestPipeline with {self.__dict__}")
 
@@ -408,7 +380,7 @@ class BacktestPipeline:
         self,
         algorithm_spec: AlgorithmSpec,
         algorithm_definition_override: dict[str, Any],
-    ) -> dict[str, Any]:
+    ) -> AlgorithmDefinition:
         if algorithm_definition_override is not None and (
             "algorithm_name" in algorithm_definition_override.keys()
             or "algorithm_version" in algorithm_definition_override.keys()
@@ -447,14 +419,18 @@ class BacktestPipeline:
 
     def _write_execution_parameters(
         self,
-        last_test_time: date,
+        training_cutoff_time: date,
         number_of_runs: int,
         clean: bool,
         system_performance_test: bool,
         jvm_options: list[str],
     ):
         execution_parameters = {
-            "last_test_time": last_test_time.isoformat(),
+            "training_cutoff_time": (
+                training_cutoff_time
+                if isinstance(training_cutoff_time, datetime)
+                else datetime.combine(training_cutoff_time, datetime.min.time(), timezone.utc)
+            ).isoformat(),
             "number_of_runs": number_of_runs,
             "performance_test": system_performance_test,
             "clean": clean,
@@ -497,7 +473,7 @@ class BacktestPipeline:
         logger.info(f"Prepared algorithm definition: {effective_algorithm_definition}")
 
         execution_parameter_path = self._write_execution_parameters(
-            self.last_test_time,
+            self.training_cutoff_time,
             self.number_of_runs,
             clean,
             system_performance_test,
@@ -524,7 +500,7 @@ class BacktestPipeline:
                 algorithm_spec=algorithm_spec,
                 algorithm_definition_override=effective_algorithm_definition_override,
                 algorithm_definition_override_metadata=self.algorithm_definition_override_metadata,
-                last_test_time=self.last_test_time,
+                training_cutoff_time=self.training_cutoff_time,
                 number_of_runs=self.number_of_runs,
                 system_performance_test=system_performance_test,
                 jvm_options=jvm_options,
@@ -541,7 +517,7 @@ class BacktestPipeline:
                 algorithm_spec=algorithm_spec,
                 algorithm_definition_override=effective_algorithm_definition_override,
                 algorithm_definition_override_metadata=self.algorithm_definition_override_metadata,
-                last_test_time=self.last_test_time,
+                training_cutoff_time=self.training_cutoff_time,
                 number_of_runs=self.number_of_runs,
                 system_performance_test=system_performance_test,
                 jvm_options=jvm_options,
@@ -553,7 +529,7 @@ class BacktestPipeline:
         self,
         algorithm_spec: AlgorithmSpec,
         algorithm_definition_override: dict[str, Any] | None,
-        last_test_time: date,
+        training_cutoff_time: date,
         number_of_runs: int,
         system_performance_test: bool,
         jvm_options: list[str],
@@ -564,7 +540,7 @@ class BacktestPipeline:
         sagemaker_cli_job_overrides: dict[str, Any] | None = None,
         role_arn_to_assume: str | None = None,
     ) -> BacktestResult:
-        last_test_days = [last_test_time - timedelta(days=i) for i in range(number_of_runs)]
+        last_test_days = [training_cutoff_time - timedelta(days=i) for i in range(number_of_runs)]
         additional_jar_files = self.additional_jars
         max_threads = max_threads_per_process if max_threads_per_process > 0 else None
         queue_length = self.recommended_queue_length(max_threads)
@@ -579,9 +555,11 @@ class BacktestPipeline:
             queue_length=queue_length,
             batch_size=None,
             additional_jar_files=additional_jar_files,
+            algorithm_source=self.algorithm_source,
+            outcome_evaluation=self.outcome_evaluation,
         )
         try:
-            from hotvect.sagemaker import SagemakerTrainingExecutor
+            from hotvect.sagemaker.execution import SagemakerTrainingExecutor
         except ImportError as e:
             raise ImportError(
                 "SageMaker support is not installed (missing optional dependency 'sagemaker_training'). "
@@ -606,58 +584,79 @@ class BacktestPipeline:
                 sagemaker_executor_cls=SagemakerTrainingExecutor,
             )
 
+        session = aws_session(self.training_options.config, role_arn=role_arn_to_assume)
+        s3 = session.client("s3") if self.training_options.parameter_store else None
         for last_test_day in last_test_days:
-            parameter_version = f"last_test_date_{last_test_day}"
+            parameter_version = make_parameter_id(last_test_day, generate_runid())
             algorithm_pipeline_kwargs = {
                 "algorithm_pipeline_context": context,
                 "algorithm_definition": algorithm_definition_arg,
-                "last_test_time": last_test_day,
+                "training_cutoff_time": last_test_day,
                 "evaluation_func": self.evaluation_function,
                 "parameter_version": parameter_version,
                 "execute_performance_test": system_performance_test,
                 "encode_test_data": self.encode_test_data,
                 "execute_audit": self.execute_audit,
+                "data_environment": self.auto_attach_data_environment,
             }
             if algorithm_definition_override_metadata is not None:
                 algorithm_pipeline_kwargs["algorithm_override_metadata"] = algorithm_definition_override_metadata
-            algorithm_pipeline = AlgorithmPipeline(**algorithm_pipeline_kwargs)
-
-            if sagemaker_training_job_definition is None:
-                raise ValueError("SageMaker training job definition must be provided when executing on SageMaker.")
-            this_iteration_sagemaker_training_job_definition = copy.deepcopy(sagemaker_training_job_definition)
-
-            _apply_algorithm_pipeline_sagemaker_job_configuration(
-                this_iteration_sagemaker_training_job_definition,
-                algorithm_pipeline,
-            )
-
-            apply_sagemaker_job_overrides(this_iteration_sagemaker_training_job_definition, sagemaker_cli_job_overrides)
-
-            self._attach_input_data_config(
-                algorithm_pipeline=algorithm_pipeline,
-                training_job_definition=this_iteration_sagemaker_training_job_definition,
-            )
-
-            this_iteration_sagemaker_training_job_definition["TrainingJobName"] = build_backtest_training_job_name(
-                prefix=this_iteration_sagemaker_training_job_definition["TrainingJobName"],
-                git_commit_hash=algorithm_spec.git_commit_hash,
-                hyperparameter_version=getattr(algorithm_pipeline, "hyper_parameter_version", None) or "",
-                last_test_day=last_test_day,
-            )
-            sagemaker_executor = SagemakerTrainingExecutor(
-                algorithm_pipeline=algorithm_pipeline,
-                training_job_definition=this_iteration_sagemaker_training_job_definition,
-                role_arn_to_assume=role_arn_to_assume,
-            )
-            submission_response = sagemaker_executor.run()
-            backtest_iteration_results.append(
-                BacktestIterationResult(
-                    parameter_version=sagemaker_executor.algorithm_pipeline.parameter_version,
-                    test_data_time=sagemaker_executor.algorithm_pipeline.last_test_time.isoformat(),
-                    result=sagemaker_executor.build_submission_manifest(submission_response),
-                    error=None,
+            with training_graph(
+                self.training_options,
+                context=context,
+                algorithm_definition=algorithm_definition_arg,
+                training_cutoff_time=last_test_day,
+                data_environment=self.auto_attach_data_environment,
+                s3=s3,
+            ) as (resolved_context, shared_artifacts):
+                algorithm_pipeline_kwargs["algorithm_pipeline_context"] = resolved_context
+                algorithm_pipeline = AlgorithmPipeline(**algorithm_pipeline_kwargs)
+                prepare_invocation(
+                    algorithm_pipeline,
+                    self.training_options,
+                    s3=s3,
+                    shared_artifacts=shared_artifacts,
+                    target="evaluate",
                 )
-            )
+
+                if sagemaker_training_job_definition is None:
+                    raise ValueError("SageMaker training job definition must be provided when executing on SageMaker.")
+                this_iteration_sagemaker_training_job_definition = copy.deepcopy(sagemaker_training_job_definition)
+
+                _apply_algorithm_pipeline_sagemaker_job_configuration(
+                    this_iteration_sagemaker_training_job_definition,
+                    algorithm_pipeline,
+                )
+
+                apply_sagemaker_job_overrides(
+                    this_iteration_sagemaker_training_job_definition, sagemaker_cli_job_overrides
+                )
+
+                self._attach_input_data_config(
+                    algorithm_pipeline=algorithm_pipeline,
+                    training_job_definition=this_iteration_sagemaker_training_job_definition,
+                )
+
+                this_iteration_sagemaker_training_job_definition["TrainingJobName"] = build_backtest_training_job_name(
+                    prefix=this_iteration_sagemaker_training_job_definition["TrainingJobName"],
+                    git_commit_hash=algorithm_spec.git_commit_hash,
+                    hyperparameter_version=getattr(algorithm_pipeline, "hyper_parameter_version", None) or "",
+                    training_cutoff_time=last_test_day,
+                )
+                sagemaker_executor = SagemakerTrainingExecutor(
+                    algorithm_pipeline=algorithm_pipeline,
+                    training_job_definition=this_iteration_sagemaker_training_job_definition,
+                    session=session,
+                )
+                submission_response = sagemaker_executor.run()
+                backtest_iteration_results.append(
+                    BacktestIterationResult(
+                        parameter_version=sagemaker_executor.algorithm_pipeline.parameter_version,
+                        test_data_time=sagemaker_executor.algorithm_pipeline.training_cutoff_time.isoformat(),
+                        result=sagemaker_executor.build_submission_manifest(submission_response),
+                        error=None,
+                    )
+                )
 
         # Don't wait for SageMaker jobs - return immediately with job submission info
         error = None
@@ -824,7 +823,7 @@ class BacktestPipeline:
                 partition_dates_by_last_test_day = {}
                 for last_test_day in last_test_days:
                     partition_dates_by_last_test_day[last_test_day] = tuple(
-                        sorted(pipeline._training_dates_for_last_test_time(last_test_day), reverse=True)
+                        sorted(pipeline._training_dates_for_training_cutoff_time(last_test_day), reverse=True)
                     )
                 partition_dates_by_pipeline_and_last_test_day[
                     pipeline.algorithm_name
@@ -848,7 +847,7 @@ class BacktestPipeline:
             prefix=prewarm_prefix,
             git_commit_hash=algorithm_spec.git_commit_hash,
             hyperparameter_version=getattr(algorithm_pipeline, "hyper_parameter_version", None) or "",
-            last_test_day=last_test_day,
+            training_cutoff_time=last_test_day,
         )
         name = f"{name}-{generate_runid()}"
         validate_training_job_name_length(name)
@@ -867,15 +866,10 @@ class BacktestPipeline:
         _apply_algorithm_pipeline_sagemaker_job_configuration(job_definition, algorithm_pipeline)
 
         apply_sagemaker_job_overrides(job_definition, sagemaker_cli_job_overrides)
-        resource_config = job_definition.setdefault("ResourceConfig", {})
+        resources = {"InstanceCount": 1}
         if self.prewarm_instance_type:
-            resource_config["InstanceType"] = self.prewarm_instance_type
-            submission_options = job_definition.get(HOTVECT_SUBMISSION_OPTIONS_KEY)
-            if submission_options is not None:
-                if not isinstance(submission_options, dict):
-                    raise ValueError(f"{HOTVECT_SUBMISSION_OPTIONS_KEY} must be an object/dict")
-                submission_options[HOTVECT_PREFERRED_INSTANCE_TYPES_KEY] = [self.prewarm_instance_type]
-        resource_config["InstanceCount"] = 1
+            resources["InstanceType"] = self.prewarm_instance_type
+        apply_sagemaker_job_overrides(job_definition, {"ResourceConfig": resources})
         return job_definition
 
     @staticmethod
@@ -924,9 +918,8 @@ class BacktestPipeline:
         planning_pipeline = AlgorithmPipeline(
             algorithm_pipeline_context=context,
             algorithm_definition=algorithm_definition_arg,
-            last_test_time=last_test_days[0],
+            training_cutoff_time=last_test_days[0],
             evaluation_func=self.evaluation_function,
-            parameter_version=f"last_test_date_{last_test_days[0]}",
             execute_performance_test=False,
             encode_test_data=False,
             execute_audit=False,
@@ -958,9 +951,8 @@ class BacktestPipeline:
             return AlgorithmPipeline(
                 algorithm_pipeline_context=context,
                 algorithm_definition=algorithm_definition_arg,
-                last_test_time=representative_last_test_day,
+                training_cutoff_time=representative_last_test_day,
                 evaluation_func=self.evaluation_function,
-                parameter_version=f"last_test_date_{representative_last_test_day}",
                 execute_performance_test=False,
                 encode_test_data=False,
                 execute_audit=False,
@@ -994,7 +986,7 @@ class BacktestPipeline:
                 sagemaker_executor_cls(
                     algorithm_pipeline=algorithm_pipeline,
                     training_job_definition=prewarm_job_definition,
-                    role_arn_to_assume=role_arn_to_assume,
+                    session=aws_session(self.training_options.config, role_arn=role_arn_to_assume),
                 )
             )
         for executor in executors:
@@ -1040,7 +1032,7 @@ class BacktestPipeline:
         self,
         algorithm_spec: AlgorithmSpec,
         algorithm_definition_override: dict[str, Any] | None,
-        last_test_time: date,
+        training_cutoff_time: date,
         number_of_runs: int,
         system_performance_test: bool,
         jvm_options: list[str],
@@ -1050,7 +1042,7 @@ class BacktestPipeline:
         clean: bool = False,
         algorithm_definition_override_metadata: dict[str, Any] | None = None,
     ) -> BacktestResult:
-        last_test_days = [last_test_time - timedelta(days=i) for i in range(number_of_runs)]
+        last_test_days = [training_cutoff_time - timedelta(days=i) for i in range(number_of_runs)]
         additional_jars = list(self.additional_jars) if self.additional_jars else []
         context = AlgorithmPipelineContext(
             algorithm_jar_path=algorithm_spec.algorithm_jar_path,
@@ -1063,6 +1055,8 @@ class BacktestPipeline:
             queue_length=queue_length,
             batch_size=None,
             additional_jar_files=additional_jars,
+            algorithm_source=self.algorithm_source,
+            outcome_evaluation=self.outcome_evaluation,
         )
 
         futures: list[tuple[BacktestIterationResult, ProcessFuture]] = []
@@ -1078,7 +1072,7 @@ class BacktestPipeline:
                 exec_pool = pool
 
             for last_test_day in last_test_days:
-                parameter_version = f"last_test_date_{last_test_day}"
+                parameter_version = make_parameter_id(last_test_day, generate_runid())
                 logging.info(f"Scheduling parameter_version: {parameter_version}")
                 future = exec_pool.schedule(
                     run_one_cycle_locally,
@@ -1087,12 +1081,14 @@ class BacktestPipeline:
                         "algorithm_definition": algorithm_definition_arg,
                         "algorithm_override_metadata": algorithm_definition_override_metadata,
                         "parameter_version": parameter_version,
-                        "last_test_time": last_test_day,
+                        "training_cutoff_time": last_test_day,
                         "evaluation_function": self.evaluation_function,
                         "clean": clean,
                         "system_performance_test": system_performance_test,
                         "encode_test_data": self.encode_test_data,
                         "execute_audit": self.execute_audit,
+                        "training_options": self.training_options,
+                        "data_environment": self.auto_attach_data_environment,
                     },
                 )
                 futures.append(
@@ -1144,33 +1140,46 @@ def run_one_cycle_locally(
     context: AlgorithmPipelineContext,
     algorithm_definition: str | dict[str, Any] | tuple[str, dict[str, Any]],
     parameter_version: str,
-    last_test_time: date,
+    training_cutoff_time: date,
     evaluation_function: Callable[[str], dict[str, Any]],
     clean: bool,
     system_performance_test: bool,
     encode_test_data: bool = False,
     execute_audit: bool = False,
     algorithm_override_metadata: dict[str, Any] | None = None,
+    training_options: TrainingOptions | None = None,
+    data_environment: str = "production",
 ) -> BacktestIterationResult:
     algorithm_pipeline_kwargs = {
         "algorithm_pipeline_context": context,
         "algorithm_definition": algorithm_definition,
-        "last_test_time": last_test_time,
+        "training_cutoff_time": training_cutoff_time,
         "parameter_version": parameter_version,
         "evaluation_func": evaluation_function,
         "execute_performance_test": system_performance_test,
         "encode_test_data": encode_test_data,
         "execute_audit": execute_audit,
+        "data_environment": data_environment,
     }
     if algorithm_override_metadata is not None:
         algorithm_pipeline_kwargs["algorithm_override_metadata"] = algorithm_override_metadata
-    pipeline = AlgorithmPipeline(**algorithm_pipeline_kwargs)
-    result = pipeline.run_all(
-        clean=clean,
-    )
+    options = training_options or TrainingOptions.read()
+    with training_graph(
+        options,
+        context=context,
+        algorithm_definition=algorithm_definition,
+        training_cutoff_time=training_cutoff_time,
+        data_environment=data_environment,
+    ) as (resolved_context, shared_artifacts):
+        algorithm_pipeline_kwargs["algorithm_pipeline_context"] = resolved_context
+        pipeline = AlgorithmPipeline(**algorithm_pipeline_kwargs)
+        prepare_invocation(pipeline, options, shared_artifacts=shared_artifacts, target="evaluate")
+        result = pipeline.run_all(
+            clean=clean,
+        )
     return BacktestIterationResult(
-        parameter_version=parameter_version,
-        test_data_time=last_test_time.isoformat(),
+        parameter_version=pipeline.parameter_version,
+        test_data_time=training_cutoff_time.isoformat(),
         result=result,
         error=None,
     )
@@ -1183,7 +1192,7 @@ def run_backtest_on_git_reference(
     output_base_dir: str,
     hyperparameter_base_dir: str,
     evaluation_function: Callable[[str], dict[str, Any]],
-    last_test_time: date,
+    training_cutoff_time: date,
     number_of_runs: int,
     algorithm_definition_override: dict[str, Any] = None,
     algorithm_definition_override_metadata: dict[str, Any] | None = None,
@@ -1207,6 +1216,9 @@ def run_backtest_on_git_reference(
     prewarm_encode_cache: bool = False,
     prewarm_instance_count: int | None = None,
     prewarm_instance_type: str | None = None,
+    training_options: TrainingOptions | None = None,
+    algorithm_source: FixedCompositionSource | EmsSnapshotSource | EmsHistorySource | None = None,
+    outcome_evaluation: OutcomeEvaluation | None = None,
 ) -> BacktestResult:
     _validate_prewarm_options(
         prewarm_encode_cache=prewarm_encode_cache,
@@ -1263,7 +1275,7 @@ def run_backtest_on_git_reference(
         output_base_dir=output_base_dir,
         hyperparameter_base_dir=hyperparameter_base_dir,
         evaluation_function=evaluation_function,
-        last_test_time=last_test_time,
+        training_cutoff_time=training_cutoff_time,
         number_of_runs=number_of_runs,
         algorithm_definition_override=effective_algorithm_definition_override,
         algorithm_definition_override_metadata=effective_algorithm_definition_override_metadata or None,
@@ -1275,6 +1287,9 @@ def run_backtest_on_git_reference(
         prewarm_encode_cache=prewarm_encode_cache,
         prewarm_instance_count=prewarm_instance_count,
         prewarm_instance_type=prewarm_instance_type,
+        training_options=training_options,
+        algorithm_source=algorithm_source,
+        outcome_evaluation=outcome_evaluation,
     )
     return pipeline.run_all(
         clean=clean,
@@ -1297,7 +1312,7 @@ def run_backtest_on_git_references(
     output_base_dir: str,
     hyperparameter_base_dir: str,
     evaluation_function: Callable[[str], dict[str, Any]],
-    last_test_time: date,
+    training_cutoff_time: date,
     number_of_runs: int,
     available_physical_cores: int = psutil.cpu_count(logical=False),
     clean: bool = False,
@@ -1320,6 +1335,9 @@ def run_backtest_on_git_references(
     prewarm_encode_cache: bool = False,
     prewarm_instance_count: int | None = None,
     prewarm_instance_type: str | None = None,
+    training_options: TrainingOptions | None = None,
+    algorithm_source: FixedCompositionSource | EmsSnapshotSource | EmsHistorySource | None = None,
+    outcome_evaluation: OutcomeEvaluation | None = None,
 ) -> list[BacktestResult]:
     def _unpack_reference(entry: Any) -> tuple[str, dict[str, Any] | None, dict[str, Any] | None]:
         if isinstance(entry, str):
@@ -1359,12 +1377,10 @@ def run_backtest_on_git_references(
     else:
         logger.info(f"Starting backtest on git references with algorithm definition overrides: {algo_git_references}")
 
+    training_options = training_options or TrainingOptions.read()
+    if training_options.parameter_store and (cache_base_dir or cache_refresh or prewarm_encode_cache):
+        raise ValueError("Parameter-store training cannot use package-cache options")
     if sagemaker_training_job_definition is not None:
-        if additional_jars:
-            raise ValueError(
-                "Currently you cannot use the additional_jars option with Sagemaker. Please use local execution mode"
-            )
-
         this_sagemaker_training_job_definition = copy.deepcopy(sagemaker_training_job_definition)
         if training_image_override:
             algo_spec = this_sagemaker_training_job_definition.setdefault("AlgorithmSpecification", {})
@@ -1414,11 +1430,15 @@ def run_backtest_on_git_references(
                     "output_base_dir": output_base_dir,
                     "hyperparameter_base_dir": hyperparameter_base_dir,
                     "evaluation_function": evaluation_function,
-                    "last_test_time": last_test_time,
+                    "training_cutoff_time": training_cutoff_time,
                     "number_of_runs": number_of_runs,
                     "algorithm_definition_override": algorithm_definition_override,
                     "algorithm_definition_override_metadata": algorithm_definition_override_metadata,
                     "jvm_options": jvm_options,
+                    "additional_jars": additional_jars,
+                    "training_options": training_options,
+                    "algorithm_source": algorithm_source,
+                    "outcome_evaluation": outcome_evaluation,
                     "n_process": concurrency_setting.nproc_per_backtest_pipeline,
                     "max_threads_per_process": concurrency_setting.threads_per_backtest_process,
                     "clean": clean,
@@ -1471,7 +1491,7 @@ def list_output_dirs(
     full_glob = os.path.join(
         output_base_dir,
         "*@*",
-        "*last_test_date_*",
+        "*",
     )
 
     def include(path):
@@ -1489,7 +1509,7 @@ def list_output_dirs(
     return [Path(x) for x in glob.glob(full_glob) if include(x)]
 
 
-PATTERN = r"/([\w-]+)@([\.\w-]+)/(?:last_train_date_[\w-]+-)?last_test_date_(\d{4}-\d{2}-\d{2})"
+PATTERN = r"/([\w-]+)@([\.\w-]+)/(?:last_train_date_[\w-]+-)?(?:last_test_date_(\d{4}-\d{2}-\d{2})|training_cutoff_time_(\d{8}T\d{6}Z))"
 
 
 def is_valid(path):
@@ -1512,7 +1532,11 @@ def to_algorithm_name(path):
 
 def to_test_date(path):
     if match := re.search(PATTERN, path):
-        return date.fromisoformat(match.group(3))
+        return (
+            date.fromisoformat(match.group(3))
+            if match.group(3)
+            else datetime.strptime(match.group(4), "%Y%m%dT%H%M%SZ").date()
+        )
     else:
         raise ValueError(path)
 
@@ -1550,11 +1574,12 @@ def extract_evaluation_result(
 
 @dataclass(frozen=True)
 class _SuccessfulSageMakerResultsComponents:
-    backtest_test_date: str
+    test_data_time: datetime
+    result_directory: str
     algorithm_name: str
     algorithm_version: str
     training_job: str
-    hyperparameter: str
+    hyperparameter: str | None
     execution_date: datetime
     key: str
 
@@ -1573,7 +1598,7 @@ def _require_safe_result_path_component(value: str | None, field_name: str) -> s
 class SageMakerBacktestResultsDownloader:
     """Download evaluation results of a backtest run using SageMaker.
 
-    If more than one training job result exist for a (algorithm_name, algorithm_version, test_date) combination,
+    For each exact UTC anchor, algorithm name/version and hyperparameter combination,
     the training job with the latest last modified date in the S3 store is used. In the unlikely event the dates are
     identical, the choice is undefined. If you want to include/exclude certain training jobs, you can use the
     training_job_id_pattern parameter.
@@ -1628,7 +1653,7 @@ class SageMakerBacktestResultsDownloader:
         self._s3_source_bucket: str = s3_uri_parsed.netloc
         self._s3_source_prefix: str = s3_uri_parsed.path.strip("/")
 
-        session = get_boto_session_after_assuming_role(role_arn_to_assume) if role_arn_to_assume else boto3.Session()
+        session = aws_session(role_arn=role_arn_to_assume)
         self._s3_client: S3Client = session.client("s3")
 
         self._training_job_id_filter = re.compile(self._training_job_id_pattern)
@@ -1636,7 +1661,10 @@ class SageMakerBacktestResultsDownloader:
         self._algorithm_version_filter = re.compile(self._algorithm_version_pattern)
         escaped_prefix = re.escape(self._s3_source_prefix)
         prefix_pattern = f"{escaped_prefix}/" if escaped_prefix else ""
-        self._match_regex = rf"^{prefix_pattern}(.+?)-(\d\d\d\d-\d\d-\d\d)/" r"(.+?)@(.+?)(-([^/]+))?/result\.json$"
+        self._match_regex = (
+            rf"^{prefix_pattern}(.+?)-(\d{{4}}-\d{{2}}-\d{{2}}|\d{{8}}T\d{{6}}Z)/"
+            r"(.+?)@(.+?)(-([^/]+))?/result\.json$"
+        )
         logger.debug(f"Regex used to parse successful SageMaker runs {self._match_regex}")
 
     def download(self):
@@ -1660,9 +1688,12 @@ class SageMakerBacktestResultsDownloader:
         match = re.match(self._match_regex, key["Key"])
         if not match:
             return
-        training_job, backtest_test_date, algorithm_name = match.group(1, 2, 3)
+        training_job, job_time, algorithm_name = match.group(1, 2, 3)
+        test_data_time = result_test_time(job_time)
+        backtest_test_date = test_data_time.date().isoformat()
+        full_training_job = f"{training_job}-{job_time}"
         algorithm_version, hyperparameter = match.group(4, 6)
-        training_job = _require_safe_result_path_component(training_job, "training_job")
+        full_training_job = _require_safe_result_path_component(full_training_job, "training_job")
         algorithm_name = _require_safe_result_path_component(algorithm_name, "algorithm_name")
         try:
             algorithm_version = _require_safe_result_path_component(algorithm_version, "algorithm_version")
@@ -1678,16 +1709,17 @@ class SageMakerBacktestResultsDownloader:
             return
         if not self._is_date_in_range(backtest_test_date):
             return
-        backtest_key = (backtest_test_date, algorithm_name, algorithm_version, hyperparameter)
+        backtest_key = (test_data_time, algorithm_name, algorithm_version, hyperparameter)
         if (
             backtest_key not in relevant_executions
             or relevant_executions[backtest_key].execution_date < key["LastModified"]
         ):
             relevant_executions[backtest_key] = _SuccessfulSageMakerResultsComponents(
-                backtest_test_date=backtest_test_date,
+                test_data_time=test_data_time,
+                result_directory=result_run_directory(job_time),
                 algorithm_name=algorithm_name,
                 algorithm_version=algorithm_version,
-                training_job=training_job,
+                training_job=full_training_job,
                 hyperparameter=hyperparameter,
                 execution_date=key["LastModified"],
                 key=key["Key"],
@@ -1701,7 +1733,7 @@ class SageMakerBacktestResultsDownloader:
         return True
 
     def _download_results(
-        self, relevant_executions: dict[tuple[str, str, str, str | None], _SuccessfulSageMakerResultsComponents]
+        self, relevant_executions: dict[tuple[datetime, str, str, str | None], _SuccessfulSageMakerResultsComponents]
     ):
         for result_components in relevant_executions.values():
             if self._skip_data_if_already_present and self._result_json_exists(result_components):
@@ -1709,20 +1741,31 @@ class SageMakerBacktestResultsDownloader:
                     f"Skipping downloading of output for {result_components} because skip existing is specified and result.json for that result exists"
                 )
                 continue
+            downloaded_results = []
             if self._include_output_data:
                 logger.info(f"Downloading output data for result: {result_components}")
                 self._download_and_extract_result_from_s3(result_components, self.OUTPUT_FILE, "output")
             if self._include_metadata:
                 logger.info(f"Downloading metadata for result: {result_components}")
-                self._download_and_extract_result_from_s3(result_components, self.METADATA_FILE)
+                downloaded_results.extend(
+                    self._download_and_extract_result_from_s3(result_components, self.METADATA_FILE)
+                )
             if (not self._include_metadata) and (not self._include_output_data):
                 logger.info(f"Downloading the result.json for {result_components}")
                 hyperparam = "" if result_components.hyperparameter is None else f"-{result_components.hyperparameter}"
                 algo_id = f"{result_components.algorithm_name}@{result_components.algorithm_version}{hyperparam}"
                 remote_result_json_path = f"{algo_id}/result.json"
-                local_result_json_path = f"{algo_id}/last_test_date_{result_components.backtest_test_date}/result.json"
+                local_result_json_path = f"{algo_id}/{result_components.result_directory}/result.json"
                 self._download_result_from_s3(
                     result_components, remote_result_json_path, os.path.join("meta", local_result_json_path)
+                )
+                downloaded_results.append(self._dest_base_dir / "meta" / local_result_json_path)
+            matching_results = set(self._local_results_for_cutoff(result_components))
+            for result_path in downloaded_results:
+                if result_path not in matching_results:
+                    continue
+                result_path.with_name(".hvext-run.json").write_text(
+                    json.dumps(self._result_source(result_components), indent=2)
                 )
 
     def _download_result_from_s3(
@@ -1754,28 +1797,44 @@ class SageMakerBacktestResultsDownloader:
                 )
                 tmp_download_location = temp_file.name
             with tarfile.open(tmp_download_location) as file:
-                safe_extract_tar_archive(file, self._dest_base_dir.joinpath(local_sub_dir))
+                destination = self._dest_base_dir.joinpath(local_sub_dir)
+                safe_extract_tar_archive(file, destination)
+                return [
+                    destination / member.name
+                    for member in file.getmembers()
+                    if member.isfile() and Path(member.name).name == "result.json"
+                ]
         finally:
             if tmp_download_location:
                 trydelete(tmp_download_location)
 
     def _get_base_prefix_to_download(self, result_components: _SuccessfulSageMakerResultsComponents):
-        s3_base_prefix_to_download = (
-            f"{self._s3_source_prefix}/{result_components.training_job}" f"-{result_components.backtest_test_date}"
-        )
-        return s3_base_prefix_to_download
+        return result_components.key.rsplit("/", 2)[0]
+
+    def _result_source(self, result_components):
+        return {
+            "job_name": result_components.training_job,
+            "include_metadata": self._include_metadata,
+            "include_output_data": self._include_output_data,
+            "result_json": {
+                "s3": f"s3://{self._s3_source_bucket}/{result_components.key}",
+                "last_modified": result_components.execution_date.isoformat(),
+            },
+        }
+
+    def _local_results_for_cutoff(self, result_components):
+        hyperparam = "" if result_components.hyperparameter is None else f"-{result_components.hyperparameter}"
+        algorithm_id = f"{result_components.algorithm_name}@{result_components.algorithm_version}{hyperparam}"
+        return [
+            path
+            for path in (self._dest_base_dir / "meta" / algorithm_id).glob("*/result.json")
+            if run_directory_time(path.parent.name) == result_components.test_data_time
+        ]
 
     def _result_json_exists(self, result_components):
-        hyperparam = "" if result_components.hyperparameter is None else f"-{result_components.hyperparameter}"
-        return (
-            len(
-                glob.glob(
-                    str(
-                        self._dest_base_dir.joinpath(
-                            f"meta/{result_components.algorithm_name}@{result_components.algorithm_version}{hyperparam}/*last_test_date_{result_components.backtest_test_date}/result.json"
-                        )
-                    )
-                )
-            )
-            >= 1
+        expected_source = self._result_source(result_components)
+        return any(
+            path.with_name(".hvext-run.json").is_file()
+            and json.loads(path.with_name(".hvext-run.json").read_text()) == expected_source
+            for path in self._local_results_for_cutoff(result_components)
         )

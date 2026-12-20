@@ -2,7 +2,7 @@ import datetime
 
 import pytest
 
-from hotvect.sagemaker_config import (
+from hotvect.sagemaker.config import (
     DEFAULT_MAX_RUNTIME_SECONDS,
     DEFAULT_TRAINING_INPUT_MODE,
     DEFAULT_VOLUME_SIZE_IN_GB,
@@ -11,7 +11,7 @@ from hotvect.sagemaker_config import (
     resolve_training_image,
     validate_job_prefix,
 )
-from hotvect.sagemaker_job_name import build_backtest_training_job_name, compute_hph
+from hotvect.sagemaker.job_name import build_backtest_training_job_name, compute_hph
 from hotvect.utils import hexigest_as_alphanumeric
 
 
@@ -122,11 +122,25 @@ def test_apply_cli_sagemaker_job_overrides_only_reapplies_explicit_cli_fields():
     assert job_def["StoppingCondition"]["MaxWaitTimeInSeconds"] == 172800
 
 
-def test_resolve_training_image_prefers_native_algorithm_job_definition_over_legacy_training_container():
+def test_explicit_cli_instance_replaces_preference_list():
+    job = {"HotvectSubmissionOptions": {"PreferredInstanceTypes": ["ml.g6.2xlarge", "ml.g7.2xlarge"]}}
+    apply_cli_sagemaker_job_overrides(
+        job,
+        role_arn=None,
+        s3_output_base=None,
+        instance_type="ml.m5.large",
+        volume_gb=None,
+        max_runtime_seconds=None,
+        training_image=None,
+    )
+    assert job == {"ResourceConfig": {"InstanceType": "ml.m5.large"}}
+
+
+def test_resolve_training_image_prefers_native_algorithm_job_definition_over_training_container():
     image = resolve_training_image(
         cli_training_image=None,
         algorithm_definition={
-            "training_container": "legacy-training-container",
+            "training_container": "packaged-training-container",
             "sagemaker_training_job_definition": {"AlgorithmSpecification": {"TrainingImage": "native-training-image"}},
         },
         template_job_def={"AlgorithmSpecification": {"TrainingImage": "template-training-image"}},
@@ -135,14 +149,14 @@ def test_resolve_training_image_prefers_native_algorithm_job_definition_over_leg
     assert image == "native-training-image"
 
 
-def test_resolve_training_image_keeps_legacy_training_container_as_fallback():
+def test_resolve_training_image_reads_algorithm_training_container():
     image = resolve_training_image(
         cli_training_image=None,
-        algorithm_definition={"training_container": "legacy-training-container"},
+        algorithm_definition={"training_container": "packaged-training-container"},
         template_job_def={"AlgorithmSpecification": {"TrainingImage": "template-training-image"}},
     )
 
-    assert image == "legacy-training-container"
+    assert image == "packaged-training-container"
 
 
 def test_resolve_training_image_cli_wins_over_algorithm_native_image():
@@ -168,9 +182,9 @@ def test_build_backtest_training_job_name_matches_backtest_format():
         prefix="backtest-a1b2c3d4",
         git_commit_hash="abcdef1234567890",
         hyperparameter_version="hp-v1",
-        last_test_day=datetime.date(2026, 3, 26),
+        training_cutoff_time=datetime.datetime(2000, 1, 1, 6, 30, tzinfo=datetime.timezone.utc),
     )
-    assert name == f"backtest-a1b2c3d4-abcdef-{compute_hph('hp-v1')}-2026-03-26"
+    assert name == f"backtest-a1b2c3d4-abcdef-{compute_hph('hp-v1')}-20000101T063000Z"
 
 
 def test_build_backtest_training_job_name_rejects_overlong_name():
@@ -179,5 +193,5 @@ def test_build_backtest_training_job_name_rejects_overlong_name():
             prefix="a" * 50,
             git_commit_hash="abcdef1234567890",
             hyperparameter_version="hp-v1",
-            last_test_day=datetime.date(2026, 3, 26),
+            training_cutoff_time=datetime.datetime(2000, 1, 1, 6, 30, tzinfo=datetime.timezone.utc),
         )

@@ -29,8 +29,8 @@ This leverages information already available inside the backtest pipeline and av
 
 | Option | Purpose |
 |--------|---------|
-| `--auto-attach-data-default-s3-base <uri>` | Optional fallback such as `s3://example-bucket/tables/` when definitions do not specify `s3_uri`. |
-| `--auto-attach-data-environment <env>` | Preferred environment key when `s3_uri` is a dictionary (default: `production`). Keys are matched case-insensitively with fallbacks (`production`, `prod`, `test`, `staging`, then first map entry). |
+| `--auto-attach-data-default-s3-base <uri>` | S3 base for inputs that omit `uri`, such as `s3://example-bucket/tables/`. |
+| `--auto-attach-data-environment <env>` | Exact, case-sensitive key in each input `uri` map. The default is `production`. |
 
 These options are documented in `hv algorithm backtest --help`, `hv algorithm train --help`, and in the CLI docs under `reference/cli/index.md`.
 
@@ -51,36 +51,26 @@ When `hv algorithm train --target predict` is used:
   dependency
 - SageMaker auto-attach therefore mounts the prediction input slice, not the evaluation test slice
 - the final prediction artifact is still written by the pipeline itself to `prediction_spec.output_uri`
-- `prediction_spec.s3_uri` uses **exact** environment-key matching; there is no case folding, alias mapping, or
-  fallback to another entry
+- if `prediction_spec.output_uri` is a map, the selected environment key must match exactly
 
 ### S3 URI Resolution Rules
 
-1. **Explicit string**
-   `dependency.additional_properties["s3_uri"] = "s3://example-bucket/path/"`.
+SageMaker input channels require an S3 source. Resolution depends on what the input declares.
 
-2. **Environment map**
-   `dependency.additional_properties["s3_uri"] = {"production": "...", "test": "..."}`.
-   Hotvect normalizes keys to lowercase and prefers (in order): the requested environment (`--auto-attach-data-environment`, default `production`), then `production`, `prod`, `test`, `staging`. If none match but the map is non-empty, the first entry is used as a last resort.
+| Input declaration | Resolution |
+| --- | --- |
+| `"uri": "s3://example-bucket/offers/"` | Use this S3 prefix directly. |
+| `"uri": {"production": "s3://example-bucket/offers/", "test": "s3://example-test-bucket/offers/"}` | Select the exact environment key. With `--auto-attach-data-environment test`, the channel reads `s3://example-test-bucket/offers/`. A missing key fails even when a default S3 base is supplied. |
+| No `uri` field | Require `--auto-attach-data-default-s3-base` and append `<data_prefix>/`. |
 
-   For `prediction_spec.s3_uri`, Hotvect does **not** use those legacy fallback rules. The requested environment key must
-   exist exactly as written in the map.
-
-3. **Default base**
-   If no explicit URI exists, we require `--auto-attach-data-default-s3-base`. The channel’s `data_prefix` is appended (with a trailing slash).
-
-4. **Failure**
-   If none of the above produce a URI, we raise a `ValueError` so the user can either add `s3_uri` to the algorithm definition or provide the default base option. There is no silent fallback to `~/.hotvect/config.json`—the value must come from the CLI or the algorithm metadata.
-
-!!! note "Diagnostics vs. backtest behavior"
-    `hv data dependencies inspect --remote` uses a stricter resolver for display (`hotvect.utils.resolve_data_dependency_s3_uri`), which is case-sensitive and errors if the requested environment is missing. Auto-attach during `hv algorithm backtest` follows the (more forgiving) rules described above.
+`hv data dependencies inspect --remote` uses the same rules with the `production` key and `--s3-base-dir` as its base option.
 
 ### Logging
 
 For each newly created channel we emit:
 
 ```
-Auto-attach InputDataConfig channel 'example_test_data' with S3 URI 's3://example-bucket/tables/example_test_data/'
+Auto-attach InputDataConfig channel 'hv-input-0' with S3 URI 's3://example-bucket/tables/example_test_data/'
 ```
 
 If a dependency’s channel is already present in the template, we skip it without logging an addition (ensuring templates with hand-crafted channels remain intact).
@@ -94,7 +84,7 @@ hv data dependencies inspect --remote --format sagemaker \
   --repo-url https://github.com/example-org/example-algorithm.git \
   --git-reference v2.0.0 \
   --scratch-dir ./temp \
-  --last-test-time 2000-01-08 \
+  --training-cutoff-time 2000-01-08T00:00:00Z \
   > deps.json
 ```
 
@@ -112,7 +102,7 @@ hv algorithm backtest \
   --algo-repo-url ${repo_url} \
   --output-base-dir ${output_dir} \
   --scratch-dir ${scratch_dir} \
-  --last-test-time ${test_date} \
+  --training-cutoff-time ${test_date} \
   --sagemaker \
   --sagemaker-job-prefix example-backtest \
   --sagemaker-config ${scratch_dir}/sagemaker-config.json \

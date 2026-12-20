@@ -3,8 +3,8 @@
 import argparse
 import json
 import logging
-from datetime import date
 
+from hotvect.input_revisions import parse_time
 from hotvect.utils import resolve_data_dependency_s3_uri
 
 from .base import BaseCommand
@@ -25,10 +25,10 @@ class ShowDataDependencyCommand(BaseCommand):
             epilog="""
 Examples:
   # Show evaluation dependencies (default)
-  hv-ext show-data-dependency --repo-url https://github.com/user/algorithm.git --git-reference v77.0.0 --scratch-dir ./temp --last-test-time 2025-04-30
+  hv-ext show-data-dependency --repo-url https://github.com/user/algorithm.git --git-reference v2.0.0 --scratch-dir ./temp --training-cutoff-time 2000-01-01T00:00:00Z
 
   # Show prediction dependencies for local predict workflows
-  hv-ext show-data-dependency --target predict --repo-url https://github.com/user/algorithm.git --git-reference v77.0.0 --scratch-dir ./temp --last-test-time 2025-04-30
+  hv-ext show-data-dependency --target predict --repo-url https://github.com/user/algorithm.git --git-reference v2.0.0 --scratch-dir ./temp --training-cutoff-time 2000-01-01T00:00:00Z
             """,
             formatter_class=argparse.RawDescriptionHelpFormatter,
         )
@@ -47,7 +47,11 @@ Examples:
             help="Git reference (branch/commit) to analyze for data dependencies. Can be specified multiple times (required)",
         )
         parser.add_argument("--scratch-dir", required=True, help="Directory for temporary JAR builds (required)")
-        parser.add_argument("--last-test-time", required=True, help="Last test time in YYYY-MM-DD format (required)")
+        parser.add_argument(
+            "--training-cutoff-time",
+            required=True,
+            help="Training cutoff: ISO date (UTC midnight) or timestamp with offset (required)",
+        )
         parser.add_argument(
             "--target",
             choices=["parameters", "predict", "evaluate"],
@@ -93,8 +97,7 @@ Examples:
                 logger.info(f"No algorithm override applied to git reference {git_ref}")
             git_references.append((git_ref, override))
 
-        # Parse last test time
-        last_test_time = date.fromisoformat(args.last_test_time)
+        training_cutoff_time = parse_time(args.training_cutoff_time)
 
         logger.info(f"Analyzing {len(git_references)} git references for data dependencies (target={args.target})")
 
@@ -107,7 +110,7 @@ Examples:
                 args.repo_url,
                 git_ref,
                 args.scratch_dir,
-                last_test_time,
+                training_cutoff_time,
                 args.target,
                 override,
             )
@@ -121,6 +124,7 @@ Examples:
                         "data_prefix": dep.data_prefix,
                         "data_dates": [d.isoformat() for d in dep.data_dates],
                         "data_type": dep.data_type,
+                        "partition": dep.partition,
                         "additional_properties": dep.additional_properties,
                         "resolved_s3_uri_production": resolved_s3_uri,
                     }
@@ -134,7 +138,7 @@ Examples:
         # Construct output JSON
         output = {
             "repo_url": args.repo_url,
-            "last_test_time": args.last_test_time,
+            "training_cutoff_time": training_cutoff_time.isoformat(),
             "git_references": all_dependencies_by_ref,
         }
 

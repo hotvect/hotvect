@@ -4,7 +4,10 @@ import com.google.common.reflect.TypeToken;
 import com.hotvect.api.algodefinition.AlgorithmInstance;
 import com.hotvect.api.algodefinition.AlgorithmTypeContract;
 import com.hotvect.api.algorithms.Algorithm;
+import com.hotvect.api.algorithms.InteractiveSearch;
+import com.hotvect.api.algorithms.MultiThemedTopK;
 import com.hotvect.api.algorithms.Ranker;
+import com.hotvect.api.algorithms.Search;
 import com.hotvect.api.algorithms.ThemedTopK;
 import com.hotvect.api.algorithms.TopK;
 import java.util.Objects;
@@ -14,17 +17,21 @@ import java.util.regex.Pattern;
 /** The complete algorithm invocation type accepted by one EMS slot. */
 public final class ServingSlot {
     private static final Set<Class<? extends Algorithm>> SUPPORTED_ALGORITHM_TYPES =
-            Set.of(Ranker.class, TopK.class, ThemedTopK.class);
+            Set.of(Ranker.class, MultiThemedTopK.class, TopK.class, ThemedTopK.class, Search.class, InteractiveSearch.class);
     private static final Pattern SLOT_NAME = Pattern.compile("^[a-z0-9-]+$");
+    private static final Pattern PROJECT_NAME = Pattern.compile("^[a-z0-9][a-z0-9_-]*$");
 
+    private final String project;
     private final String name;
     private final TypeToken<? extends Algorithm> algorithmType;
     private final Set<String> touchpoints;
 
     private ServingSlot(
+            String project,
             String name,
             TypeToken<? extends Algorithm> algorithmType,
             Set<String> touchpoints) {
+        this.project = project == null ? null : requireProjectName(project);
         this.name = requireSlotName(name);
         this.algorithmType = requireSupportedAlgorithmType(algorithmType);
         Set<String> declaredTouchpoints = Objects.requireNonNull(touchpoints, "touchpoints must not be null");
@@ -48,6 +55,11 @@ public final class ServingSlot {
         return new Builder(name, algorithmType);
     }
 
+    /** Optional EMS project containing this slot; null selects the legacy unprefixed EMS path. */
+    public String project() {
+        return project;
+    }
+
     public String name() {
         return name;
     }
@@ -60,6 +72,24 @@ public final class ServingSlot {
         return touchpoints;
     }
 
+    String slotKey() {
+        return qualify(project, name);
+    }
+
+    static String qualify(String project, String slotName) {
+        return project == null ? slotName : project + "/" + slotName;
+    }
+
+    static String projectOf(String slotKey) {
+        int slash = slotKey.indexOf('/');
+        return slash < 0 ? null : slotKey.substring(0, slash);
+    }
+
+    static String slotNameOf(String slotKey) {
+        int slash = slotKey.indexOf('/');
+        return slash < 0 ? slotKey : slotKey.substring(slash + 1);
+    }
+
     void validate(AlgorithmInstance<?> algorithmInstance) {
         AlgorithmInstance<?> candidate = Objects.requireNonNull(
                 algorithmInstance,
@@ -67,7 +97,7 @@ public final class ServingSlot {
         if (!algorithmType.isSupertypeOf(candidate.algorithmType())) {
             throw new IllegalArgumentException(
                     "Algorithm " + candidate.algorithmDefinition().algorithmId().value()
-                            + " is incompatible with serving slot " + name
+                            + " is incompatible with serving slot " + slotKey()
                             + ": expected " + algorithmType
                             + " but artifact declares " + candidate.algorithmType());
         }
@@ -77,6 +107,7 @@ public final class ServingSlot {
     public boolean equals(Object other) {
         return this == other
                 || other instanceof ServingSlot that
+                && Objects.equals(project, that.project)
                 && name.equals(that.name)
                 && algorithmType.equals(that.algorithmType)
                 && touchpoints.equals(that.touchpoints);
@@ -84,12 +115,13 @@ public final class ServingSlot {
 
     @Override
     public int hashCode() {
-        return Objects.hash(name, algorithmType, touchpoints);
+        return Objects.hash(project, name, algorithmType, touchpoints);
     }
 
     @Override
     public String toString() {
         return "ServingSlot["
+                + (project == null ? "" : "project=" + project + ", ")
                 + "name=" + name
                 + ", algorithmType=" + algorithmType
                 + ", touchpoints=" + touchpoints
@@ -98,6 +130,7 @@ public final class ServingSlot {
 
     /** Builder for one fully typed serving slot. */
     public static final class Builder {
+        private String project;
         private final String name;
         private final TypeToken<? extends Algorithm> algorithmType;
         private Set<String> touchpoints;
@@ -105,6 +138,12 @@ public final class ServingSlot {
         private Builder(String name, TypeToken<? extends Algorithm> algorithmType) {
             this.name = name;
             this.algorithmType = algorithmType;
+        }
+
+        /** Scopes this root slot and its EMS dependency slots to an explicit EMS project. */
+        public Builder project(String project) {
+            this.project = requireProjectName(project);
+            return this;
         }
 
         /** Declares the non-empty set of application touchpoints routed to this slot. */
@@ -116,6 +155,7 @@ public final class ServingSlot {
         /** Creates the immutable slot after validating every contract field. */
         public ServingSlot build() {
             return new ServingSlot(
+                    project,
                     name,
                     Objects.requireNonNull(algorithmType, "algorithmType must not be null"),
                     Objects.requireNonNull(touchpoints, "touchpoints are required"));
@@ -145,5 +185,13 @@ public final class ServingSlot {
             throw new IllegalArgumentException("name must match " + SLOT_NAME.pattern());
         }
         return slotName;
+    }
+
+    private static String requireProjectName(String value) {
+        String projectName = requireNonBlank(value, "project");
+        if (!PROJECT_NAME.matcher(projectName).matches()) {
+            throw new IllegalArgumentException("project must match " + PROJECT_NAME.pattern());
+        }
+        return projectName;
     }
 }

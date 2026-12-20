@@ -40,7 +40,9 @@ public record RankingExample<SHARED, ACTION, OUTCOME>(
                                 request.shared(),
                                 request.actions(),
                                 com.hotvect.api.data.FeatureStoreResponseContainer.empty(),
-                                request.additionalProperties()
+                                request.additionalProperties(),
+                                request.occurredAt(),
+                                null
                         ),
                 outcomes);
     }

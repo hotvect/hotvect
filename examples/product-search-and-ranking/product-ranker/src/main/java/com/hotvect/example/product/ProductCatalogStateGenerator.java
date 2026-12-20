@@ -1,32 +1,33 @@
 package com.hotvect.example.product;
 
-import com.hotvect.api.algodefinition.state.StateGenerator;
+import com.hotvect.api.algodefinition.input.SourceData;
+import com.hotvect.api.algodefinition.input.Unpartitioned;
+import com.hotvect.api.algodefinition.state.SnapshotGenerator;
+import com.hotvect.api.algodefinition.state.SnapshotGenerationRequest;
 
 import java.io.BufferedWriter;
-import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-final class ProductCatalogStateGenerator implements StateGenerator {
+final class ProductCatalogStateGenerator implements SnapshotGenerator {
     static final String SOURCE_NAME = "product_catalog";
 
     @Override
-    public Map<String, Object> apply(Map<String, List<File>> sourceFiles, File destinationDirectory) {
-        List<File> roots = sourceFiles.get(SOURCE_NAME);
-        if (roots == null || roots.isEmpty()) {
-            throw new IllegalArgumentException("Missing source data: " + SOURCE_NAME);
+    public Map<String, Object> generate(SnapshotGenerationRequest request) {
+        SourceData source = request.sources().get(SOURCE_NAME);
+        if (!(source instanceof Unpartitioned catalog)) {
+            throw new IllegalArgumentException("Expected static source data " + SOURCE_NAME + " but got " + source);
         }
 
-        List<Path> files = dataFiles(roots);
+        List<Path> files = dataFiles(catalog.root());
         if (files.isEmpty()) {
-            throw new IllegalArgumentException("No catalog data files found in " + roots);
+            throw new IllegalArgumentException("No catalog data files found in " + catalog.root());
         }
 
         Map<String, ProductCatalogJson.Entry> entries = new LinkedHashMap<>();
@@ -49,7 +50,7 @@ final class ProductCatalogStateGenerator implements StateGenerator {
             }
         }
 
-        Path destination = destinationDirectory.toPath();
+        Path destination = request.destinationDir();
         try {
             Files.createDirectories(destination);
             try (BufferedWriter writer = Files.newBufferedWriter(
@@ -70,20 +71,15 @@ final class ProductCatalogStateGenerator implements StateGenerator {
         return metadata;
     }
 
-    private static List<Path> dataFiles(List<File> roots) {
-        List<Path> files = new ArrayList<>();
-        for (File root : roots) {
-            Path path = root.toPath();
-            try (var paths = Files.walk(path)) {
-                paths.filter(Files::isRegularFile)
-                        .filter(ProductCatalogStateGenerator::isDataFile)
-                        .forEach(files::add);
-            } catch (IOException error) {
-                throw new IllegalArgumentException("Could not scan catalog source: " + path, error);
-            }
+    private static List<Path> dataFiles(Path root) {
+        try (var paths = Files.walk(root)) {
+            return paths.filter(Files::isRegularFile)
+                    .filter(ProductCatalogStateGenerator::isDataFile)
+                    .sorted()
+                    .toList();
+        } catch (IOException error) {
+            throw new IllegalArgumentException("Could not scan catalog source: " + root, error);
         }
-        files.sort(Comparator.naturalOrder());
-        return List.copyOf(files);
     }
 
     private static boolean isDataFile(Path path) {

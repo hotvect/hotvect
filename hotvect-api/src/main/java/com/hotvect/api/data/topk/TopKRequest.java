@@ -22,6 +22,7 @@ public class TopKRequest<SHARED> implements Request<SHARED> {
         return exampleId;
     }
 
+    @Override
     public Instant occurredAt() {
         return occurredAt;
     }
@@ -30,6 +31,10 @@ public class TopKRequest<SHARED> implements Request<SHARED> {
         return shared;
     }
 
+    /**
+     * Returns the requested maximum result count when positive. Zero or a negative value
+     * lets the algorithm choose its result count, for example its own default or all matches.
+     */
     public int k() {
         return k;
     }

@@ -5,6 +5,7 @@ import com.hotvect.api.algorithms.Algorithm;
 import java.util.Collections;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 
@@ -87,6 +88,23 @@ public final class AlgorithmDependencies {
                             + ", which is not assignable to requested contract " + expectedType);
         }
         return (ALGORITHM) expectedType.getRawType().cast(instance.algorithm());
+    }
+
+    /**
+     * Returns the algorithm for a dependency, or empty when it is not bound.
+     *
+     * <p>Only a slot declared {@code "optional": true} can be unbound; every other dependency is always
+     * present. A bound dependency is checked like {@link #only(String, TypeToken)}, so an incompatible
+     * algorithm still fails instead of being treated as absent.
+     */
+    public <ALGORITHM extends Algorithm> Optional<ALGORITHM> optional(
+            String dependencyName,
+            TypeToken<ALGORITHM> algorithmType) {
+        TypeToken<ALGORITHM> expectedType = AlgorithmTypeContract.requireFullyResolved(algorithmType);
+        AlgorithmInstance<?> dependency = dependencies.get(dependencyName);
+        return dependency == null
+                ? Optional.empty()
+                : Optional.of(cast(dependencyName, dependency, expectedType));
     }
 
     /**

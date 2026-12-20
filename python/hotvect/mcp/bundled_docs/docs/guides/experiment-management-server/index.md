@@ -18,8 +18,8 @@ related_docs:
 # Deploy the Experiment Management Service
 
 This guide is for the owner of a dedicated EMS control-plane deployment. Build the standalone Spring Boot application
-from the EMS server repository,
-then connect it to the deployment's PostgreSQL database, identity provider, observability, and delivery system.
+from its source repository, then connect it to the deployment's PostgreSQL database, identity provider,
+observability, and delivery system.
 
 Do not follow this guide in an algorithm project or serving application. Algorithm projects publish JARs. Serving
 applications embed `hotvect-online-util`. The EMS repository owns the server implementation and deployment.
@@ -47,7 +47,7 @@ one repository. Hotvect supplies compatible runtime and operator clients, not th
 
 ## 1. Work in the EMS repository
 
-Use a feature branch of the EMS server repository. The relevant server code is under `ems-server/`; the
+Use a feature branch in the EMS repository. The relevant server code is under `ems-server/`; the
 same repository also contains its clients, web UI, deployment manifests, and coordinated version metadata.
 
 Do not copy the server into Hotvect or add it to an algorithm project. Cross-repository changes should preserve the
@@ -78,9 +78,8 @@ Production configuration requires:
 | `DB_SCHEMA` | Existing EMS schema managed by Flyway |
 | `DB_USER`, `DB_PASSWORD` | Credentials for the deployment identity |
 | `READ_SCOPE`, `WRITE_SCOPE` | Authorization expressions for read and mutation requests |
-| `ZALANDO_TOKEN_INFO_URI` | OAuth token-introspection endpoint |
 
-Point the upgraded application at the current EMS database. Do not provision a replacement database as part of a code
+Configure the OAuth token-introspection endpoint for your deployment. Point the upgraded application at the current EMS database. Do not provision a replacement database as part of a code
 move or framework upgrade.
 
 Flyway owns schema evolution and JPA validates the resulting schema. Keep automatic schema generation disabled in
@@ -93,6 +92,22 @@ production. Before deploying a version with a destructive migration:
 
 The deployment owner retains responsibility for PostgreSQL availability, backups, retention, pooling, network access,
 and credential rotation.
+
+### EMS 15.1 cutoff migration
+
+V1_22 adds `training_cutoff_time`, backfills existing rows, enforces non-null storage and creates the
+latest-selection index in one transaction. Existing v10/v11 writers continue without a patched image,
+preserving IDs, paths and daily calculations. EMS infers omitted cutoffs only for
+`YYYY-MM-DD-<8 lowercase hex characters>` IDs, using the following midnight UTC. Other IDs require an explicit
+cutoff for live registration. During migration, historical IDs that cannot be parsed use the exact existing
+`created_at` interpreted as UTC, without rounding. This migration-only ordering timestamp is not a verified
+training cutoff. V12 writers supply the cutoff explicitly under a new immutable algorithm version.
+Latest selection uses stored cutoff, then bytewise parameter ID.
+
+Schedule the accepted brief maintenance pause for parameter-table access. Recreate disposable PR schemas that
+ran superseded draft V1_22–V1_25 migrations; do not repair their checksums. Follow the
+[v11 to v12 rollout](../../migrations/v11-to-v12/index.md#coordinate-ems-and-trainer-versions) and its linked EMS
+runbook for the database upgrade procedure.
 
 ## 4. Configure OAuth and scopes
 

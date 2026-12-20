@@ -122,6 +122,12 @@ hv qa candidate start \
   --repo /path/to/algorithm-repository
 ```
 
+QA resolves execution tuning from the control once and applies it to all treatments using a recorded algorithm
+override. This includes batch and queue sizes; explicit QA thread settings take precedence. An unset control setting
+uses Hotvect's default, rather than the treatment's own preference. This also applies to prediction and performance
+stages in QA backtests, without changing training settings or model hyperparameters. Standalone worker metadata
+records the effective `max_threads`, `batch_size`, and `queue_length` alongside samples and load.
+
 `hv-qa` rejects a missing, disabled, or mismatched committed specification. Do not set
 `qa.run.backtest.no_performance_test` for a normal noninferiority or multi-day QA run, and do not use config to
 override load/sample fields. See [Release QA validation with hv-qa](../hv-qa-release-validation/index.md) for the
@@ -264,6 +270,10 @@ Without that context, later readers cannot tell whether two results are comparab
 
 Hotvect records this run contract in `result.json` as `benchmark_contract` for performance-test runs.
 Use it as the source of truth when you compare or archive benchmark results.
+
+`max_memory_usage` is the maximum sampled JVM heap plus nonheap usage, in bytes. Hotvect samples before and after
+the task and every two seconds while it runs. It is not process RSS or a measurement of native model allocations;
+use an external process measurement when comparing total machine memory requirements.
 
 Example:
 

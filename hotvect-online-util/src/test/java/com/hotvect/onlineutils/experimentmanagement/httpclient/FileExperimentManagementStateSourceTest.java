@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.exc.UnrecognizedPropertyException;
+import com.hotvect.onlineutils.experimentmanagement.SlotNotFoundException;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -20,7 +21,7 @@ class FileExperimentManagementStateSourceTest {
         Path state = tempDir.resolve("ems-state.json");
         Files.writeString(state, """
                 {
-                  "slots": {
+                  "algorithms": {}, "slots": {
                     "product-ranking": {
                       "future_slot_field": true,
                       "slot_salt": "ranking-salt",
@@ -59,7 +60,6 @@ class FileExperimentManagementStateSourceTest {
                     }
                   },
                   "provenance": {
-                    "schema_version": 1,
                     "source_uri": "https://ems.example",
                     "requested_root_slot": "product-ranking",
                     "capture_started_at": "2000-04-11T10:15:00Z",
@@ -78,16 +78,16 @@ class FileExperimentManagementStateSourceTest {
             assertEquals(1, slot.userForcedAssignments().size());
             assertEquals(java.util.Set.of("product-ranking"), source.slotNames());
             assertEquals("product-ranking", source.provenance().orElseThrow().requestedRootSlot());
-            assertThrows(
-                    IllegalArgumentException.class,
-                    () -> source.getDefaultVariantAndActiveExperiments("missing-slot"));
+            assertEquals("missing-slot", assertThrows(
+                    SlotNotFoundException.class,
+                    () -> source.getDefaultVariantAndActiveExperiments("missing-slot")).slotName());
         }
     }
 
     @Test
     void rejectsUnknownDocumentFields() throws Exception {
         Path state = tempDir.resolve("ems-state.json");
-        Files.writeString(state, "{\"slots\":{},\"fallback\":true}");
+        Files.writeString(state, "{\"algorithms\": {}, \"slots\":{},\"fallback\":true}");
 
         UnrecognizedPropertyException failure = assertThrows(
                 UnrecognizedPropertyException.class,
@@ -103,9 +103,8 @@ class FileExperimentManagementStateSourceTest {
                 state,
                 """
                 {
-                  "slots": {},
+                  "algorithms": {}, "slots": {},
                   "provenance": {
-                    "schema_version": 1,
                     "source_uri": "https://ems.example",
                     "requested_root_slot": "product-ranking",
                     "capture_started_at": "2000-04-11T10:15:00Z",
@@ -126,7 +125,7 @@ class FileExperimentManagementStateSourceTest {
     @Test
     void rejectsDuplicateAndTrailingStateContent() throws Exception {
         Path duplicateSlots = tempDir.resolve("duplicate-slots.json");
-        Files.writeString(duplicateSlots, "{\"slots\":{},\"slots\":{}}");
+        Files.writeString(duplicateSlots, "{\"algorithms\": {}, \"slots\":{},\"algorithms\": {}, \"slots\":{}}");
 
         assertThrows(IOException.class, () -> new FileExperimentManagementStateSource(duplicateSlots));
 
@@ -135,7 +134,7 @@ class FileExperimentManagementStateSourceTest {
                 trailingDocument,
                 """
                 {
-                  "slots": {
+                  "algorithms": {}, "slots": {
                     "product-ranking": {
                       "slot_salt": "ranking-salt",
                       "total_number_of_shards": 1,
@@ -163,7 +162,7 @@ class FileExperimentManagementStateSourceTest {
     @Test
     void rejectsEmptyState() throws Exception {
         Path state = tempDir.resolve("ems-state.json");
-        Files.writeString(state, "{\"slots\":{}}");
+        Files.writeString(state, "{\"algorithms\": {}, \"slots\":{}}");
 
         IllegalArgumentException failure = assertThrows(
                 IllegalArgumentException.class,

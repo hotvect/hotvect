@@ -7,13 +7,13 @@ from typing import Any
 
 import pytest
 
-import hotvect.offline_source_manifest as manifest_module
-from hotvect.offline_source_manifest import (
+import hotvect.offline.source_manifest as manifest_module
+from hotvect.offline.source_manifest import (
     materialize_offline_algorithm_source,
     stage_legacy_one_shot_source,
     stage_offline_algorithm_source,
 )
-from hotvect.offline_task import DirectAlgorithmSource, EmsSnapshotSource, FixedCompositionSource
+from hotvect.offline.task import DirectAlgorithmSource, EmsSnapshotSource, FixedCompositionSource
 
 
 class StagingUploads:
@@ -216,6 +216,7 @@ def test_stage_fixed_document_rewrites_local_artifacts(monkeypatch: pytest.Monke
                     "child@1": {"jar_uri": "s3://published/child.jar"},
                 },
                 "slot_bindings": {"child-slot": "child@1"},
+                "root_definition": {"algorithm_parameters": {"uri": "https://algorithm-owned.example/data"}},
             }
         ),
         encoding="utf-8",
@@ -241,6 +242,7 @@ def test_stage_fixed_document_rewrites_local_artifacts(monkeypatch: pytest.Monke
             "child@1": {"jar_uri": "s3://published/child.jar"},
         },
         "slot_bindings": {"child-slot": "child@1"},
+        "root_definition": {"algorithm_parameters": {"uri": "https://algorithm-owned.example/data"}},
     }
     assert result.parameter_s3_uri is None
     assert uploads.documents[result.manifest_s3_uri]["source"] == {
@@ -259,10 +261,13 @@ def test_stage_ems_document_rewrites_local_artifacts(monkeypatch: pytest.MonkeyP
     state.write_text(
         json.dumps(
             {
-                "algorithm": {
-                    "absolute_s3_algorithm_jar_path": algorithm_jar.as_uri(),
-                    "absolute_s3_algorithm_parameter_path": parameter.as_uri(),
-                }
+                "slots": {},
+                "algorithms": {
+                    "shared@1": {
+                        "absolute_s3_algorithm_jar_path": algorithm_jar.as_uri(),
+                        "absolute_s3_algorithm_parameter_path": parameter.as_uri(),
+                    }
+                },
             }
         ),
         encoding="utf-8",
@@ -279,10 +284,13 @@ def test_stage_ems_document_rewrites_local_artifacts(monkeypatch: pytest.MonkeyP
 
     state_uri = "s3://bucket/run/offline-source/ems-state.json"
     assert uploads.documents[state_uri] == {
-        "algorithm": {
-            "absolute_s3_algorithm_jar_path": _artifact_uri(algorithm_jar),
-            "absolute_s3_algorithm_parameter_path": _artifact_uri(parameter),
-        }
+        "slots": {},
+        "algorithms": {
+            "shared@1": {
+                "absolute_s3_algorithm_jar_path": _artifact_uri(algorithm_jar),
+                "absolute_s3_algorithm_parameter_path": _artifact_uri(parameter),
+            }
+        },
     }
     assert result.parameter_s3_uri is None
     assert uploads.documents[result.manifest_s3_uri]["source"] == {
@@ -420,3 +428,112 @@ def test_materialize_rejects_duplicate_json_keys(monkeypatch: pytest.MonkeyPatch
         materialize_offline_algorithm_source(
             "s3://bucket/manifest.json", scratch=tmp_path / "duplicate", s3_client=object()
         )
+
+
+def test_history_source_stages_local_artifacts_and_materializes_for_remote_prediction(monkeypatch, tmp_path):
+    from hotvect.offline.task import EmsHistorySource
+
+    jar = tmp_path / "model.jar"
+    jar.write_bytes(b"jar")
+    patch = tmp_path / "patch.zip"
+    patch.write_bytes(b"patch")
+    history = tmp_path / "history.json"
+    history.write_text(
+        json.dumps(
+            {
+                "periods": [
+                    {
+                        "state": {
+                            "algorithms": {
+                                "state@1": {
+                                    "absoluteS3AlgorithmJarPath": jar.as_uri(),
+                                    "absoluteS3AlgorithmParameterPath": patch.as_uri(),
+                                }
+                            },
+                            "parameter_revisions": {"state@1": [{"absolute_s3_path": patch.as_uri()}]},
+                        }
+                    }
+                ]
+            }
+        )
+    )
+    uploads = StagingUploads(monkeypatch)
+    result = stage_offline_algorithm_source(
+        EmsHistorySource(
+            "search", history, "/time", debug_data_json_pointer="/debug", assignment_key_json_pointer="/key"
+        ),
+        destination_prefix="s3://bucket/run/offline-source",
+        s3_client=object(),
+        effective_algorithm_definition=None,
+        parameter_s3_uri=None,
+    )
+    state = uploads.documents["s3://bucket/run/offline-source/history.json"]["periods"][0]["state"]
+    assert state["algorithms"]["state@1"]["absoluteS3AlgorithmJarPath"] == _artifact_uri(jar)
+    assert state["parameter_revisions"]["state@1"][0]["absolute_s3_path"] == _artifact_uri(patch)
+    assert len(uploads.files) == 2  # One upload even when a shared artifact is referenced twice.
+
+    def download(uri, destination, _s3_client):
+        destination.write_text(json.dumps(uploads.documents[uri]))
+
+    monkeypatch.setattr(manifest_module, "download_s3_file", download)
+    restored = materialize_offline_algorithm_source(
+        result.manifest_s3_uri, scratch=tmp_path / "worker", s3_client=object()
+    )
+    assert isinstance(restored, EmsHistorySource)
+    assert restored.request_time_json_pointer == "/time"
+    assert restored.assignment_key_json_pointer == "/key"
+    assert restored.debug_data_json_pointer == "/debug"
+    assert json.loads(restored.history_path.read_bytes())["periods"][0]["state"] == state
+
+
+def test_candidate_history_round_trip_preserves_effective_root_and_parameters(monkeypatch, tmp_path):
+    from hotvect.offline.task import EmsHistorySource
+
+    jar = tmp_path / "candidate.jar"
+    jar.write_bytes(b"candidate jar")
+    parameters = tmp_path / "candidate.zip"
+    parameters.write_bytes(b"candidate parameters")
+    history = tmp_path / "history.json"
+    history.write_text('{"periods": []}')
+    definition = {"algorithm_name": "candidate", "algorithm_version": "2", "algorithm_parameters": {"weight": 3}}
+    uploads = StagingUploads(monkeypatch)
+    staged = stage_offline_algorithm_source(
+        EmsHistorySource(
+            "search",
+            history,
+            "/time",
+            assignment_key_json_pointer="/customer",
+            root=DirectAlgorithmSource(jar, "candidate", parameters),
+        ),
+        destination_prefix="s3://bucket/run/offline-source",
+        s3_client=object(),
+        effective_algorithm_definition=definition,
+        parameter_s3_uri=None,
+    )
+
+    def download(uri, destination, _client):
+        if uri in uploads.documents:
+            destination.write_text(json.dumps(uploads.documents[uri]))
+        else:
+            [path] = [path for path, uploaded in uploads.files if uploaded == uri]
+            destination.write_bytes(path.read_bytes())
+
+    monkeypatch.setattr(manifest_module, "download_s3_file", download)
+    restored = materialize_offline_algorithm_source(
+        staged.manifest_s3_uri, scratch=tmp_path / "worker", s3_client=object()
+    )
+    assert restored.root.algorithm_jar_path.read_bytes() == jar.read_bytes()
+    assert restored.root.parameter_path.read_bytes() == parameters.read_bytes()
+    assert json.loads(Path(restored.root.algorithm_definition_arg).read_text()) == definition
+    from hotvect.offline.task import OfflineTaskSpec, build_offline_task_main_args
+
+    args = build_offline_task_main_args(
+        OfflineTaskSpec(
+            task="performance-test",
+            metadata_path=tmp_path / "metadata",
+            algorithm_source=restored,
+            source_path=tmp_path / "requests.jsonl",
+        )
+    )
+    assert args[args.index("--parameters") + 1] == str(restored.root.parameter_path)
+    assert args[args.index("--ems-history") + 1] == str(restored.history_path)

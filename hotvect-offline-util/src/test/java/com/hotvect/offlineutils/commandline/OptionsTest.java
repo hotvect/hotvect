@@ -132,7 +132,7 @@ class OptionsTest {
                 "--dest", "encoded"
         );
 
-        Assertions.assertNull(encode.parameters.parameters);
+        Assertions.assertNull(encode.algorithmSource.direct.parameters);
     }
 
     @Test
@@ -345,5 +345,24 @@ class OptionsTest {
 
         Assertions.assertEquals(13, encode.execution.readQueueLength);
         Assertions.assertEquals(17, encode.execution.writeQueueLength);
+    }
+
+    @Test
+    void historyPredictionAcceptsTimeAndAssignmentPointersAndRejectsMixedSources() {
+        Main.PredictCommand predict = new Main.PredictCommand();
+        CommandLine cmd = new CommandLine(predict);
+        cmd.parseArgs("--ems-slot", "root-slot", "--ems-history", "history.json",
+                "--request-time-json-pointer", "/occurred_at", "--assignment-key-json-pointer", "/customer",
+                "--debug-data-json-pointer", "/metadata/debug", "--source", "requests.jsonl", "--dest", "predictions");
+        OfflineAlgorithmSource.Ems source = (OfflineAlgorithmSource.Ems) Main.selectedComposedAlgorithmSource(
+                cmd.getCommandSpec(), predict.algorithmSource, List.of());
+        Assertions.assertEquals("/customer", source.assignmentKeyJsonPointer());
+        Assertions.assertTrue(source.replayServingSelection());
+        Assertions.assertEquals("/metadata/debug", source.debugDataJsonPointer());
+        Assertions.assertEquals("/occurred_at", source.requestTimeJsonPointer());
+        Assertions.assertNull(source.state());
+        predict.algorithmSource.ems.emsState = new java.io.File("state.json");
+        Assertions.assertThrows(ParameterException.class, () -> Main.selectedComposedAlgorithmSource(
+                cmd.getCommandSpec(), predict.algorithmSource, List.of()));
     }
 }

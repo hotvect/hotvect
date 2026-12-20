@@ -12,6 +12,7 @@ related_docs:
 
 This page records how Hotvect assembles the SageMaker training-job definition for each git reference in a remote train
 or backtest. Use the [SageMaker backtest guide](../../guides/sagemaker-backtests/index.md) for the task workflow.
+Scheduled and initial training use the separate [shared-config precedence rules](../../guides/training-preparation/index.md#configuration).
 
 ## Configuration owners
 
@@ -30,7 +31,7 @@ array.
 | Layer | Owns |
 | --- | --- |
 | Base job definition | Shared role, networking, output location, tags, and resource defaults |
-| `sagemaker_training_job_definition` in the algorithm | Image and resources that belong to that algorithm version |
+| Algorithm definition | Default image in `training_container`; resources and native overrides in `sagemaker_training_job_definition` |
 | Algorithm override | Reproducible resource or image change for one run/reference |
 | CLI | Explicit invocation-level values such as role, image, instance type, volume, and maximum runtime |
 
@@ -44,7 +45,8 @@ For every reference and test date, Hotvect:
 1. deep-copies the base job definition;
 2. loads that reference's embedded algorithm definition;
 3. applies the matching algorithm override, if present;
-4. merges the effective `sagemaker_training_job_definition`;
+4. maps `training_container` to `AlgorithmSpecification.TrainingImage`, overlays the effective
+   `sagemaker_training_job_definition`, and merges the result over the base job definition;
 5. applies explicit CLI job fields;
 6. resolves the instance type and validates required fields;
 7. derives `InputDataConfig` channels from that pipeline's data dependencies;
@@ -63,8 +65,9 @@ The assembled job must contain every SageMaker-required field before submission.
 remote job when the base definition and higher-precedence layers still leave a required field absent.
 
 Reusable templates should normally omit `AlgorithmSpecification.TrainingImage`. Put the normal image in the
-algorithm's `sagemaker_training_job_definition`, use an algorithm override for a versioned experiment, or use
-`--training-image` for an explicit invocation-level change.
+algorithm's top-level `training_container`. An explicit
+`sagemaker_training_job_definition.AlgorithmSpecification.TrainingImage` overrides that declaration;
+`--training-image` overrides both. Changing `training_container` alone does not replace an existing native image override.
 
 ## Ordered capacity choices
 
@@ -73,10 +76,8 @@ Use one fixed `ResourceConfig.InstanceType` when the job requires a single machi
 
 ```json
 {
+  "training_container": "registry.example/hotvect:<HOTVECT_VERSION>",
   "sagemaker_training_job_definition": {
-    "AlgorithmSpecification": {
-      "TrainingImage": "registry.example/hotvect:<HOTVECT_VERSION>"
-    },
     "HotvectSubmissionOptions": {
       "PreferredInstanceTypes": [
         "ml.m5.xlarge",
@@ -100,38 +101,46 @@ strings. If the definition also contains `ResourceConfig.InstanceType`, it must 
 
 ## Override one reference
 
-An override remains a partial algorithm-definition patch:
+A single `--algorithm-override` applies to every `--git-reference`. When supplying multiple override files, provide
+one per reference in the same order. To change only one reference, use a backtest config with an inline partial
+definition override. Save this as `backtest.json`:
 
 ```json
-{
-  "sagemaker_training_job_definition": {
-    "HotvectSubmissionOptions": {
-      "PreferredInstanceTypes": ["ml.c5.xlarge", "ml.m5.xlarge"]
-    },
-    "StoppingCondition": {
-      "MaxRuntimeInSeconds": 21600
+[
+  {
+    "git_reference": "v2.0.0",
+    "algorithm_definition_override": {
+      "sagemaker_training_job_definition": {
+        "HotvectSubmissionOptions": {
+          "PreferredInstanceTypes": ["ml.c5.xlarge", "ml.m5.xlarge"]
+        },
+        "StoppingCondition": {
+          "MaxRuntimeInSeconds": 21600
+        }
+      }
     }
+  },
+  {
+    "git_reference": "v1.0.0"
   }
-}
+]
 ```
 
-Attach overrides in the same positional order as repeated git references:
+Run both references:
 
 ```bash
 hv algorithm backtest \
-  --git-reference v2.0.0 \
-  --git-reference v1.0.0 \
-  --algorithm-override overrides/v2.json \
+  --backtest-config backtest.json \
   --algo-repo-url https://github.com/example-org/example-algorithm.git \
   --sagemaker \
   --sagemaker-job-prefix example-backtest \
   --sagemaker-config ~/.hotvect/sagemaker-template.json \
   --output-base-dir /work/output \
   --scratch-dir /work/scratch \
-  --last-test-time 2000-01-08
+  --training-cutoff-time 2000-01-08T00:00:00Z
 ```
 
-Only the first reference receives the shown override. Its settings do not mutate the second reference or the base
+Only `v2.0.0` receives this config's override. Its settings do not mutate `v1.0.0` or the base
 template.
 
 ## Data channels are derived separately

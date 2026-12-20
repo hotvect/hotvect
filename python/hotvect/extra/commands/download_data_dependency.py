@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date
+from datetime import datetime
 from pathlib import Path
 from typing import Any, NamedTuple
 from urllib.parse import urlparse
@@ -20,9 +20,9 @@ from botocore.config import Config
 from mypy_boto3_s3 import S3Client
 
 from hotvect.build_utils import clone_and_build_algorithm_jar
+from hotvect.input_revisions import parse_time
 from hotvect.pyhotvect import AlgorithmPipeline, AlgorithmPipelineContext, DataDependency
 from hotvect.utils import (
-    build_s3_date_path,
     format_s3_uri,
     get_boto_session_after_assuming_role,
     parse_s3_uri,
@@ -41,7 +41,7 @@ DEFAULT_DOWNLOAD_RETRY_BASE_BACKOFF_SECONDS = 0.2
 
 DownloadPlanItem = tuple[
     str, str, str, str, list[str], bool
-]  # (bucket, data_prefix, date_str, s3_date_prefix, files, is_sampled)
+]  # (bucket, data_prefix, partition_path, s3_date_prefix, files, is_sampled)
 
 
 def _deterministic_sample(files: list[str], sample_ratio: float) -> list[str]:
@@ -59,7 +59,8 @@ def _deterministic_sample(files: list[str], sample_ratio: float) -> list[str]:
         return files
 
     # Sort for deterministic order
-    sorted_files = sorted(files)
+    markers = [file for file in files if file.rsplit("/", 1)[-1] == "_SUCCESS"]
+    sorted_files = sorted(set(files) - set(markers))
 
     # Calculate sample size
     sample_count = max(1, int(len(sorted_files) * sample_ratio))
@@ -69,7 +70,7 @@ def _deterministic_sample(files: list[str], sample_ratio: float) -> list[str]:
     shuffled = sorted_files.copy()
     rng.shuffle(shuffled)
 
-    return shuffled[:sample_count]
+    return sorted(markers) + shuffled[:sample_count]
 
 
 class MissingData(NamedTuple):
@@ -119,11 +120,11 @@ Examples:
   # List all dependencies (default, outputs JSON to stdout)
   hv-ext data-dependency \\
     --repo-url https://github.com/company/example-algorithm.git \\
-    --git-reference v77.0.0 \\
+    --git-reference v2.0.0 \\
     --s3-base-dir s3://bucket/tables \\
     --local-data-dir ./data \\
     --scratch-dir ./scratch \\
-    --last-test-time 2025-08-09
+    --training-cutoff-time 2000-01-01T00:00:00Z
 
   # List prediction dependencies instead of evaluation dependencies
   hv-ext data-dependency --target predict (same arguments as above)
@@ -190,7 +191,11 @@ Output:
         parser.add_argument(
             "--scratch-dir", required=True, help="Scratch directory for temporary files (algorithm builds)"
         )
-        parser.add_argument("--last-test-time", required=True, help="Last test time in YYYY-MM-DD format")
+        parser.add_argument(
+            "--training-cutoff-time",
+            required=True,
+            help="Training cutoff: ISO date (UTC midnight) or timestamp with offset",
+        )
         parser.add_argument(
             "--target",
             choices=["parameters", "predict", "evaluate"],
@@ -219,7 +224,11 @@ Output:
             help="Git reference (branch, tag, or commit) to inspect",
         )
         parser.add_argument("--scratch-dir", required=True, help="Scratch directory for temporary algorithm builds")
-        parser.add_argument("--last-test-time", required=True, help="Last test time in YYYY-MM-DD format")
+        parser.add_argument(
+            "--training-cutoff-time",
+            required=True,
+            help="Training cutoff: ISO date (UTC midnight) or timestamp with offset",
+        )
         parser.add_argument(
             "--target",
             choices=["parameters", "predict", "evaluate"],
@@ -236,7 +245,7 @@ Output:
         """Add S3 authentication shared by canonical remote operations."""
         parser.add_argument(
             "--s3-base-dir",
-            help="Fallback S3 base URI for dependencies without a declared production s3_uri",
+            help="Fallback S3 base URI for dependencies without a declared production uri",
         )
         parser.add_argument("--role-arn", help="AWS role ARN to assume for remote S3 access")
 
@@ -257,12 +266,12 @@ Output:
     def execute_canonical(self, args) -> None:
         """Execute one of the canonical ``hv data dependencies`` operations."""
         self._validate_canonical_arguments(args)
-        last_test_time = date.fromisoformat(args.last_test_time)
+        training_cutoff_time = parse_time(args.training_cutoff_time)
         algorithm_name, algorithm_version, dependencies = self._get_data_dependencies(
             args.repo_url,
             args.git_reference,
             args.scratch_dir,
-            last_test_time,
+            training_cutoff_time,
             args.target,
             args.algorithm_override,
         )
@@ -402,8 +411,9 @@ Output:
     ) -> dict[str, object]:
         output: dict[str, object] = {
             "data_prefix": dependency.data_prefix,
-            "data_dates": [entry.isoformat() for entry in dependency.data_dates],
+            "data_dates": [entry.isoformat() for entry in sorted(dependency.data_dates)],
             "data_type": dependency.data_type,
+            "partition": dependency.partition,
             "additional_properties": dependency.additional_properties,
         }
         if not include_remote:
@@ -426,7 +436,7 @@ Output:
         )
         if not s3_uri:
             raise ValueError(
-                f"Dependency '{dependency.data_prefix}' has no production s3_uri. "
+                f"Dependency '{dependency.data_prefix}' has no production uri. "
                 "Declare one in the algorithm definition or provide --s3-base-dir."
             )
         parsed_s3_uri = urlparse(s3_uri)
@@ -448,10 +458,10 @@ Output:
         complete_dates = 0
         missing_dates = 0
         for dependency_date in dependency.data_dates:
-            date_str = dependency_date.isoformat()
-            s3_date_prefix = build_s3_date_path(s3_prefix, date_str=date_str)
+            partition_path = dependency_date.strftime(dependency.partition)
+            s3_date_prefix = s3_prefix.rstrip("/") + "/" + partition_path + "/"
             remote_files, _ = self._list_s3_files(s3_client, s3_bucket, s3_date_prefix)
-            local_date_dir = local_dir / dependency.data_prefix / f"dt={date_str}"
+            local_date_dir = local_dir / dependency.data_prefix / partition_path
             local_files = self._local_file_relative_paths(local_date_dir)
             expected_files = {self._relative_key_under_prefix(item, s3_date_prefix) for item in remote_files}
             if remote_files and local_files == expected_files:
@@ -481,16 +491,19 @@ Output:
         dependencies: list[DataDependency],
         default_s3_base: str | None,
     ) -> dict[str, object]:
-        channels = []
-        for dependency in dependencies:
-            s3_uri, _, _ = self._production_s3_location(dependency, default_s3_base)
-            channels.append(
-                {
-                    "ChannelName": dependency.data_prefix,
-                    "DataSource": {"S3DataSource": {"S3DataType": "S3Prefix", "S3Uri": s3_uri}},
-                    "InputMode": "FastFile",
-                }
-            )
+        from hotvect.training.execution import dependency_input_channels
+
+        inputs = dependency_input_channels(
+            dependencies, lambda dependency: self._production_s3_location(dependency, default_s3_base)[0]
+        )
+        channels = [
+            {
+                "ChannelName": name,
+                "DataSource": {"S3DataSource": {"S3DataType": "S3Prefix", "S3Uri": uri}},
+                "InputMode": "FastFile",
+            }
+            for name, uri in inputs.items()
+        ]
         return {
             "algorithm_name": algorithm_name,
             "algorithm_version": algorithm_version,
@@ -502,12 +515,12 @@ Output:
     def execute(self, args):
         """Execute the data dependency operation."""
         try:
-            # Parse dates
+            # Parse the training cutoff
             try:
-                last_test_time = date.fromisoformat(args.last_test_time)
+                training_cutoff_time = parse_time(args.training_cutoff_time)
             except ValueError as e:
-                print(f"Error: Invalid date format - {e}", file=sys.stderr)
-                print("Please use YYYY-MM-DD format (e.g., '2025-04-30')", file=sys.stderr)
+                print(f"Error: Invalid training cutoff - {e}", file=sys.stderr)
+                print("Use a timezone-aware timestamp (e.g., '2000-01-01T00:00:00Z')", file=sys.stderr)
                 sys.exit(1)
 
             # Validate sample ratio
@@ -523,7 +536,7 @@ Output:
             print(f"  Git reference: {args.git_reference}", file=sys.stderr)
             print(f"  S3 source: {args.s3_base_dir}", file=sys.stderr)
             print(f"  Local destination: {args.local_data_dir}", file=sys.stderr)
-            print(f"  Last test time: {last_test_time}", file=sys.stderr)
+            print(f"  Training cutoff time: {training_cutoff_time.isoformat()}", file=sys.stderr)
             print(f"  Target: {args.target}", file=sys.stderr)
             if args.sample_ratio:
                 print(f"  Sampling: {args.sample_ratio*100:.1f}% of files per date directory", file=sys.stderr)
@@ -548,7 +561,7 @@ Output:
                 args.repo_url,
                 args.git_reference,
                 args.scratch_dir,
-                last_test_time,
+                training_cutoff_time,
                 args.target,
                 args.algorithm_override,
             )
@@ -636,7 +649,7 @@ Output:
         repo_url: str,
         git_reference: str,
         scratch_dir: str,
-        last_test_time: date,
+        training_cutoff_time: datetime,
         target: str,
         algorithm_override: str | dict[str, Any] | None,
     ) -> tuple[str, str, list[DataDependency]]:
@@ -694,7 +707,7 @@ Output:
             pipeline = AlgorithmPipeline(
                 algorithm_pipeline_context=context,
                 algorithm_definition=algorithm_definition,
-                last_test_time=last_test_time,
+                training_cutoff_time=training_cutoff_time,
                 evaluation_func=None,
             )
 
@@ -761,7 +774,7 @@ Output:
                 continue
 
             sorted_dates = sorted(dep.data_dates)
-            data_dates_str = [d.strftime("%Y-%m-%d") for d in sorted_dates]
+            data_dates_str = [d.isoformat() for d in sorted_dates]
 
             # Resolve S3 URI and normalize to always include data_prefix
             resolved_uri = resolve_data_dependency_s3_uri(
@@ -785,10 +798,10 @@ Output:
             dates_missing = 0
 
             for dep_date in sorted_dates:
-                date_str = dep_date.strftime("%Y-%m-%d")
+                partition_path = dep_date.strftime(dep.partition)
                 # dep_s3_base_prefix already includes data_prefix
-                s3_date_prefix = build_s3_date_path(dep_s3_base_prefix, date_str=date_str)
-                local_date_dir = local_data_path / dep.data_prefix / f"dt={date_str}"
+                s3_date_prefix = dep_s3_base_prefix.rstrip("/") + "/" + partition_path + "/"
+                local_date_dir = local_data_path / dep.data_prefix / partition_path
 
                 # List S3 files
                 files, date_bytes = self._list_s3_files(s3_client, dep_s3_bucket, s3_date_prefix)
@@ -823,6 +836,7 @@ Output:
             dep_info = {
                 "data_prefix": dep.data_prefix,
                 "data_type": dep.data_type,
+                "partition": dep.partition,
                 "data_dates": data_dates_str,
                 "num_dates": len(sorted_dates),
                 "s3_uri": s3_uri,
@@ -898,18 +912,18 @@ Output:
                 dep_s3_bucket, dep_s3_base_prefix = parse_s3_uri(resolved_uri)
             else:
                 raise ValueError(
-                    f"Dependency '{dep.data_prefix}' has no production s3_uri. "
-                    "Declare one in the algorithm definition."
+                    f"Dependency '{dep.data_prefix}' has no production uri. " "Declare one in the algorithm definition."
                 )
 
             for dep_date in sorted(dep.data_dates):
-                date_str = dep_date.strftime("%Y-%m-%d")
-                local_date_dir = local_data_path / dep.data_prefix / f"dt={date_str}"
+                date_str = dep_date.isoformat()
+                partition_path = dep_date.strftime(dep.partition)
+                local_date_dir = local_data_path / dep.data_prefix / partition_path
                 # dep_s3_base_prefix already includes data_prefix
-                s3_date_prefix = build_s3_date_path(dep_s3_base_prefix, date_str=date_str)
+                s3_date_prefix = dep_s3_base_prefix.rstrip("/") + "/" + partition_path + "/"
                 s3_uri = format_s3_uri(dep_s3_bucket, s3_date_prefix)
 
-                print(f"  > {dep.data_prefix} dt={date_str}", file=sys.stderr)
+                print(f"  > {dep.data_prefix} {partition_path}", file=sys.stderr)
                 print(f"      S3 path: {s3_uri}", file=sys.stderr)
                 print(f"      Local path: {local_date_dir}", file=sys.stderr)
 
@@ -986,7 +1000,7 @@ Output:
                         print("      ↓ Full download planned for this date", file=sys.stderr)
 
                 download_plan.append(
-                    (dep_s3_bucket, dep.data_prefix, date_str, s3_date_prefix, files_to_download, is_sampled)
+                    (dep_s3_bucket, dep.data_prefix, partition_path, s3_date_prefix, files_to_download, is_sampled)
                 )
 
         return download_plan, missing_data, skipped_existing
@@ -1058,13 +1072,13 @@ Output:
             per_date_stats = {}
             download_tasks = []
 
-            for s3_bucket, data_prefix, date_str, s3_date_prefix, files_to_download, _is_sampled in download_plan:
-                local_date_dir = Path(local_data_dir) / data_prefix / f"dt={date_str}"
+            for s3_bucket, data_prefix, partition_path, s3_date_prefix, files_to_download, _is_sampled in download_plan:
+                local_date_dir = Path(local_data_dir) / data_prefix / partition_path
 
                 # Create directory if needed (don't delete existing for resume support)
                 local_date_dir.mkdir(parents=True, exist_ok=True)
 
-                per_date_stats[(data_prefix, date_str)] = {
+                per_date_stats[(data_prefix, partition_path)] = {
                     "successful": 0,
                     "total": len(files_to_download),
                 }
@@ -1072,10 +1086,10 @@ Output:
                 for s3_key in files_to_download:
                     rel_path = self._relative_key_under_prefix(s3_key, s3_date_prefix)
                     local_file_path = local_date_dir / rel_path
-                    download_tasks.append((s3_bucket, s3_key, local_file_path, data_prefix, date_str))
+                    download_tasks.append((s3_bucket, s3_key, local_file_path, data_prefix, partition_path))
 
             def download_file(task):
-                s3_bucket, s3_key, local_file_path, data_prefix, date_str = task
+                s3_bucket, s3_key, local_file_path, data_prefix, partition_path = task
                 local_file_path.parent.mkdir(parents=True, exist_ok=True)
                 # Write to scratch dir temp file first, then atomically rename on success
                 tmp_fd, tmp_path = tempfile.mkstemp(dir=temp_download_dir, suffix=".tmp")
@@ -1086,7 +1100,7 @@ Output:
                             with open(tmp_path, "wb") as f:
                                 s3_client.download_fileobj(s3_bucket, s3_key, f)
                             os.replace(tmp_path, local_file_path)
-                            return data_prefix, date_str, True, local_file_path.stat().st_size
+                            return data_prefix, partition_path, True, local_file_path.stat().st_size
                         except Exception as e:
                             if attempt < DEFAULT_DOWNLOAD_MAX_RETRIES:
                                 delay_seconds = DEFAULT_DOWNLOAD_RETRY_BASE_BACKOFF_SECONDS * (2 ** (attempt - 1))
@@ -1099,7 +1113,7 @@ Output:
                             logger.error(
                                 f"Failed to download {s3_key} after {DEFAULT_DOWNLOAD_MAX_RETRIES} attempts: {e}"
                             )
-                            return data_prefix, date_str, False, 0
+                            return data_prefix, partition_path, False, 0
                 finally:
                     # Clean up partial temp file
                     if os.path.exists(tmp_path):
@@ -1114,9 +1128,9 @@ Output:
                 futures = [executor.submit(download_file, task) for task in download_tasks]
 
                 for future in as_completed(futures):
-                    data_prefix, date_str, ok, num_bytes = future.result()
+                    data_prefix, partition_path, ok, num_bytes = future.result()
                     if ok:
-                        per_date_stats[(data_prefix, date_str)]["successful"] += 1
+                        per_date_stats[(data_prefix, partition_path)]["successful"] += 1
                         completed_files += 1
                         completed_bytes += num_bytes
 
@@ -1130,7 +1144,7 @@ Output:
                                 file=sys.stderr,
                             )
                     else:
-                        failed_downloads.append((data_prefix, date_str))
+                        failed_downloads.append((data_prefix, partition_path))
         finally:
             # Always clean up temp download directory
             if temp_download_dir.exists():
@@ -1138,11 +1152,11 @@ Output:
 
         if failed_downloads:
             print(f"\nFATAL: {len(failed_downloads)} file download(s) failed", file=sys.stderr)
-            for data_prefix, date_str in failed_downloads:
-                successful = per_date_stats[(data_prefix, date_str)]["successful"]
-                total = per_date_stats[(data_prefix, date_str)]["total"]
+            for data_prefix, partition_path in failed_downloads:
+                successful = per_date_stats[(data_prefix, partition_path)]["successful"]
+                total = per_date_stats[(data_prefix, partition_path)]["total"]
                 failed = total - successful
-                print(f"  dt={date_str} for {data_prefix}: {failed}/{total} files failed", file=sys.stderr)
+                print(f"  {partition_path} for {data_prefix}: {failed}/{total} files failed", file=sys.stderr)
             sys.exit(1)
 
         print(f"\nCompleted: {completed_files}/{total_files} files downloaded successfully", file=sys.stderr)

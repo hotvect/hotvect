@@ -11,12 +11,14 @@ import org.apache.avro.generic.GenericDatumWriter;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.avro.io.DatumWriter;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.io.File;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
@@ -24,6 +26,7 @@ import java.util.function.Function;
 import static org.junit.jupiter.api.Assertions.*;
 
 class UnorderedFileMapperAvroTest {
+    @TempDir Path temp;
     private static final SimpleMeterRegistry mr = new SimpleMeterRegistry();
 
     private static final Schema SCHEMA = new Schema.Parser().parse(
@@ -62,7 +65,7 @@ class UnorderedFileMapperAvroTest {
                 null // No compression
         );
 
-        File dest = Files.createTempFile("avro-test-output", ".txt").toFile();
+        File dest = Files.createTempFile(temp, "avro-test-output", ".txt").toFile();
         dest.deleteOnExit();
         File partFile = new File(dest.getParentFile(), "part-00000.txt");
         partFile.deleteOnExit();
@@ -99,7 +102,7 @@ class UnorderedFileMapperAvroTest {
                 CodecFactory.snappyCodec()
         );
 
-        File dest = Files.createTempFile("avro-snappy-test-output", ".txt").toFile();
+        File dest = Files.createTempFile(temp, "avro-snappy-test-output", ".txt").toFile();
         dest.deleteOnExit();
         File partFile = new File(dest.getParentFile(), "part-00000.txt");
         partFile.deleteOnExit();
@@ -140,7 +143,7 @@ class UnorderedFileMapperAvroTest {
                 CodecFactory.deflateCodec(6)
         );
 
-        File dest = Files.createTempFile("avro-deflate-test-output", ".txt").toFile();
+        File dest = Files.createTempFile(temp, "avro-deflate-test-output", ".txt").toFile();
         dest.deleteOnExit();
         File partFile = new File(dest.getParentFile(), "part-00000.txt");
         partFile.deleteOnExit();
@@ -184,7 +187,7 @@ class UnorderedFileMapperAvroTest {
                 null
         );
 
-        File dest = Files.createTempFile("avro-fail-test", ".txt").toFile();
+        File dest = Files.createTempFile(temp, "avro-fail-test", ".txt").toFile();
         dest.deleteOnExit();
 
         try {
@@ -216,12 +219,12 @@ class UnorderedFileMapperAvroTest {
 
     @Test
     void rejectMixedTextAndAvroFiles() throws Exception {
-        File textFile = Files.createTempFile("test", ".json").toFile();
+        File textFile = Files.createTempFile(temp, "test", ".json").toFile();
         Files.writeString(textFile.toPath(), "{\"value\": 1}\n");
 
         File avroFile = createSingleAvroFile(List.of(1, 2, 3), null);
 
-        File dest = Files.createTempFile("mixed-test-output", ".txt").toFile();
+        File dest = Files.createTempFile(temp, "mixed-test-output", ".txt").toFile();
 
         try {
             UnorderedFileMapper testSubject = UnorderedFileMapper.builder(
@@ -250,7 +253,7 @@ class UnorderedFileMapperAvroTest {
                 CodecFactory.snappyCodec()
         );
 
-        File dest = Files.createTempFile("avro-multithread-test", ".txt").toFile();
+        File dest = Files.createTempFile(temp, "avro-multithread-test", ".txt").toFile();
         dest.deleteOnExit();
 
         try {
@@ -296,7 +299,7 @@ class UnorderedFileMapperAvroTest {
      * Creates a single Avro file with the given data and compression.
      */
     private File createSingleAvroFile(List<Integer> data, CodecFactory codecFactory) throws IOException {
-        File file = Files.createTempFile("test-avro", ".avro").toFile();
+        File file = Files.createTempFile(temp, "test-avro", ".avro").toFile();
         file.deleteOnExit();
 
         DatumWriter<GenericRecord> datumWriter = new GenericDatumWriter<>(SCHEMA);

@@ -40,8 +40,8 @@ class AlgorithmRuntimeOverrideTest {
     }
 
     @Test
-    void appliesOfflineOverridesToSharedDependencies() throws Exception {
-        AlgorithmDefinition effective = AlgorithmRuntime.applyAlgorithmOverride(
+    void rejectsOfflineOverridesToSharedDependencies() {
+        IllegalArgumentException error = assertThrows(IllegalArgumentException.class, () -> AlgorithmRuntime.applyAlgorithmOverride(
                 offlineSharedBaseDefinition(),
                 override("""
                         {
@@ -49,16 +49,8 @@ class AlgorithmRuntimeOverrideTest {
                             "shared-child": {"algorithm_parameters": {"weight": 0.8}}
                           }
                         }
-                        """));
-
-        assertEquals(
-                0.8,
-                effective.rawAlgorithmDefinition()
-                        .path("dependencies")
-                        .path("shared-child")
-                        .path("algorithm_parameters")
-                        .path("weight")
-                        .asDouble());
+                        """)));
+        assertEquals("Override for scoped dependency shared-child must be empty", error.getMessage());
     }
 
     @Test

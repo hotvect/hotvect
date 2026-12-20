@@ -51,8 +51,8 @@ def _run_backtest_cli(*extra_args: str) -> subprocess.CompletedProcess[str]:
         "/tmp/out",
         "--scratch-dir",
         "/tmp/scratch",
-        "--last-test-time",
-        "2000-03-27",
+        "--training-cutoff-time",
+        "2000-03-27T00:00:00Z",
         *extra_args,
     )
 
@@ -594,12 +594,13 @@ def test_hv_docs_help_mentions_sqlite_flag():
     assert "JSON on stdout" in result.stdout
 
 
-def test_hv_train_help_mentions_cache_flags():
+@pytest.mark.parametrize("command", [("train",), ("algorithm", "train")])
+def test_hv_train_help_mentions_cache_and_source_flags(command):
     hv_bin = _hv_bin_path()
     python_dir = hv_bin.parent.parent
 
     result = subprocess.run(
-        [sys.executable, str(hv_bin), "train", "--help"],
+        [sys.executable, str(hv_bin), *command, "--help"],
         cwd=python_dir,
         capture_output=True,
         text=True,
@@ -610,6 +611,8 @@ def test_hv_train_help_mentions_cache_flags():
     assert "--cache-scope" in result.stdout
     assert "--cache-refresh" in result.stdout
     assert "--target" in result.stdout
+    for option in ("--composition", "--ems-slot", "--ems-state", "--assignment-key-json-pointer", "--domain-model-jar"):
+        assert option in result.stdout
 
 
 def test_hv_train_cache_refresh_uses_effective_cache_base_dir(tmp_path: Path):
@@ -639,8 +642,8 @@ def test_hv_train_cache_refresh_uses_effective_cache_base_dir(tmp_path: Path):
             "algo",
             "--algorithm-jar",
             str(dummy_jar),
-            "--last-test-time",
-            "2000-01-07",
+            "--training-cutoff-time",
+            "2000-01-07T00:00:00Z",
             "--data-base-dir",
             str(tmp_path),
             "--output-base-dir",

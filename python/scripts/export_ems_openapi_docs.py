@@ -1,26 +1,10 @@
-"""Export an EMS OpenAPI document into the Hotvect docsite.
-
-Usage:
-    python scripts/export_ems_openapi_docs.py /path/to/api.yaml
-
-The EMS server remains the owner of the contract. This script vendors a generated
-OpenAPI export and creates a readable, static reference for the matching Hotvect
-documentation release.
-"""
+"""Render the EMS OpenAPI reference as Markdown."""
 
 from __future__ import annotations
 
-import argparse
 from collections.abc import Mapping
-from pathlib import Path
 from typing import Any
 
-import yaml
-
-REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
-OUTPUT_DIRECTORY = REPOSITORY_ROOT / "python/hotvect/mcp/bundled_docs/docs/reference/ems-server-api"
-RAW_SPEC_PATH = OUTPUT_DIRECTORY / "openapi.yaml"
-REFERENCE_PATH = OUTPUT_DIRECTORY / "index.md"
 HTTP_METHODS = ("get", "put", "post", "patch", "delete", "head", "options")
 CONSTRAINTS = ("minimum", "maximum", "minLength", "maxLength", "minItems", "maxItems", "pattern")
 
@@ -190,7 +174,9 @@ def _append_schema(lines: list[str], name: str, schema: Mapping[str, Any]) -> No
     )
 
 
-def build_reference(specification: Mapping[str, Any]) -> str:
+def build_reference(
+    specification: Mapping[str, Any],
+) -> str:
     info = specification["info"]
     lines = [
         "---",
@@ -203,7 +189,7 @@ def build_reference(specification: Mapping[str, Any]) -> str:
         "",
         "This is a complete static export of the standalone EMS OpenAPI contract. It is bundled with the Hotvect",
         "docsite for convenient, version-matched reference; it does not move server implementation, release, or",
-        "deployment ownership from the EMS server repository.",
+        "deployment ownership from the Experiment Management Service repository.",
         "",
         f"- OpenAPI version: `{specification['openapi']}`",
         f"- EMS API version: `{info['version']}`",
@@ -217,16 +203,14 @@ def build_reference(specification: Mapping[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "Hotvect's Python and Java EMS clients ignore additional response fields, including fields in nested",
-            "objects, so additive server changes do not require a client upgrade. Known fields still follow this",
-            "contract's validation rules. Ignored fields are not retained or sent back in requests.",
+            "Hotvect clients validate known fields and ignore additional fields in responses, including nested objects.",
             "Python models used only for request bodies continue to reject unknown fields.",
             "",
-            "Refresh this static export from the generated EMS `api.yaml` whenever the server API changes:",
+            "To verify this reference and the client bindings against the bundled contract:",
             "",
             "```shell",
             "cd python",
-            "python scripts/export_ems_openapi_docs.py /path/to/ems-server/docs/api.yaml",
+            "make ems-contract-check",
             "```",
             "",
         ]
@@ -267,25 +251,3 @@ def build_reference(specification: Mapping[str, Any]) -> str:
                 )
 
     return "\n".join(lines)
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Export an EMS OpenAPI document into the Hotvect docsite")
-    parser.add_argument("source", type=Path, help="Path to the generated EMS OpenAPI YAML document")
-    arguments = parser.parse_args()
-
-    source = arguments.source.resolve()
-    source_text = source.read_text(encoding="utf-8")
-    specification = yaml.safe_load(source_text)
-    if not isinstance(specification, dict) or not {"openapi", "info", "paths"}.issubset(specification):
-        raise ValueError(f"{source} is not a complete OpenAPI document")
-
-    OUTPUT_DIRECTORY.mkdir(parents=True, exist_ok=True)
-    RAW_SPEC_PATH.write_text(source_text, encoding="utf-8")
-    REFERENCE_PATH.write_text(build_reference(specification), encoding="utf-8")
-    print(f"Exported {source} to {REFERENCE_PATH.relative_to(REPOSITORY_ROOT)}")
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

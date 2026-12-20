@@ -20,17 +20,57 @@ related_docs:
 request-scoped invocation, and loaded-algorithm lifecycle. The application owns its request schema, touchpoint routing,
 assignment-key extraction, response mapping, event publication, and shutdown lifecycle.
 
-EMS is not called for each inference. One runtime owns one refresh scheduler. Startup and each background cycle read
-every configured root slot, discover any named dependency slots from the candidate definitions, and then prepare the
-complete reachable graph before activating it locally:
+Startup and each background refresh read the configured roots and their reachable dependency slots, prepare
+the selected algorithms and activate the complete graph in memory. Inference uses that graph locally.
 
-```text
-GET /slots/{slot}/defaultVariantAndActiveExperiments
+## Choose the EMS slot namespace
+
+Pass the EMS service root to `.ems(...)`. The Java client builds these paths for each root and its dependency slots.
+
+| Root declaration | Active-slot request |
+| --- | --- |
+| Omit `.project(...)` for an existing global slot | `GET /slots/{slot}/defaultVariantAndActiveExperiments` |
+| Set `.project("example-preview")` on an EMS that exposes project slots | `GET /projects/example-preview/slots/{slot}/defaultVariantAndActiveExperiments` |
+
+Two projects can each configure a slot named `catalog` in the same runtime. Give each a distinct application
+touchpoint so callers can route to it. For example, these declarations can be passed to the same runtime builder.
+
+```java
+var type = new TypeToken<Ranker<CatalogShared, Article>>() {};
+var baseline = ServingSlot.builder("catalog", type)
+        .project("example-baseline").touchpoints(Set.of("catalog-baseline")).build();
+var preview = ServingSlot.builder("catalog", type)
+        .project("example-preview").touchpoints(Set.of("catalog-preview")).build();
 ```
+
+Use bare slot names in the algorithm definition. If the preview root declares a `policy` dependency with
+`"scope": "slot"`, the runtime reads `example-preview/policy`. A 404 there leaves the dependency unbound
+when every reachable declaration that needs it sets `"optional": true`, even if a global `policy` exists.
+A missing root or required dependency rejects the whole
+refresh. A transport or decoding error also rejects it. A dependency with `"scope": "shared"` and an exact
+`name@version` uses the common algorithm registration and parameter selection across projects.
+
+When verifying a migration, invoke both touchpoints and inspect `execution.selection().rootSlot()` and
+`execution.selection().assignments()`. The preview invocation reports `example-preview/catalog` and, when
+bound, `example-preview/policy`. Global roots continue to report bare names. Projects must match
+`[a-z0-9][a-z0-9_-]*`; pass the project and slot name to their separate builder methods.
+
+## Check parameter compatibility
+
+A parameterized variant in the active-slot response supplies both `latest_algorithm_parameter` and
+`absolute_s3_algorithm_parameter_path`. A parameterless variant omits both. Shared algorithms use the global
+`/algorithms/{name}/{version}` service paths in either namespace.
+
+The Java reader accepts a complete archive from a pre-catalogue EMS on both the latest-parameter and
+by-ID endpoints. It preserves the published ID, path and `training_cutoff_time` and treats the archive as
+a snapshot when the response omits all three revision fields (`artifact_type`, `base_training_cutoff_time`,
+`parameter_revisions`). A missing cutoff or incomplete revision metadata fails preparation.
+To enable patch chains or bounded revision queries, use an EMS that implements the 15.2.0 revision catalogue.
+Check support for the project slot endpoint separately when enabling `.project(...)`.
 
 ## Declare root slots
 
-The application declares its globally named root slots, accepted algorithm contracts, and touchpoints directly on the
+The application declares its root slots, accepted algorithm contracts, and touchpoints directly on the
 runtime. Each root slot carries one complete, fully resolved Guava `TypeToken`, such as
 `new TypeToken<Ranker<PdpShared, Article>>() {}`. The runtime validates the algorithm interface and every nested type
 argument as one contract. Startup or refresh rejects an EMS candidate whose loaded root does not satisfy it.
@@ -103,9 +143,10 @@ The algorithm is never returned as a caller-owned handle. The application publis
 `AlgorithmSelection` supplies the root slot, variant assignments, and algorithm identity.
 Invocation uses immutable in-memory snapshots, so this path does not call EMS or artifact storage.
 
-The general `TopKRequest` overload returns `TopKResponse` for both `TopK` and `ThemedTopK` touchpoints. Applications can
-pattern-match that response, or call `invokeThemedTopK(...)` for a statically typed `ThemedTopKResponse`; the latter
-rejects a plain `TopK` touchpoint.
+The general `TopKRequest` overload returns `TopKResponse` for `TopK`, `ThemedTopK`, `Search` and `InteractiveSearch` touchpoints.
+Use `invokeThemedTopK(...)`, `invokeSearch(...)` or `invokeInteractiveSearch(...)` for a statically typed response.
+Grouped `MultiThemedTopK` slots have a separate response and invocation method. See
+[Invoke a grouped TopK slot](../application-integration/index.md#invoke-a-grouped-topk-slot).
 
 ## Monitor the active generation
 

@@ -58,7 +58,7 @@ class ServeApplicationMetadataTest {
                 JsonNode parameters = metadata.get("parameters");
                 assertEquals(PARAMETER_ID, parameters.get("parameter_id").asText());
                 assertEquals(RAN_AT.toString(), parameters.get("ran_at").asText());
-                assertEquals(LAST_TEST_TIME.toString(), parameters.get("last_test_time").asText());
+                assertEquals(LAST_TEST_TIME.toString(), parameters.get("training_cutoff_time").asText());
 
                 JsonNode runtimeNode = metadata.get("runtimes").get(0);
                 assertEquals(

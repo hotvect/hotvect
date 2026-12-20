@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.hotvect.onlineutils.experimentmanagement.generated.SlotActiveInfo;
+import com.hotvect.onlineutils.experimentmanagement.models.AlgorithmMetadata;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -14,13 +15,18 @@ import java.nio.file.StandardCopyOption;
 import java.time.Instant;
 import java.util.Collections;
 import java.util.Map;
+import java.util.List;
+import com.hotvect.onlineutils.experimentmanagement.models.ParameterRevision;
 import java.util.Objects;
 import java.util.TreeMap;
 
 /** Strict, immutable active-slot state document consumed by offline EMS prediction. */
 public record EmsStateSnapshotDocument(
         @JsonProperty(value = "slots", required = true) Map<String, SlotActiveInfo> slots,
-        @JsonProperty("provenance") CaptureProvenance provenance) {
+        @JsonProperty(value = "algorithms", required = true) Map<String, AlgorithmMetadata> algorithms,
+        @JsonProperty("parameter_revisions") Map<String, List<ParameterRevision>> parameterRevisions,
+        @JsonProperty("provenance") CaptureProvenance provenance,
+        @JsonProperty("parameter_overrides") java.util.Set<String> parameterOverrides) {
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper()
             .registerModule(new JavaTimeModule())
             .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
@@ -30,6 +36,15 @@ public record EmsStateSnapshotDocument(
 
     public EmsStateSnapshotDocument {
         slots = immutableSlots(slots);
+        parameterOverrides = parameterOverrides == null ? java.util.Set.of() : java.util.Set.copyOf(parameterOverrides);
+        parameterRevisions = parameterRevisions == null ? Map.of() : parameterRevisions.entrySet().stream()
+                .collect(java.util.stream.Collectors.toUnmodifiableMap(Map.Entry::getKey, entry -> List.copyOf(entry.getValue())));
+        algorithms = Map.copyOf(Objects.requireNonNull(algorithms, "algorithms must not be null"));
+        algorithms.forEach((id, metadata) -> {
+            if (!id.equals(metadata.algorithmId().value())) {
+                throw new IllegalArgumentException("EMS snapshot algorithm identity mismatch: " + id);
+            }
+        });
         if (provenance != null && !provenance.slotCapturedAt().keySet().equals(slots.keySet())) {
             throw new IllegalArgumentException(
                     "EMS snapshot provenance timestamps must identify exactly the captured slots");
@@ -81,7 +96,6 @@ public record EmsStateSnapshotDocument(
 
     /** Provenance recorded only for snapshots captured from live EMS. */
     public record CaptureProvenance(
-            @JsonProperty(value = "schema_version", required = true) int schemaVersion,
             @JsonProperty(value = "source_uri", required = true) String sourceUri,
             @JsonProperty(value = "requested_root_slot", required = true) String requestedRootSlot,
             @JsonProperty(value = "capture_started_at", required = true) Instant captureStartedAt,
@@ -89,9 +103,6 @@ public record EmsStateSnapshotDocument(
             @JsonProperty(value = "slot_captured_at", required = true) Map<String, Instant> slotCapturedAt,
             @JsonProperty(value = "read_consistency", required = true) String readConsistency) {
         public CaptureProvenance {
-            if (schemaVersion != 1) {
-                throw new IllegalArgumentException("Unsupported EMS snapshot provenance schema version: " + schemaVersion);
-            }
             sourceUri = requireNonBlank(sourceUri, "sourceUri");
             requestedRootSlot = requireNonBlank(requestedRootSlot, "requestedRootSlot");
             captureStartedAt = Objects.requireNonNull(captureStartedAt, "captureStartedAt must not be null");

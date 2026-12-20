@@ -36,7 +36,10 @@ Choose the public contract by the decision the caller needs:
 | Scorer | Score one record; commonly used as a narrow child capability |
 | Bulk scorer | Score candidates while another component owns final ordering or policy |
 | TopK | Own sourcing and selecting up to `k` actions |
-| ThemedTopK | Return TopK decisions plus an action-list ID and string list metadata |
+| ThemedTopK | Select one list of actions with an ID and structured metadata |
+| MultiThemedTopK | Select several themes in display order and the actions in each theme |
+| Search | Select actions for a query and report the eligible count and ordered filters |
+| InteractiveSearch | Return search results and propose complete next requests asynchronously |
 
 State generation is a separate offline lifecycle role declared with a state-generator factory. The legacy `State`
 marker interface is deprecated for removal and should not be chosen as a new public decision shape.
@@ -64,13 +67,18 @@ Vowpal Wabbit support was removed in Hotvect 10 and is not a current backend.
 
 An API shape does not imply that every Hotvect command or local server dispatches it directly.
 
-| Shape | Offline `predict` and performance test | Local `hv algorithm serve` | Typical role |
+| Shape | Offline `predict` | Offline `performance-test` | Local `hv algorithm serve` |
 | --- | --- | --- | --- |
-| Ranker | Supported | Supported | Public ordering decision |
-| Bulk scorer | Supported | Not dispatched | Batch-aligned candidate scores |
-| TopK | Supported | Supported | Retrieval and selection |
-| ThemedTopK | Supported through TopK dispatch | Supported through TopK dispatch | Selection with list identity and metadata |
-| Scorer | Not dispatched directly | Not dispatched | Narrow child capability or custom host integration |
+| Ranker | Yes | Yes | Yes |
+| Bulk scorer | Ranked by the greedy adapter | Yes | Unsupported root |
+| TopK, ThemedTopK, Search | Yes | Yes | Yes |
+| InteractiveSearch | Waits for suggestions | Times the initial response | Yes |
+| MultiThemedTopK | Writes results by theme | Unsupported root | Yes |
+| Scorer | Unsupported root | Unsupported root | Unsupported root |
+
+For example, a discovery algorithm returning several carousels can use `predict` or the browser to check theme
+and item order. The performance runner dispatches only rankers, bulk scorers and the `TopK` interface.
+See [Ranking and prediction contracts](../../reference/ranking-and-prediction-contracts/index.md) for each output format.
 
 The current `audit` path targets a configured ranking transformer rather than dispatching the public shape; it rejects
 ranking vectorizers. Training and backtesting follow the effective algorithm definition and can prepare child

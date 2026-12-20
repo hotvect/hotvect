@@ -1,0 +1,7 @@
+{
+  "algorithm_name": "demo-ranker-reverse",
+  "algorithm_version": "1.0.0",
+  "dependencies": {},
+  "algorithm_factory_classname": "com.hotvect.integrationtest.demoui.DemoUiRankerFactory",
+  "algorithm_parameters": {"reverse_order": true}
+}

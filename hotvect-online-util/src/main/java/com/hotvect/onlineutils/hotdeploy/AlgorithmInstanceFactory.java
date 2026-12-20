@@ -13,11 +13,15 @@ import com.hotvect.api.algodefinition.common.CompositeAlgorithmFactory;
 import com.hotvect.api.algodefinition.common.CompositeVectorizerFactory;
 import com.hotvect.api.algodefinition.common.NonCompositeAlgorithmFactory;
 import com.hotvect.api.algodefinition.common.SimpleAlgorithmFactory;
+import com.hotvect.api.algodefinition.outcome.OutcomeGeneratorContext;
+import com.hotvect.api.algodefinition.outcome.OutcomeGeneratorFactory;
 import com.hotvect.api.algodefinition.ranking.RankingTransformerFactory;
 import com.hotvect.api.algodefinition.ranking.RankingVectorizerFactory;
-import com.hotvect.api.algodefinition.state.NonCompositeStateFactory;
+import com.hotvect.api.algodefinition.state.StateFactory;
+import com.hotvect.api.algodefinition.state.ReplayableFeatureStateFactory;
 import com.hotvect.api.algodefinition.storage.LocalStateStorage;
 import com.hotvect.api.algorithms.Algorithm;
+import com.hotvect.api.algorithms.ReplayableFeatureState;
 import com.hotvect.api.execution.ExecutionContext;
 import com.hotvect.api.execution.InputSemantic;
 import com.hotvect.api.transformation.AuditableTransformer;
@@ -30,10 +34,8 @@ import com.hotvect.utils.AlgorithmDefinitionReader;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
-import java.lang.reflect.Method;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -113,7 +115,73 @@ public class AlgorithmInstanceFactory extends HotvectFactory implements AutoClos
         return AlgorithmUtils.readAlgorithmDefinitionFromClassLoader(algorithmName, classLoader, definitionReader);
     }
 
-    /** Plans reachable declarations without constructing algorithm instances. */
+    /**
+     * Creates the snapshot/patch loader for a leaf state. Reuse this loader across online updates
+     * so the previous implementation and factory have the same artifact classloader and contract.
+     * Returned state/graph handles retain the code loader independently of this factory.
+     */
+    public <V> ParameterStateLoader<V> parameterStateLoader(
+            AlgorithmDefinition definition, ExecutionContext context) {
+        requireCompatibleInputSemantic(context);
+        if (!definition.dependencyDeclarations().isEmpty()) {
+            throw new IllegalArgumentException("Parameter state loading requires a leaf state definition");
+        }
+        Object factory = instantiate(requireAlgorithmFactoryName(definition));
+        if (!(factory instanceof ReplayableFeatureStateFactory<?>)) {
+            throw new IllegalArgumentException("Snapshot/patch reconstruction requires ReplayableFeatureStateFactory: "
+                    + definition.algorithmId());
+        }
+        @SuppressWarnings("unchecked")
+        ReplayableFeatureStateFactory<V> stateFactory = (ReplayableFeatureStateFactory<V>) factory;
+        @SuppressWarnings("unchecked")
+        TypeToken<ReplayableFeatureState<V>> contract = (TypeToken<ReplayableFeatureState<V>>)
+                AlgorithmContractResolver.resolve(factory.getClass());
+        return new ParameterStateLoader<>(definition, stateFactory, contract, classLoader,
+                this::acquireClassLoaderLease, context, localStateStorage(definition));
+    }
+
+    /** Validate the declared lifecycle before any graph node is constructed. */
+    void validateStateContract(AlgorithmDefinition definition, boolean privateDependency) {
+        JsonNode raw = definition.rawAlgorithmDefinition();
+        boolean patches = raw.has("patch_generator_factory_classname")
+                || raw.path("parameter_updates").has("patch_interval");
+        if (privateDependency && patches) {
+            throw new IllegalArgumentException("Private dependency " + definition.algorithmId()
+                    + " requires complete snapshots; patch generation and patch_interval require shared scope");
+        }
+        String factoryName = definition.algorithmFactoryName();
+        if (factoryName == null) {
+            if (patches) {
+                throw new IllegalArgumentException("Patch configuration requires ReplayableFeatureStateFactory: "
+                        + definition.algorithmId());
+            }
+            return;
+        }
+        final Class<?> factoryClass;
+        try {
+            factoryClass = classLoader.loadClass(factoryName);
+        } catch (ClassNotFoundException error) {
+            throw new MalformedAlgorithmException(error);
+        }
+        boolean replayableFactory = ReplayableFeatureStateFactory.class.isAssignableFrom(factoryClass);
+        boolean replayableState = ReplayableFeatureState.class.isAssignableFrom(
+                AlgorithmContractResolver.resolve(factoryClass).getRawType());
+        if (privateDependency && (replayableFactory || replayableState)) {
+            throw new IllegalArgumentException("Private dependency " + definition.algorithmId()
+                    + " cannot use ReplayableFeatureState or ReplayableFeatureStateFactory; use shared scope"
+                    + " or an ordinary StateFactory with complete snapshots");
+        }
+        if ((patches || replayableState) && !replayableFactory) {
+            throw new IllegalArgumentException("Replayable state and patch configuration require ReplayableFeatureStateFactory: "
+                    + definition.algorithmId());
+        }
+        if (replayableFactory && !raw.path("parameter_updates").has("patch_interval")) {
+            throw new IllegalArgumentException("ReplayableFeatureStateFactory requires parameter_updates.patch_interval: "
+                    + definition.algorithmId());
+        }
+    }
+
+    /** Plans declarations reachable through private nodes without entering shared subgraphs. */
     public AlgorithmGraphInspection inspectGraph(
             AlgorithmDefinition algorithmDefinition,
             AlgorithmDependencies dependencyOverrides) {
@@ -127,7 +195,7 @@ public class AlgorithmInstanceFactory extends HotvectFactory implements AutoClos
     public AlgorithmGraphInspection inspectSharedDependencies(
             AlgorithmDefinition algorithmDefinition,
             AlgorithmDependencies dependencyOverrides) {
-        return AlgorithmGraphResolver.inspectSharedDependencies(
+        return AlgorithmGraphResolver.inspect(
                 localArtifactProviderCatalog(null),
                 algorithmDefinition,
                 dependencyOverrides);
@@ -219,6 +287,33 @@ public class AlgorithmInstanceFactory extends HotvectFactory implements AutoClos
         Objects.requireNonNull(algorithmDefinition, "algorithmDefinition must not be null");
         Objects.requireNonNull(executionContext, "executionContext must not be null");
         AlgorithmParameterMetadata parameterMetadata = parameterMetadata(algorithmDefinition, parameterFile);
+        String outcomeFactoryName = algorithmDefinition.outcomeGeneratorFactoryName();
+        if (outcomeFactoryName != null) {
+            Object factory = instantiate(outcomeFactoryName);
+            if (!(factory instanceof OutcomeGeneratorFactory<?, ?> outcomeFactory)) {
+                throw new MalformedAlgorithmException(
+                        "Specified outcome_generator_factory_classname " + outcomeFactoryName
+                                + " does not implement " + OutcomeGeneratorFactory.class.getCanonicalName());
+            }
+            try {
+                TypeToken<? extends Algorithm> algorithmType =
+                        AlgorithmContractResolver.resolve(factory.getClass());
+                OutcomeGeneratorContext generatorContext = new OutcomeGeneratorContext(
+                        algorithmDefinition.algorithmId(),
+                        algorithmDefinition.outcomeGeneratorParameters(),
+                        executionContext,
+                        localStateStorage(algorithmDefinition),
+                        dependenciesForFactory(dependencies, applicationBindings),
+                        classLoader);
+                ALGO algorithm = (ALGO) outcomeFactory.create(generatorContext);
+                return instance(algorithmDefinition, parameterMetadata, algorithm, algorithmType);
+            } catch (MalformedAlgorithmException error) {
+                throw error;
+            } catch (Exception error) {
+                throw new MalformedAlgorithmException(error);
+            }
+        }
+
         Object algorithmFactory = instantiate(requireAlgorithmFactoryName(algorithmDefinition));
 
         try {
@@ -256,8 +351,6 @@ public class AlgorithmInstanceFactory extends HotvectFactory implements AutoClos
                                 algorithmDefinition.algorithmParameter(),
                                 parameters,
                                 dependenciesForFactory(
-                                        compositeFactory,
-                                        CompositeAlgorithmFactory.class,
                                         dependencies,
                                         applicationBindings)));
                 return instance(
@@ -277,11 +370,12 @@ public class AlgorithmInstanceFactory extends HotvectFactory implements AutoClos
                         algorithm,
                         algorithmType);
             }
-            if (algorithmFactory instanceof NonCompositeStateFactory<?> stateFactory) {
+            if (algorithmFactory instanceof StateFactory<?> stateFactory) {
                 ALGO algorithm = withParameters(
                         algorithmDefinition,
                         parameterFile,
                         parameters -> (ALGO) stateFactory.create(
+                                parameterMetadata,
                                 executionContext,
                                 localStateStorage(algorithmDefinition),
                                 parameters,
@@ -291,6 +385,18 @@ public class AlgorithmInstanceFactory extends HotvectFactory implements AutoClos
                         parameterMetadata,
                         algorithm,
                         algorithmType);
+            }
+            if (algorithmFactory instanceof ReplayableFeatureStateFactory<?> stateFactory) {
+                ALGO algorithm = withParameters(
+                        algorithmDefinition,
+                        parameterFile,
+                        parameters -> (ALGO) new PinnedFeatureState<>(stateFactory.create(
+                                parameterMetadata,
+                                executionContext,
+                                localStateStorage(algorithmDefinition),
+                                parameters,
+                                algorithmDefinition.algorithmParameter())));
+                return instance(algorithmDefinition, parameterMetadata, algorithm, algorithmType);
             }
         } catch (MalformedAlgorithmException error) {
             throw error;
@@ -305,7 +411,8 @@ public class AlgorithmInstanceFactory extends HotvectFactory implements AutoClos
                                 NonCompositeAlgorithmFactory.class.getCanonicalName(),
                                 CompositeAlgorithmFactory.class.getCanonicalName(),
                                 SimpleAlgorithmFactory.class.getCanonicalName(),
-                                NonCompositeStateFactory.class.getCanonicalName()));
+                                StateFactory.class.getCanonicalName(),
+                                ReplayableFeatureStateFactory.class.getCanonicalName()));
     }
 
     /** Derives the validated parameter identity without constructing the algorithm implementation. */
@@ -338,6 +445,8 @@ public class AlgorithmInstanceFactory extends HotvectFactory implements AutoClos
                             localArtifactProviderCatalog(parameterFile),
                             algorithmDefinition,
                             dependencyOverrides,
+                            AlgorithmGraphDependencies.empty(),
+                            null,
                             executionContext);
             ownership = resolved.ownership();
             if (classLoaderLease != null) {
@@ -346,6 +455,37 @@ public class AlgorithmInstanceFactory extends HotvectFactory implements AutoClos
             }
             ownedFeatureExtractions.add(ownership);
             return resolved.dependency();
+        } catch (RuntimeException | Error failure) {
+            closeAfterFailure(ownership, failure);
+            closeAfterFailure(classLoaderLease, failure);
+            throw failure;
+        }
+    }
+
+    /** Resolves encoding features against the same exact slot/shared catalog as a full graph. */
+    public <DEPENDENCY> PreparedFeatureExtraction<DEPENDENCY> loadFeatureExtractionFromArtifactSet(
+            AlgorithmDefinition definition,
+            File parameterFile,
+            AlgorithmDependencies hostBindings,
+            AlgorithmGraphDependencies slotBindings,
+            String rootProviderIdentity,
+            Map<AlgorithmId, AlgorithmArtifactProvider> sharedProviders,
+            SharedNodeInterner sharedNodeInterner,
+            ExecutionContext executionContext) {
+        requireCompatibleInputSemantic(executionContext);
+        RetainedResource.Lease classLoaderLease = acquireClassLoaderLease();
+        RuntimeGraphOwnership ownership = null;
+        try {
+            AlgorithmGraphResolver.ResolvedFeatureExtraction<DEPENDENCY> resolved =
+                    AlgorithmGraphResolver.resolveFeatureExtraction(
+                            artifactSetProviderCatalog(rootProviderIdentity, parameterFile, sharedProviders),
+                            definition, hostBindings, slotBindings, sharedNodeInterner, executionContext);
+            ownership = resolved.ownership();
+            if (classLoaderLease != null) {
+                ownership.addOwnedResource(classLoaderLease);
+                classLoaderLease = null;
+            }
+            return new PreparedFeatureExtraction<>(resolved.dependency(), classLoader, ownership);
         } catch (RuntimeException | Error failure) {
             closeAfterFailure(ownership, failure);
             closeAfterFailure(classLoaderLease, failure);
@@ -526,8 +666,6 @@ public class AlgorithmInstanceFactory extends HotvectFactory implements AutoClos
                     hyperparameter,
                     parameters,
                     dependenciesForFactory(
-                            factory,
-                            CompositeTransformerFactory.class,
                             dependencies,
                             applicationBindings));
         }
@@ -537,8 +675,6 @@ public class AlgorithmInstanceFactory extends HotvectFactory implements AutoClos
                     hyperparameter,
                     parameters,
                     dependenciesForFactory(
-                            factory,
-                            CompositeVectorizerFactory.class,
                             dependencies,
                             applicationBindings));
         }
@@ -552,25 +688,10 @@ public class AlgorithmInstanceFactory extends HotvectFactory implements AutoClos
                 "Unknown dependency factory class type: " + dependencyFactory.getClass().getCanonicalName());
     }
 
-    /**
-     * Preserves the application-binding contract of published singleton factories. Those factories
-     * received application bindings independently of their packaged dependency declarations. New
-     * factories receive only the dependencies declared for their graph node.
-     */
+    /** Host services are injectable alongside packaged dependencies in every composite factory. */
     private static AlgorithmDependencies dependenciesForFactory(
-            Object factory,
-            Class<?> compatibilityBridge,
             AlgorithmDependencies declaredDependencies,
             AlgorithmDependencies applicationBindings) {
-        Method dependencyMethod = Arrays.stream(factory.getClass().getMethods())
-                .filter(method -> method.getName().equals("create"))
-                .filter(method -> Arrays.asList(method.getParameterTypes()).contains(AlgorithmDependencies.class))
-                .findFirst()
-                .orElseThrow();
-        if (!dependencyMethod.getDeclaringClass().equals(compatibilityBridge)) {
-            return declaredDependencies;
-        }
-
         TreeMap<String, AlgorithmInstance<?>> merged = new TreeMap<>(applicationBindings.asMap());
         declaredDependencies.asMap().forEach((name, algorithm) -> {
             AlgorithmInstance<?> previous = merged.put(name, algorithm);
@@ -672,7 +793,8 @@ public class AlgorithmInstanceFactory extends HotvectFactory implements AutoClos
             @Override
             public AlgorithmGraphResolver.Provider sharedProvider(
                     com.hotvect.api.algodefinition.AlgorithmDependencyDeclaration.Shared declaration) {
-                return provider;
+                throw new IllegalArgumentException("Shared dependency requires an explicit independent artifact binding: "
+                        + declaration.algorithmId());
             }
         };
     }

@@ -9,6 +9,7 @@ import com.hotvect.api.algorithms.BulkScorer;
 import com.hotvect.api.data.AvailableAction;
 import com.hotvect.core.transform.ranking.PreparedBatchStream;
 import com.hotvect.core.transform.ranking.StreamingRankingTransformer;
+import com.hotvect.onlineutils.concurrency.JoinedTasks;
 import com.hotvect.onlineutils.nativelibraries.catboost.HotvectCatBoostModel;
 
 import java.util.ArrayList;
@@ -29,6 +30,9 @@ import static com.hotvect.utils.AdditionalProperties.mergeAdditionalProperties;
  *
  * <p>Batching is lazy: batches are formed as the stream is consumed, so scoring can begin on early
  * batches while later batches are still being transformed.</p>
+ *
+ * <p>Uses the shared {@link StreamingRankingTransformer} batch-stream contract and
+ * {@link JoinedTasks} execution. All batch work finishes before scoring returns or throws.</p>
  */
 public class CatBoostStreamingBulkScorer<SHARED, ACTION> implements BulkScorer<SHARED, ACTION> {
     private final StreamingRankingTransformer<SHARED, ACTION> transformer;
@@ -89,12 +93,8 @@ public class CatBoostStreamingBulkScorer<SHARED, ACTION> implements BulkScorer<S
         }
 
         PreparedBatchStream<ACTION> prepared = transformer.prepareBatchStream(rankingRequest);
-        List<ScoringDecision<ACTION>> decisions = (parallelBatchScoring
-                ? prepared.batchStream().parallel()
-                : prepared.batchStream().sequential())
-                .map(transformedActionScorer::scoreTransformed)
-                .flatMap(List::stream)
-                .toList();
+        List<ScoringDecision<ACTION>> decisions = JoinedTasks.flatMap(
+                prepared.batchStream(), parallelBatchScoring, transformedActionScorer::scoreTransformed);
         decisions = mergeRequestAdditionalProperties(decisions, rankingRequest.actions());
         FeatureStoreResponseContainer container = featureStoreResponseContainerProvider.apply(prepared.featureStoreResponses());
         return BulkScoreResponse.of(decisions, container);

@@ -44,7 +44,7 @@ Treat dependency ownership as part of the artifact contract.
 | Runtime | `hotvect-api`, online/offline utility classes, shared infrastructure, and native libraries supplied by the application or runner |
 | Algorithm JAR | Feature code, factories, the embedded algorithm definition, `hotvect-core`, and backend modules the algorithm directly uses |
 
-The algorithm JAR should normally include modules such as `hotvect-core`, `hotvect-catboost`, `hotvect-tensorflow`, or
+The algorithm JAR should normally include modules such as `hotvect-core`, `hotvect-catboost`, `hotvect-onnx`, `hotvect-tensorflow`, or
 the Java `hotvect-python` module when its code references them. Keep `hotvect-api` on the runtime side.
 
 The native CatBoost library and `com.hotvect:hotvect-catboost` are different layers. A runtime-provided native library

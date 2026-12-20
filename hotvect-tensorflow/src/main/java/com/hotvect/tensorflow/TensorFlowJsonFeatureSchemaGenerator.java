@@ -19,7 +19,7 @@ import static com.google.common.base.Preconditions.checkArgument;
  * {
  *   "features": [
  *     { "name": "candidate_price", "dtype": "float32", "shape": [] },
- *     { "name": "all_contact_action_type_categorical_sequence", "dtype": "int64", "shape": [50] }
+ *     { "name": "feature_categorical_sequence_01", "dtype": "int64", "shape": [50] }
  *   ]
  * }
  * </pre>

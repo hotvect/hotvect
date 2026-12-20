@@ -8,14 +8,18 @@ import com.hotvect.serve.ServeApplication;
 import com.hotvect.serve.ContractViolationException;
 import com.hotvect.serve.JsonFieldSupport;
 
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 
 final class DemoComparisonService {
     private static final ObjectMapper OM = new ObjectMapper();
@@ -53,6 +57,49 @@ final class DemoComparisonService {
             ObjectNode exampleNode,
             ExamplesRepository.ExampleRecord exampleRecord,
             List<String> requestedViewIds) throws Exception {
+        return compare(exampleNode, exampleRecord, requestedViewIds, Map.of());
+    }
+
+    /** Compares the views and waits for every pending suggestion, set on its run as {@code suggestions}. */
+    ObjectNode compare(
+            ObjectNode exampleNode,
+            ExamplesRepository.ExampleRecord exampleRecord,
+            List<String> requestedViewIds,
+            Map<String, List<String>> viewControls) throws Exception {
+        Comparison comparison = compareDeferred(exampleNode, exampleRecord, requestedViewIds, viewControls);
+        for (JsonNode run : comparison.root().get("runs")) {
+            CompletableFuture<ObjectNode> pending =
+                    comparison.suggestionsByViewId().get(run.path("view_id").asText());
+            if (pending != null) {
+                ObjectNode suggestions = OfflineExampleExecutor.awaitSuggestions(pending);
+                ((ObjectNode) run).remove("suggestions_pending");
+                ((ObjectNode) run).set("suggestions", suggestions.get("suggestions"));
+                if (suggestions.has("filters")) ((ObjectNode) run).set("filters", suggestions.get("filters"));
+                ((ObjectNode) run).set("suggestion_additional_properties", suggestions.get("additional_properties"));
+            }
+        }
+        if (comparison.inputChangesOrNull() != null) {
+            comparison.root().remove("input_changes_pending");
+            comparison.root().set("input_changes",
+                    OfflineExampleExecutor.awaitSuggestions(comparison.inputChangesOrNull()));
+        }
+        return comparison.root();
+    }
+
+    /**
+     * The comparison as soon as every view has its results. Runs whose suggestions are still in progress have
+     * {@code suggestions_pending: true}; their {@code {"suggestions", "additional_properties"}} complete in
+     * {@code suggestionsByViewId}. Edited indexed examples also compute input-rank changes asynchronously so the
+     * streamed result does not wait for a second execution of the original example.
+     */
+    record Comparison(ObjectNode root, Map<String, CompletableFuture<ObjectNode>> suggestionsByViewId,
+            String inputChangesViewId, CompletableFuture<ObjectNode> inputChangesOrNull) {}
+
+    Comparison compareDeferred(
+            ObjectNode exampleNode,
+            ExamplesRepository.ExampleRecord exampleRecord,
+            List<String> requestedViewIds,
+            Map<String, List<String>> viewControls) throws Exception {
         String expectedExampleId = JsonFieldSupport.nonEmptyStringField(exampleNode, "example_id").orElse(null);
 
         List<ViewDefinition> algorithmViews = algorithmViews();
@@ -68,28 +115,141 @@ final class DemoComparisonService {
             viewsById.put(algorithmView.viewId(), algorithmView);
         }
 
+        Map<String, ObjectNode> viewInputs = new HashMap<>();
+        for (var entry : viewControls.entrySet()) {
+            ViewDefinition view = viewsById.get(entry.getKey());
+            if (view == null || !selectedViewIds.contains(entry.getKey()) || !"algorithm".equals(view.kind())) {
+                throw new ContractViolationException(
+                        "view_controls must name a selected algorithm view", entry.getKey());
+            }
+            DemoWorkflow workflow = DemoWorkflow.of(app.selectRuntime(view.selectionAlgorithmRuntimeIdOrNull()));
+            ObjectNode edited = (ObjectNode) RequestControls.edit(
+                    exampleNode, workflow.filterControls(), entry.getValue()).get("example_json");
+            JsonInStringSupport.collapseVirtualJsonFields(edited);
+            viewInputs.put(entry.getKey(), edited);
+        }
+
         ObjectNode root = OM.createObjectNode();
         if (exampleRecord != null) {
-            root.put("example_index", exampleRecord.id());
+            root.put("example_index", exampleRecord.exampleIndex());
             root.put("example_source", exampleRecord.source());
         }
         root.set("views", views);
         root.set("default_view_ids", OM.valueToTree(defaultViewIds(views)));
 
         ArrayNode runs = root.putArray("runs");
+        // Recorded views execute only to validate the example; share that execution with live views.
+        Map<String, OfflineExampleExecutor.Execution> executionsByRuntime = new HashMap<>();
+        Map<String, CompletableFuture<ObjectNode>> suggestionsByViewId = new LinkedHashMap<>();
         for (String viewId : selectedViewIds) {
-            runs.add(runView(viewId, exampleNode, expectedExampleId, onlineCandidates, viewsById));
+            ObjectNode input = viewInputs.getOrDefault(viewId, exampleNode);
+            runs.add(runView(viewId, input, expectedExampleId, onlineCandidates, viewsById,
+                    executionsByRuntime, input == exampleNode, suggestionsByViewId));
         }
         root.set("response", outputResponseFromRuns(runs, exampleNode));
-        return root;
+        String inputChangesViewId = null;
+        CompletableFuture<ObjectNode> inputChanges = null;
+        if (exampleRecord != null) {
+            ObjectNode original = ExamplesRepository.parseExampleObjectOrThrow(
+                    exampleRecord.source(), exampleRecord.rawJson());
+            ObjectNode algorithmRun = null;
+            for (JsonNode run : runs) {
+                if (run instanceof ObjectNode runObject
+                        && "algorithm".equals(JsonFieldSupport.textOrNull(runObject.get("kind")))) {
+                    algorithmRun = runObject;
+                    break;
+                }
+            }
+            if (algorithmRun != null) {
+                ObjectNode input = viewInputs.getOrDefault(algorithmRun.path("view_id").asText(), exampleNode);
+                if (!original.equals(input)) {
+                    String runtimeId = JsonFieldSupport.textOrNull(algorithmRun.get("algorithm_runtime_id"));
+                    String originalExampleId =
+                            JsonFieldSupport.nonEmptyStringField(original, "example_id").orElse(null);
+                    ObjectNode originalSnapshot = original.deepCopy();
+                    ObjectNode editedRunSnapshot = algorithmRun.deepCopy();
+                    inputChangesViewId = algorithmRun.path("view_id").asText();
+                    inputChanges = CompletableFuture.supplyAsync(() -> {
+                        try {
+                            ObjectNode originalRun = offlineExamples.execute(
+                                    originalSnapshot, originalExampleId, runtimeId).response();
+                            return inputChanges(originalRun, editedRunSnapshot);
+                        } catch (Exception failure) {
+                            throw new CompletionException(failure);
+                        }
+                    });
+                    root.put("input_changes_pending", true);
+                }
+            }
+        }
+        return new Comparison(root, suggestionsByViewId, inputChangesViewId, inputChanges);
+    }
+
+    private static ObjectNode inputChanges(ObjectNode originalRun, ObjectNode editedRun) {
+        Map<String, JsonNode> originalById = decisionsById(originalRun);
+        Map<String, JsonNode> editedById = decisionsById(editedRun);
+        Set<String> actionIds = new LinkedHashSet<>(originalById.keySet());
+        actionIds.addAll(editedById.keySet());
+
+        ObjectNode result = OM.createObjectNode();
+        result.put("algorithm_runtime_id", JsonFieldSupport.textOrNull(editedRun.get("algorithm_runtime_id")));
+        ArrayNode changes = result.putArray("changes");
+        for (String actionId : actionIds) {
+            JsonNode before = originalById.get(actionId);
+            JsonNode after = editedById.get(actionId);
+            Integer previousRank = rankOrNull(before);
+            Integer rank = rankOrNull(after);
+            ObjectNode change = changes.addObject();
+            change.put("action_id", actionId);
+            if (previousRank == null) change.putNull("previous_rank"); else change.put("previous_rank", previousRank);
+            if (rank == null) change.putNull("rank"); else change.put("rank", rank);
+            if (previousRank == null) {
+                change.put("movement", "new");
+            } else if (rank == null) {
+                change.put("movement", "removed");
+            } else if (previousRank > rank) {
+                change.put("movement", "up");
+            } else if (previousRank < rank) {
+                change.put("movement", "down");
+            } else {
+                change.put("movement", "same");
+            }
+            putScoreOrNull(change, "previous_score", before);
+            putScoreOrNull(change, "score", after);
+        }
+        return result;
+    }
+
+    private static Map<String, JsonNode> decisionsById(ObjectNode run) {
+        Map<String, JsonNode> result = new LinkedHashMap<>();
+        JsonNode decisions = run.get("decisions");
+        if (decisions instanceof ArrayNode array) {
+            for (JsonNode decision : array) {
+                String actionId = JsonFieldSupport.textOrNull(decision.get("action_id"));
+                if (actionId != null) result.put(actionId, decision);
+            }
+        }
+        return result;
+    }
+
+    private static Integer rankOrNull(JsonNode decision) {
+        return decision != null && decision.has("rank") && decision.get("rank").canConvertToInt()
+                ? decision.get("rank").intValue()
+                : null;
+    }
+
+    private static void putScoreOrNull(ObjectNode target, String field, JsonNode decision) {
+        JsonNode score = decision == null ? null : decision.get("score");
+        if (score != null && score.isNumber()) target.set(field, score); else target.putNull(field);
     }
 
     ObjectNode projectResponse(ObjectNode exampleNode, String algorithmRuntimeIdOrNull) throws Exception {
         String expectedExampleId = JsonFieldSupport.nonEmptyStringField(exampleNode, "example_id").orElse(null);
-        ObjectNode run = offlineExamples.runExample(
+        // The projection carries no suggestions, so it does not wait for them.
+        ObjectNode run = offlineExamples.execute(
                 exampleNode,
                 expectedExampleId,
-                algorithmRuntimeIdOrNull);
+                algorithmRuntimeIdOrNull).response();
         fillDecisionMetadataFallbacks(run);
         return demoResponseFromRun(run, exampleNode);
     }
@@ -148,10 +308,21 @@ final class DemoComparisonService {
         List<ViewDefinition> views = new ArrayList<>();
         JsonNode runtimes = metadata.get("runtimes");
         if (runtimes instanceof ArrayNode runtimeArray && !runtimeArray.isEmpty()) {
+            Map<String, Integer> titleCounts = new HashMap<>();
+            List<String> labels = new ArrayList<>();
             for (JsonNode runtimeNode : runtimeArray) {
                 ViewDefinition view = algorithmView(runtimeNode, JsonFieldSupport.textOrNull(runtimeNode.get("algorithm_runtime_id")));
                 if (view != null) {
                     views.add(view);
+                    labels.add(runtimeLabel(runtimeNode));
+                    titleCounts.merge(view.title(), 1, Integer::sum);
+                }
+            }
+            // Runtimes that differ only below the root (e.g. slot bindings) need a distinguishing label.
+            for (int index = 0; index < views.size(); index++) {
+                ViewDefinition view = views.get(index);
+                if (titleCounts.get(view.title()) > 1) {
+                    views.set(index, view.withTitle(labels.get(index) + " · " + view.title()));
                 }
             }
             return List.copyOf(views);
@@ -173,14 +344,24 @@ final class DemoComparisonService {
         JsonNode parametersNode = node.get("parameters");
         String algorithmName = JsonFieldSupport.textOrNull(algorithmNode == null ? null : algorithmNode.get("name"));
         String algorithmVersion = JsonFieldSupport.textOrNull(algorithmNode == null ? null : algorithmNode.get("version"));
+        String hyperparameterId = JsonFieldSupport.textOrNull(algorithmNode == null ? null : algorithmNode.get("hyperparameter_id"));
         String parameterId = JsonFieldSupport.textOrNull(parametersNode == null ? null : parametersNode.get("parameter_id"));
-        String title = algorithmRuntimeTitle(viewId, algorithmName, algorithmVersion, parameterId);
+        String title = algorithmRuntimeTitle(viewId, hyperparameterId, parameterId);
         return new ViewDefinition(viewId, "algorithm", title, selectionAlgorithmRuntimeIdOrNull, viewId, algorithmName, algorithmVersion, parameterId);
     }
 
-    private static String algorithmRuntimeTitle(String viewId, String algorithmName, String algorithmVersion, String parameterId) {
-        if (algorithmName != null && algorithmVersion != null && parameterId != null) {
-            return algorithmName + "@" + algorithmVersion + " / " + parameterId;
+    private static String runtimeLabel(JsonNode runtimeNode) {
+        String compositionPath = JsonFieldSupport.textOrNull(runtimeNode.get("composition_path"));
+        if (compositionPath == null) {
+            return JsonFieldSupport.textOrNull(runtimeNode.get("algorithm_runtime_id"));
+        }
+        String fileName = Path.of(compositionPath).getFileName().toString();
+        return fileName.endsWith(".json") ? fileName.substring(0, fileName.length() - ".json".length()) : fileName;
+    }
+
+    private static String algorithmRuntimeTitle(String viewId, String hyperparameterId, String parameterId) {
+        if (hyperparameterId != null && parameterId != null) {
+            return hyperparameterId + " / " + parameterId;
         }
         return viewId;
     }
@@ -222,7 +403,10 @@ final class DemoComparisonService {
             ObjectNode exampleNode,
             String expectedExampleId,
             List<OnlineCandidate> onlineCandidates,
-            Map<String, ViewDefinition> viewsById) throws Exception {
+            Map<String, ViewDefinition> viewsById,
+            Map<String, OfflineExampleExecutor.Execution> executionsByRuntime,
+            boolean sharedInput,
+            Map<String, CompletableFuture<ObjectNode>> suggestionsByViewId) throws Exception {
         if (viewId == null || viewId.isBlank()) {
             throw new ContractViolationException("view_id must not be blank", null);
         }
@@ -230,17 +414,20 @@ final class DemoComparisonService {
         if (view == null) {
             throw new ContractViolationException("Unknown view_id", viewId);
         }
+        String runtimeId = view.selectionAlgorithmRuntimeIdOrNull();
+        OfflineExampleExecutor.Execution execution = sharedInput ? executionsByRuntime.get(runtimeId) : null;
+        if (execution == null) {
+            execution = offlineExamples.execute(exampleNode, expectedExampleId, runtimeId);
+            if (sharedInput) executionsByRuntime.put(runtimeId, execution);
+        }
         if ("online".equals(view.kind())) {
-            offlineExamples.runExample(
-                    exampleNode,
-                    expectedExampleId,
-                    view.selectionAlgorithmRuntimeIdOrNull());
             return onlineRun(view, onlineCandidates);
         }
-        ObjectNode response = offlineExamples.runExample(
-                exampleNode,
-                expectedExampleId,
-                view.selectionAlgorithmRuntimeIdOrNull());
+        ObjectNode response = execution.response();
+        if (execution.suggestionsOrNull() != null) {
+            response.put("suggestions_pending", true);
+            suggestionsByViewId.put(view.viewId(), execution.suggestionsOrNull());
+        }
         fillDecisionMetadataFallbacks(response);
         response.put("view_id", view.viewId());
         response.put("kind", "algorithm");
@@ -383,6 +570,9 @@ final class DemoComparisonService {
                 if (actionId != null) {
                     ObjectNode candidate = processed.addObject();
                     candidate.put("id", actionId);
+                    if (decision.has("metadata")) {
+                        candidate.set("extra_data", decision.get("metadata").deepCopy());
+                    }
                 }
             }
         }
@@ -390,11 +580,12 @@ final class DemoComparisonService {
     }
 
     static JsonNode responseExtraDataFromRun(ObjectNode run) {
-        JsonNode actionListMetadata = run.get("action_list_metadata");
-        if (actionListMetadata == null || actionListMetadata.isNull()) {
-            return OM.createObjectNode();
-        }
-        return actionListMetadata.deepCopy();
+        String extraDataField = switch (run.path("type").asText()) {
+            case "themed_topk" -> "action_list_metadata";
+            case "search", "interactive_search" -> "metadata";
+            default -> null;
+        };
+        return extraDataField == null ? OM.createObjectNode() : run.get(extraDataField).deepCopy();
     }
 
     static List<String> onlineViewIds(List<OnlineCandidate> onlineCandidates) {
@@ -624,6 +815,11 @@ final class DemoComparisonService {
             String algorithmVersion,
             String parameterId
     ) {
+        ViewDefinition withTitle(String newTitle) {
+            return new ViewDefinition(viewId, kind, newTitle, selectionAlgorithmRuntimeIdOrNull,
+                    algorithmRuntimeId, algorithmName, algorithmVersion, parameterId);
+        }
+
         ObjectNode toJson() {
             ObjectNode view = viewNode(viewId, kind, title);
             JsonFieldSupport.putStringOrNull(view, "algorithm_runtime_id", algorithmRuntimeId);

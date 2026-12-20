@@ -2,11 +2,13 @@ package com.hotvect.core.util;
 
 import com.hotvect.utils.FuzzyMatch;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.stream.Stream;
@@ -46,5 +48,29 @@ public class FuzzyMatchTest {
     public void testGetClosestCandidates(String query, List<String> expected) {
         List<String> actual = fuzzyMatch.getClosestCandidates(query);
         assertEquals(expected, actual);
+    }
+
+    @Test
+    public void preservesRoundingAtHalfPercentageBoundaries() {
+        String query = "a".repeat(40);
+        String scores57 = "a".repeat(23) + "b".repeat(17);
+        String scores58 = "a".repeat(22) + "c".repeat(14);
+        var matcher = new FuzzyMatch(new LinkedHashSet<>(List.of(scores57, scores58)));
+
+        assertEquals(List.of(scores58, scores57), matcher.getClosestCandidates(query));
+    }
+
+    @Test
+    public void returnsFirstTwoCandidatesWhenScoresTie() {
+        var matcher = new FuzzyMatch(new LinkedHashSet<>(List.of("pZ", "pY", "pX")));
+
+        assertEquals(List.of("pZ", "pY"), matcher.getClosestCandidates("P"));
+    }
+
+    @Test
+    public void emptyQueryScoresAllCandidatesEquallyIncludingEmptyName() {
+        var matcher = new FuzzyMatch(new LinkedHashSet<>(List.of("first", "", "third")));
+
+        assertEquals(List.of("first", ""), matcher.getClosestCandidates(""));
     }
 }

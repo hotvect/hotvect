@@ -7,8 +7,7 @@ tags: [patterns, configuration, training, overrides]
 # Algorithm override files
 
 An override is a JSON **fragment** patched onto the definition embedded in an algorithm JAR. Use one to change an
-experiment's data window, hyperparameters, dependency configuration, or execution policy without rebuilding feature
-code.
+experiment's data window, hyperparameters, or dependency configuration without rebuilding feature code.
 
 ## Override contract
 
@@ -69,13 +68,13 @@ hv algorithm train \
   --algorithm-override /path/to/override.json \
   --data-base-dir /path/to/data \
   --output-base-dir ./output \
-  --last-test-time 2000-01-08
+  --training-cutoff-time 2000-01-08T00:00:00Z
 ```
 
 ## Control the pipeline with supported mechanisms
 
-Do not set `hotvect_execution_parameters.encode.enabled` or `train.enabled`: those keys do not control v10
-pipeline execution. An algorithm trains when it declares `training_command`, and encoding runs as part of that
+Do not set `hotvect_execution_parameters.encode.enabled` or `train.enabled`: those keys do not control
+pipeline execution. An algorithm trains when it declares `training.command`, and encoding runs as part of that
 training path.
 
 | Goal | Use |

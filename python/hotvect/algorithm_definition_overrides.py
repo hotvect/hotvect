@@ -1,9 +1,13 @@
 import copy
 import json
 import re
+import warnings
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
+
+from hotvect.dto import AlgorithmDefinition
+from hotvect.source_uri import validate_definition_input_uris
 
 _PROTECTED_FIELDS = {"algorithm_name", "algorithm_version"}
 _ALGORITHM_DEFINITION_FIELDS = {
@@ -12,7 +16,11 @@ _ALGORITHM_DEFINITION_FIELDS = {
     "hyperparameter_version",
     "hotvect_version",
     "dependencies",
-    "generator_factory_classname",
+    "outcome_generator_factory_classname",
+    "outcome_generator_parameters",
+    "snapshot_generator_factory_classname",
+    "patch_generator_factory_classname",
+    "generator_runtime",
     "decoder_factory_classname",
     "transformer_factory_classname",
     "vectorizer_factory_classname",
@@ -33,17 +41,46 @@ _ALGORITHM_DEFINITION_FIELDS = {
     "test_data_prefix",
     "number_of_training_days",
     "training_lag_days",
+    "preserve_training_data_partitions",
     "training_command",
+    "training",
+    "evaluation",
     "training_container",
     "git_describe",
     "source_data",
     "state_output_filename",
+    "parameter_updates",
     "hotvect_execution_parameters",
     "sagemaker_training_job_definition",
+    "demo",
 }
 _ALGORITHM_ID_PATTERN = re.compile(r"^([\w\-_]+)(@[\w\-.]+)?$")
 _ALGORITHM_OVERRIDE_METADATA_FIELDS = frozenset({"supplied", "files", "fields", "reasons"})
 _ALGORITHM_OVERRIDE_METADATA_LIST_FIELDS = frozenset({"files", "fields", "reasons"})
+
+
+def normalize_training_definition(definition: dict[str, Any]) -> dict[str, Any]:
+    """Validate input locations and normalize commands before definitions or patches merge."""
+    validate_definition_input_uris(definition)
+    normalized = copy.deepcopy(definition)
+    _normalize_training_commands(normalized)
+    return normalized
+
+
+def _normalize_training_commands(normalized: dict[str, Any]) -> None:
+    if "training_project" in normalized:
+        raise ValueError("Declare the project in training.project")
+    if "training_command" in normalized:
+        training = normalized.setdefault("training", {})
+        if not isinstance(training, dict) or "command" in training:
+            raise ValueError("Declare training.command or training_command, not both")
+        warnings.warn("training_command is deprecated; use training.command", FutureWarning, stacklevel=2)
+        training["command"] = normalized.pop("training_command")
+    dependencies = normalized.get("dependencies")
+    if isinstance(dependencies, dict):
+        for child in dependencies.values():
+            if isinstance(child, dict):
+                _normalize_training_commands(child)
 
 
 def _normalize_dependency_name(algorithm_id: str) -> str:
@@ -63,21 +100,37 @@ def _normalize_dependency_override_name(algorithm_id: str, *, offline: bool) -> 
 
 
 def apply_algorithm_definition_override(
-    base_definition: dict[str, Any], override: dict[str, Any] | None, *, offline: bool = False
-) -> dict[str, Any]:
+    base_definition: AlgorithmDefinition, override: dict[str, Any] | None, *, offline: bool = False
+) -> AlgorithmDefinition:
     if override is None:
-        return copy.deepcopy(base_definition)
+        return cast(AlgorithmDefinition, normalize_training_definition(base_definition))
     if not isinstance(base_definition, dict):
         raise ValueError(f"Base algorithm definition must be a JSON object, got {type(base_definition).__name__}")
     if not isinstance(override, dict):
         raise ValueError(f"Algorithm definition override must be a JSON object, got {type(override).__name__}")
 
-    merged = copy.deepcopy(base_definition)
+    merged = normalize_training_definition(base_definition)
+    override = normalize_training_definition(override)
     _merge_algorithm_definition_object(
-        merged,
+        cast(dict[str, Any], merged),
         override,
         validate_dependencies_against_base=True,
         offline=offline,
+    )
+    return merged
+
+
+def apply_legacy_worker_override(definition: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """Rebuild a dependency as a worker that predates the training and evaluation objects would."""
+    validate_definition_input_uris(definition)
+    validate_definition_input_uris(override)
+    merged = copy.deepcopy(definition)
+    _merge_algorithm_definition_object(
+        merged,
+        copy.deepcopy(override),
+        validate_dependencies_against_base=True,
+        offline=True,
+        known_fields=_ALGORITHM_DEFINITION_FIELDS - {"training", "evaluation"},
     )
     return merged
 
@@ -93,6 +146,7 @@ def merge_algorithm_definition_override_fragments(
         raise ValueError(
             f"Base algorithm definition override fragment must be a JSON object, got {type(merged).__name__}"
         )
+    merged = normalize_training_definition(merged)
     _validate_override_fragment_dependency_scopes(merged, offline=offline)
     if extra_override is None:
         return merged
@@ -100,6 +154,7 @@ def merge_algorithm_definition_override_fragments(
         raise ValueError(
             f"Algorithm definition override fragment must be a JSON object, got {type(extra_override).__name__}"
         )
+    extra_override = normalize_training_definition(extra_override)
     _validate_override_fragment_dependency_scopes(extra_override, offline=offline)
     return _merge_override_fragment_objects(merged, extra_override, offline=offline)
 
@@ -188,8 +243,9 @@ def _merge_algorithm_definition_object(
     *,
     validate_dependencies_against_base: bool,
     offline: bool,
+    known_fields: set[str] = _ALGORITHM_DEFINITION_FIELDS,
 ) -> None:
-    _validate_override_fields(target, patch)
+    _validate_override_fields(target, patch, known_fields)
     for field_name, patch_value in patch.items():
         if field_name in _PROTECTED_FIELDS:
             raise ValueError(f"Algorithm definition override must not contain identity field: {field_name}")
@@ -199,17 +255,30 @@ def _merge_algorithm_definition_object(
                 patch_value,
                 validate_dependencies_against_base=validate_dependencies_against_base,
                 offline=offline,
+                known_fields=known_fields,
             )
+        elif (
+            field_name == "training"
+            and validate_dependencies_against_base
+            and field_name not in target
+            and isinstance(patch_value, dict)
+        ):
+            # A normalized command-deletion patch must not create a null command.
+            training = {}
+            _merge_generic_object(training, patch_value)
+            if training:
+                target[field_name] = training
         else:
             _merge_generic_field(target, field_name, patch_value)
 
 
-def _validate_override_fields(target: dict[str, Any], patch: dict[str, Any]) -> None:
-    unknown = sorted(
-        field_name
-        for field_name in patch
-        if field_name not in target and field_name not in _ALGORITHM_DEFINITION_FIELDS
-    )
+def _validate_override_fields(target: dict[str, Any], patch: dict[str, Any], known_fields: set[str]) -> None:
+    if "generator_factory_classname" in patch:
+        raise ValueError(
+            "generator_factory_classname was renamed to snapshot_generator_factory_classname in Hotvect v12; "
+            "update the algorithm definition override"
+        )
+    unknown = sorted(patch.keys() - target.keys() - known_fields)
     if unknown:
         raise ValueError(f"Unknown algorithm definition override fields: {unknown}")
 
@@ -245,6 +314,7 @@ def _merge_dependencies(
     *,
     validate_dependencies_against_base: bool,
     offline: bool,
+    known_fields: set[str],
 ) -> None:
     if not isinstance(patch_value, dict):
         raise ValueError("dependencies override must be a JSON object keyed by child algorithm name")
@@ -266,17 +336,15 @@ def _merge_dependencies(
 
         existing = merged_dependencies.get(child_name)
         declaration_key, base_override = existing if existing is not None else (child_key, {})
-        is_static_shared = existing is not None and base_override.get("scope") == "shared"
-        if existing is not None and "scope" in base_override and child_patch and (not offline or not is_static_shared):
+        if existing is not None and "scope" in base_override and child_key != child_name:
+            raise ValueError(f"Scoped dependency overrides require an unversioned name: {child_key}")
+        if existing is not None and "scope" in base_override and child_patch:
             raise ValueError(f"Override for scoped dependency {child_name} must be empty")
-        if offline and is_static_shared:
-            base_override.pop("scope")
-            declaration_key = child_name
-        elif offline and existing is None:
+        if offline and existing is None:
             declaration_key = child_name
         merged_dependencies[child_name] = (
             declaration_key,
-            _merge_override_fragment_objects(base_override, child_patch, offline=offline),
+            _merge_override_fragment_objects(base_override, child_patch, offline=offline, known_fields=known_fields),
         )
 
     target["dependencies"] = {
@@ -285,7 +353,11 @@ def _merge_dependencies(
 
 
 def _merge_override_fragment_objects(
-    base_override: dict[str, Any], extra_override: dict[str, Any], *, offline: bool
+    base_override: dict[str, Any],
+    extra_override: dict[str, Any],
+    *,
+    offline: bool,
+    known_fields: set[str] = _ALGORITHM_DEFINITION_FIELDS,
 ) -> dict[str, Any]:
     merged = copy.deepcopy(base_override)
     _merge_algorithm_definition_object(
@@ -293,6 +365,7 @@ def _merge_override_fragment_objects(
         extra_override,
         validate_dependencies_against_base=False,
         offline=offline,
+        known_fields=known_fields,
     )
     return merged
 
@@ -378,6 +451,7 @@ def load_algorithm_definition_override_fragment(
             f"Remove {', '.join(identity_fields)} from {algorithm_override!r}; the base definition is loaded from the "
             f"algorithm JAR for {algorithm_name!r} and the override is merged into it."
         )
+    validate_definition_input_uris(override)
     return override
 
 
@@ -387,7 +461,7 @@ def load_effective_algorithm_definition(
     algorithm_override: str | None,
     *,
     offline: bool = False,
-) -> dict[str, Any]:
+) -> AlgorithmDefinition:
     from hotvect.utils import read_algorithm_definition_from_jar
 
     effective = read_algorithm_definition_from_jar(algorithm_name, Path(algorithm_jar))
@@ -403,13 +477,17 @@ def load_effective_algorithm_definition(
     return effective
 
 
-def serialize_effective_algorithm_definition(algorithm_definition: dict[str, Any]) -> dict[str, Any]:
+def serialize_effective_algorithm_definition(
+    algorithm_definition: dict[str, Any] | AlgorithmDefinition,
+) -> dict[str, Any]:
     if not isinstance(algorithm_definition, dict) or not algorithm_definition:
         raise ValueError("Effective algorithm definition must be a non-empty JSON object")
-    return copy.deepcopy(algorithm_definition)
+    validate_definition_input_uris(algorithm_definition)
+    return cast(dict[str, Any], copy.deepcopy(algorithm_definition))
 
 
 def parse_effective_algorithm_definition_payload(payload: Any) -> dict[str, Any]:
     if not isinstance(payload, dict) or not payload:
         raise ValueError("s3_uri_algorithm_definition must point to a non-empty JSON object")
+    validate_definition_input_uris(payload)
     return copy.deepcopy(payload)

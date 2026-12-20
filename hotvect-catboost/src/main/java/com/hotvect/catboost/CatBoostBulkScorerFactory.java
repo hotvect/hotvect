@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.hotvect.api.algodefinition.ranking.BulkScorerFactory;
 import com.hotvect.api.algorithms.BulkScorer;
 import com.hotvect.api.data.FeatureStoreResponseContainer;
+import com.hotvect.api.execution.ExecutionContext;
 import com.hotvect.core.transform.ranking.ComputingRankingRequest;
 import com.hotvect.core.transform.ranking.ComputingRankingTransformer;
 import com.hotvect.core.transform.ranking.StandardRankingTransformer;
@@ -39,7 +40,7 @@ public class CatBoostBulkScorerFactory<SHARED, ACTION> implements BulkScorerFact
     /**
      * Backwards-compatibility: legacy algorithms compiled against Hotvect v9 call this static factory method.
      *
-     * @deprecated Use the {@link BulkScorerFactory#apply(Object, Map, Optional)} implementation path.
+     * @deprecated Use {@link BulkScorerFactory#create(ExecutionContext, Optional, Object, Map, Optional) create(...)}.
      */
     @Deprecated(forRemoval = true)
     public static <SHARED, ACTION> BulkScorer<SHARED, ACTION> create(
@@ -58,7 +59,8 @@ public class CatBoostBulkScorerFactory<SHARED, ACTION> implements BulkScorerFact
     /**
      * Backwards-compatibility: legacy algorithms compiled against Hotvect v9 call this static factory method.
      *
-     * @deprecated Use the {@link BulkScorerFactory#apply(Object, Map, Optional)} implementation path.
+     * @deprecated Construct {@link CatBoostBulkScorer} with a feature-store response provider in
+     *     {@link BulkScorerFactory#create(ExecutionContext, Optional, Object, Map, Optional) create(...)}.
      */
     @Deprecated(forRemoval = true)
     public static <SHARED, ACTION> BulkScorer<SHARED, ACTION> create(

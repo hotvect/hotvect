@@ -12,6 +12,7 @@ different evidence.
 | Question | Start here | Primary evidence |
 | --- | --- | --- |
 | Did model quality change? | [Evaluation metrics and uncertainty](../../reference/evaluation-metrics/index.md) | Comparable `result.json` quality estimates |
+| What did this serving slot score over a historical period? | [Evaluate serving slots](../slot-evaluation/index.md) | Slot-period report with exact and estimated selections, skipped rows and metrics by root algorithm |
 | Can a fixed candidate satisfy a release gate? | [Release QA validation](../hv-qa-release-validation/index.md) | Durable scenario, paired multi-day evidence, and a criteria judgment |
 | Did two JARs preserve inference with fixed parameters? | [Score equivalence testing](../score-equivalence/index.md) | Ordered predictions and `comparison.json` |
 | Where did feature values diverge? | [Feature audits](../feature-audits/index.md) | Ordered audit part files |

@@ -6,14 +6,16 @@ difficulty: advanced
 estimated_time: 30 minutes
 prerequisites:
   - Logged online scores or request-level serving logs
-  - A predict parameters ZIP for the live model
+  - Retained live parameter artifacts and, for changing shared dependencies or slots, an EMS history export
   - A replayable sample of live requests
 related_docs:
   - ../feature-audits/index.md
   - ../feature-logging/index.md
   - ../score-equivalence/index.md
+  - ../slot-evaluation/index.md
 related_commands:
   - hv algorithm predict
+  - hv exp history export
   - hv algorithm audit
   - hv-ext compare-jsonl
 next_steps:
@@ -44,7 +46,7 @@ Keep these fixed:
 - same live time window,
 - same rollout cell / traffic slice,
 - same algorithm version,
-- same parameter bundle,
+- same root and dependency parameter identities,
 - same request rows.
 
 If your serving platform rotates parameter files, do not compare one side with “latest” and the other with a previous parameter id. Treat the exact live parameter bundle as part of the contract.
@@ -53,11 +55,41 @@ If your serving platform rotates parameter files, do not compare one side with �
 
 Do this **before** comparing treatment vs control.
 
-For a single live version:
+For a fixed model with only private dependencies:
 
 1. take request rows from the live period,
 2. replay them offline with the exact live parameters ZIP,
 3. compare replayed scores to the logged online scores.
+
+### Replay shared state and slot assignments
+
+A root ZIP does not contain independently refreshed shared parameters. For a composed serving graph, export the
+bounded EMS history and replay the recorded selections:
+
+```bash
+hv exp history export --root-slot search \
+  --from 2000-01-07 --through 2000-01-08 --output ./ems-history.json
+
+hv algorithm predict --ems-slot search --ems-history ./ems-history.json \
+  --request-time-json-pointer /occurred_at --assignment-key-json-pointer /customer_id \
+  --debug-data-json-pointer /metadata/debug \
+  --source-path ./live-requests --dest-path ./replay.predict --metadata-path ./replay.metadata
+```
+
+Use pointers matching the request log. The debug payload's `__serving_selection` must contain the complete
+`AlgorithmExecution.selection()`, including dependency parameter IDs and slot assignments. The decoder also exposes
+the original request timestamp through `Request.occurredAt()`. Add `--domain-model-jar` when the application requires it.
+Omit candidate algorithm options for serving replay: supplying a candidate root instead produces counterfactual scores.
+The [slot evaluation guide](../slot-evaluation/index.md#export-history-for-replay-or-backtests) describes export bounds,
+logging and artifact retention.
+
+Shared feature state selects a retained logged parameter ID, then its equivalent cutoff, then estimates from request
+time minus `parameter_updates.assumed_delay`. Model/slot routing can also estimate an unavailable recorded selection.
+Inspect `selection_estimated` and the `serving_selection_replay` coverage counters; report exact and estimated rows
+separately when judging parity. Skipped and decoder-filtered rows are coverage gaps. A successful run with estimated,
+partial or zero coverage does not establish exact online/offline parity.
+
+### Compare scores and coverage
 
 Track at least:
 
@@ -84,7 +116,7 @@ When replay parity is bad, localize the first mismatch offline:
 2. compare feature JSONL across versions or against a known-good build,
 3. run `hv algorithm predict --log-features` if you need dependency-level features in the prediction output.
 
-Recommended pattern:
+For a fixed artifact, use:
 
 ```bash
 hv algorithm audit \
@@ -105,6 +137,10 @@ hv algorithm predict --log-features \
   --ordered \
   --samples 100
 ```
+
+For historical replay, add `--log-features` to the history prediction command above to preserve its model and state
+selection while inspecting features. `audit` does not accept EMS history; use it for a deliberately fixed composition
+or single-algorithm investigation.
 
 If offline audit and predict look healthy but the live system does not, the problem is usually in the online request path, not the model itself.
 

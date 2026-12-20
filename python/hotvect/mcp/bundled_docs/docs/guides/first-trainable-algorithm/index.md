@@ -22,13 +22,12 @@ loads the resulting parameter.
 
 The model is intentionally elementary. It fits one coefficient through the origin with least squares and scores a
 candidate as `coefficient × signal`. The point is to make every Hotvect boundary visible, not to recommend this model
-for a real ranking problem. The complete example was compiled, trained, packaged, and used for prediction with
-Hotvect 10.44.11.
+for a real ranking problem. The examples below use the `training.command` schema introduced in Hotvect 11.6.0.
 
 ```text
 labeled JSONL
     → decode → vectorize → encode TSV
-    → training_command → model_parameter
+    → training.command → model_parameter
     → Hotvect parameter package
 
 unlabelled JSONL + algorithm package + parameter package
@@ -348,7 +347,7 @@ public final class LinearModelTrainer {
 }
 ```
 
-This is the executable selected by `training_command`. It reads every encoded shard and writes one model file to the
+This is the executable selected by `training.command`. It reads every encoded shard and writes one model file to the
 path supplied by Hotvect. A real algorithm would invoke its chosen trainer at this boundary and could write either a
 single file or a parameter directory.
 
@@ -436,7 +435,9 @@ Create `src/main/resources/trainable-document-ranker-algorithm-definition.json`:
   },
   "number_of_training_days": 1,
   "training_lag_days": 1,
-  "training_command": "java -cp \"{{ algorithm_jar_path }}\" org.example.trainable.LinearModelTrainer \"{{ encoded_data_file_path }}\" \"{{ parameter_output_path }}\"",
+  "training": {
+    "command": "java -cp \"{{ algorithm_jar_path }}\" org.example.trainable.LinearModelTrainer \"{{ encoded_data_file_path }}\" \"{{ parameter_output_path }}\""
+  },
   "train_decoder_parameters": {
     "ordering": "ordered"
   }
@@ -451,7 +452,7 @@ The definition makes the lifecycle explicit:
 | `vectorizer_factory_classname` | Computes one candidate feature vector per action for training and inference |
 | `reward_function_factory_classname` | Converts an observed outcome into a numerical reward |
 | `encoder_factory_classname` | Writes the trainer's input format |
-| `training_command` | Produces `parameter_output_path` from the encoded directory |
+| `training.command` | Produces `parameter_output_path` from the encoded directory |
 | `algorithm_factory_classname` | Loads packaged parameters and creates the runtime ranker |
 
 `train_decoder_parameters.ordering` is set to `ordered` only to make this small example produce one predictable
@@ -484,7 +485,7 @@ hv algorithm train \
   --algorithm-jar target/trainable-document-ranker-1.0.0.jar \
   --data-base-dir data \
   --output-base-dir output \
-  --last-test-time 2000-01-02 \
+  --training-cutoff-time 2000-01-02T00:00:00Z \
   --target parameters
 ```
 
@@ -495,21 +496,21 @@ The run performs these stages:
 
 1. Package any parameters required for feature encoding. This example has none beyond metadata.
 2. Decode, vectorize, reward, and encode the training partition.
-3. Render and execute `training_command`.
+3. Render and execute `training.command`.
 4. Write parameter metadata and package the model for inference.
 5. Stop before prediction because the target is `parameters`.
 
 Inspect the concrete result:
 
 ```bash
-MODEL_DIR=output/trainable-document-ranker@1.0.0/last_test_date_2000-01-02
+MODEL_DIR=output/trainable-document-ranker@1.0.0/training_cutoff_time_20000102T000000Z
 PARAMETER_SOURCE="${MODEL_DIR}.parameters"
-PARAMETERS="$MODEL_DIR/trainable-document-ranker@1.0.0@last_test_date_2000-01-02.parameters.zip"
+PARAMETERS="$MODEL_DIR/trainable-document-ranker@1.0.0@training_cutoff_time_20000102T000000Z.parameters.zip"
 
 cat "$PARAMETER_SOURCE/trainable-document-ranker/model_parameter"
 unzip -l "$PARAMETERS"
 jq '{run_target, encode, train, package_predict_params}' \
-  output/metadata/trainable-document-ranker@1.0.0/last_test_date_2000-01-02/result.json
+  output/metadata/trainable-document-ranker@1.0.0/training_cutoff_time_20000102T000000Z/result.json
 ```
 
 The model file contains `2.0`: every synthetic reward is twice its signal. The ZIP includes at least these entries:

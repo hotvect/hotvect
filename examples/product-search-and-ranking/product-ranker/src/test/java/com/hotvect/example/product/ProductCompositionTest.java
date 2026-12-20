@@ -176,7 +176,7 @@ class ProductCompositionTest {
                     Map.of("ranker", "called")
             );
         };
-        var topK = new ProductSearchTopKFactory().create(
+        var search = new ProductSearchTopKFactory().create(
                 EXECUTION_CONTEXT,
                 Optional.empty(),
                 Optional.empty(),
@@ -185,7 +185,7 @@ class ProductCompositionTest {
                         ProductSearchTopKFactory.CATALOG_DEPENDENCY,
                         AlgorithmInstance.externalAlgorithm(
                                 "catalog",
-                                ProductCatalogState.class,
+                                new TypeToken<ProductCatalogState>() {},
                                 new ProductCatalogState(CANDIDATES)),
                         ProductSearchTopKFactory.RANKER_DEPENDENCY,
                         AlgorithmInstance.externalAlgorithm(
@@ -200,15 +200,16 @@ class ProductCompositionTest {
                 2
         );
 
-        var response = topK.apply(request);
+        var response = search.search(request);
 
         assertEquals(List.of("toy-excavator", "wooden-tea-set"), response.decisions().stream().map(decision -> decision.actionId()).toList());
         assertEquals("called", response.additionalProperties().get("ranker"));
-        assertEquals(3, response.additionalProperties().get("catalog_size"));
+        assertEquals(3, response.eligibleCount());
         assertEquals(3, response.additionalProperties().get("retrieved_candidates"));
         assertInstanceOf(com.hotvect.api.data.ranking.OfflineRankingRequest.class, seenRequest.get());
         assertSame(request.featureStoreResponseContainer(), ((com.hotvect.api.data.ranking.OfflineRankingRequest<?, ?>) seenRequest.get()).featureStoreResponseContainer());
         assertEquals(QUERY, seenRequest.get().shared());
+        assertEquals(request.occurredAt(), seenRequest.get().occurredAt());
         assertEquals(3, seenRequest.get().actions().size());
         assertEquals(
                 List.of("toy-excavator", "toy-helicopter", "wooden-tea-set"),

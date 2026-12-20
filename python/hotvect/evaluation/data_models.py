@@ -1,12 +1,6 @@
 from typing import NotRequired, TypedDict
 
-
-class MetricEstimate(TypedDict):
-    """Metric with uncertainty band."""
-
-    value: float
-    ci95_lower: NotRequired[float]
-    ci95_upper: NotRequired[float]
+from hotvect_sdk.evaluation import MetricEstimate as MetricEstimate
 
 
 class MetricEvaluationResult(TypedDict):

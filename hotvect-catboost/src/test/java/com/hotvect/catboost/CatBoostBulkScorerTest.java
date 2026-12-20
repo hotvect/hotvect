@@ -5,6 +5,7 @@ import com.hotvect.api.data.Namespace;
 import com.hotvect.api.data.AvailableAction;
 import com.hotvect.api.data.ValueType;
 import com.hotvect.api.data.featurestore.FeatureStoreResponse;
+import com.hotvect.api.data.featurestore.SimpleFeatureStoreResponse;
 import com.hotvect.api.data.common.NamespacedRecordImpl;
 import com.hotvect.api.data.ranking.RankingRequest;
 import com.hotvect.api.data.ranking.TransformedAction;
@@ -24,9 +25,12 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.SortedSet;
 import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class CatBoostBulkScorerTest {
     private enum TestNamespace implements Namespace {
@@ -197,6 +201,44 @@ class CatBoostBulkScorerTest {
 
             scorer.score(request);
 
+            assertEquals(1, transformer.prepareRankingRequestCalls());
+            assertEquals(0, transformer.prepareComputingRankingRequestCalls());
+        }
+    }
+
+    @Test
+    void callbackPreservesScoresAndSuppliesResponsesFromTheScoredRequest() throws Exception {
+        try (HotvectCatBoostModel model = HotvectCatBoostModel.loadModel(
+                getClass().getResourceAsStream("categorical_example_model.bin"));
+             HotvectCatBoostModel referenceModel = HotvectCatBoostModel.loadModel(
+                     getClass().getResourceAsStream("categorical_example_model.bin"))) {
+            var preparedRequest = new AtomicReference<ComputingRankingRequest<String, String>>();
+            var providerRequest = new AtomicReference<ComputingRankingRequest<String, String>>();
+            RecordingTransformer transformer = new RecordingTransformer() {
+                @Override
+                public ComputingRankingRequest<String, String> prepare(RankingRequest<String, String> request) {
+                    var prepared = super.prepare(request);
+                    preparedRequest.set(prepared);
+                    return prepared;
+                }
+            };
+            var features = new FeatureStoreResponseContainer(Map.of(
+                    "debug_view", SimpleFeatureStoreResponse.success(Map.of(
+                            Map.of("customer", "shared"), Map.of("feature", "value")))));
+            var scorer = new CatBoostBulkScorer<>(transformer, model, 2, "regression", request -> {
+                providerRequest.set(request);
+                return features;
+            });
+            var reference = new CatBoostBulkScorer<>(new RecordingTransformer(), referenceModel, 2, "regression");
+            var request = RankingTestData.request("example", "shared", "a0", "a1", "a2", "a3");
+            var response = scorer.score(request);
+            var baseline = reference.score(request);
+
+            assertEquals(baseline.decisions(), response.decisions());
+            assertTrue(baseline.featureStoreResponseContainer().featureStoreResponses().isEmpty());
+            assertSame(features, response.featureStoreResponseContainer());
+            assertSame(preparedRequest.get(), providerRequest.get());
+            assertSame(request, providerRequest.get().rankingRequest());
             assertEquals(1, transformer.prepareRankingRequestCalls());
             assertEquals(0, transformer.prepareComputingRankingRequestCalls());
         }

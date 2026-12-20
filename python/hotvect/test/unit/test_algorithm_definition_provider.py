@@ -96,6 +96,28 @@ def test_offline_only_fields_are_rejected_in_committed_definitions(tmp_path: Pat
         select_algorithm_definition_provider("child", [versioned_private])
 
 
+def test_optional_slot_declarations_are_validated_in_committed_definitions(tmp_path: Path) -> None:
+    def jar_with(name: str, declaration: dict[str, object]) -> Path:
+        return _write_algorithm_jar(
+            tmp_path / f"{name}.jar",
+            {
+                "algorithm_name": "child",
+                "algorithm_version": "1",
+                "algorithm_factory_classname": "example.ChildFactory",
+                "dependencies": {"policy-slot": declaration},
+            },
+        )
+
+    select_algorithm_definition_provider("child", [jar_with("optional", {"scope": "slot", "optional": True})])
+    select_algorithm_definition_provider("child", [jar_with("required", {"scope": "slot", "optional": False})])
+
+    with pytest.raises(MalformedAlgorithmException, match="optional must be a boolean"):
+        select_algorithm_definition_provider("child", [jar_with("typed", {"scope": "slot", "optional": "yes"})])
+
+    with pytest.raises(MalformedAlgorithmException, match="must contain only scope: slot and optionally optional"):
+        select_algorithm_definition_provider("child", [jar_with("extra", {"scope": "slot", "extra": True})])
+
+
 def test_nontextual_provider_identity_is_rejected(tmp_path: Path) -> None:
     jar = _write_algorithm_jar(
         tmp_path / "invalid.jar",

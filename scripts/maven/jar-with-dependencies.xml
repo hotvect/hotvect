@@ -1,0 +1,79 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<assembly xmlns="http://maven.apache.org/ASSEMBLY/2.2.0"
+          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+          xsi:schemaLocation="http://maven.apache.org/ASSEMBLY/2.2.0 https://maven.apache.org/xsd/assembly-2.2.0.xsd">
+    <id>jar-with-dependencies</id>
+    <formats>
+        <format>jar</format>
+    </formats>
+    <includeBaseDirectory>false</includeBaseDirectory>
+
+    <files>
+        <file>
+            <source>${project.basedir}/../LICENSE</source>
+            <outputDirectory>META-INF</outputDirectory>
+            <destName>LICENSE</destName>
+        </file>
+        <file>
+            <source>${project.basedir}/../NOTICE</source>
+            <outputDirectory>META-INF</outputDirectory>
+            <destName>NOTICE</destName>
+        </file>
+    </files>
+
+    <fileSets>
+        <!-- Upstream legal files absent from the published dependency JARs. -->
+        <fileSet>
+            <directory>${project.basedir}/../third-party-licenses</directory>
+            <outputDirectory>META-INF/third-party</outputDirectory>
+        </fileSet>
+    </fileSets>
+
+    <dependencySets>
+        <!-- Match the standard jar-with-dependencies assembly for classes and runtime resources. -->
+        <dependencySet>
+            <outputDirectory>/</outputDirectory>
+            <useProjectArtifact>true</useProjectArtifact>
+            <unpack>true</unpack>
+            <scope>runtime</scope>
+            <unpackOptions>
+                <excludes>
+                    <exclude>LICENSE*</exclude>
+                    <exclude>NOTICE*</exclude>
+                    <exclude>META-INF/LICENSE*</exclude>
+                    <exclude>META-INF/NOTICE*</exclude>
+                </excludes>
+            </unpackOptions>
+        </dependencySet>
+        <!-- Keep each dependency's original terms at a distinct coordinate-based path. -->
+        <dependencySet>
+            <outputDirectory>/META-INF/third-party/${artifact.groupId}/${artifact.artifactId}/${artifact.version}</outputDirectory>
+            <useProjectArtifact>false</useProjectArtifact>
+            <unpack>true</unpack>
+            <scope>runtime</scope>
+            <unpackOptions>
+                <includes>
+                    <include>LICENSE*</include>
+                    <include>NOTICE*</include>
+                    <include>COPYING*</include>
+                    <include>COPYRIGHT*</include>
+                    <include>DEPENDENCIES*</include>
+                    <include>META-INF/LICENSE*</include>
+                    <include>META-INF/NOTICE*</include>
+                    <include>META-INF/COPYING*</include>
+                    <include>META-INF/COPYRIGHT*</include>
+                    <include>META-INF/DEPENDENCIES*</include>
+                    <include>META-INF/licenses/**</include>
+                    <include>META-INF/LICENSES/**</include>
+                    <include>licenses/**</include>
+                    <include>LICENSES/**</include>
+                    <include>META-INF/*-LICENSE*</include>
+                    <include>META-INF/*-NOTICE*</include>
+                    <include>ThirdPartyNotices*</include>
+                    <include>META-INF/THIRD-PARTY*</include>
+                    <include>THIRD-PARTY*</include>
+                </includes>
+            </unpackOptions>
+        </dependencySet>
+    </dependencySets>
+</assembly>

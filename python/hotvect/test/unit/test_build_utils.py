@@ -121,12 +121,12 @@ def test_clone_and_build_handles_string_paths(
 def test_select_algorithm_jar_prefers_attached_shaded_jar(tmp_path):
     target_dir = tmp_path / "target"
     target_dir.mkdir()
-    thin_jar = target_dir / "article-ranker-2.0.0.jar"
-    shaded_jar = target_dir / "article-ranker-2.0.0-shaded.jar"
+    thin_jar = target_dir / "example-article-ranker-2.0.0.jar"
+    shaded_jar = target_dir / "example-article-ranker-2.0.0-shaded.jar"
     thin_jar.touch()
     shaded_jar.touch()
 
-    selected = select_algorithm_jar(target_dir, MavenArtifact("article-ranker", "2.0.0"))
+    selected = select_algorithm_jar(target_dir, MavenArtifact("example-article-ranker", "2.0.0"))
 
     assert selected == shaded_jar
 
@@ -134,12 +134,12 @@ def test_select_algorithm_jar_prefers_attached_shaded_jar(tmp_path):
 def test_select_algorithm_jar_accepts_replaced_shaded_artifact(tmp_path):
     target_dir = tmp_path / "target"
     target_dir.mkdir()
-    shaded_replacement = target_dir / "article-search-topk-4.1.1.jar"
-    original_jar = target_dir / "original-article-search-topk-4.1.1.jar"
+    shaded_replacement = target_dir / "example-search-topk-4.1.1.jar"
+    original_jar = target_dir / "original-example-search-topk-4.1.1.jar"
     shaded_replacement.touch()
     original_jar.touch()
 
-    selected = select_algorithm_jar(target_dir, MavenArtifact("article-search-topk", "4.1.1"))
+    selected = select_algorithm_jar(target_dir, MavenArtifact("example-search-topk", "4.1.1"))
 
     assert selected == shaded_replacement
 

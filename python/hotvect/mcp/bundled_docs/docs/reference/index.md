@@ -70,10 +70,16 @@ need the mental model, the [system map](../components/index.md) when you need co
 
 -   **Generated transformer backends**
 
-    CatBoost and TensorFlow feature types, encoder/inference pairing, runtime settings, and custom-backend extension
+    CatBoost, TensorFlow, and ONNX feature types, encoder/inference pairing, runtime settings, and custom-backend extension
     points.
 
     [Open backend reference](generated-transformer-backends/index.md){ .hv-btn }
+
+-   **ONNX scoring**
+
+    Model spec, inference settings, native model loading, and scorer ownership.
+
+    [Open ONNX reference](onnx/index.md){ .hv-btn }
 
 </div>
 

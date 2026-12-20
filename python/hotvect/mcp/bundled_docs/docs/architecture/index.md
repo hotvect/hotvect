@@ -236,8 +236,8 @@ graphs and artifacts when their final leases are closed. Application-provided de
 | --- | --- | --- |
 | Public contracts | `hotvect-api` | Algorithm shapes, request and decision types, factories, execution context, identity |
 | Algorithm implementation | `hotvect-core`, `hotvect-processor` | Runtime feature transformation and compile-time generated transformers |
-| Algorithm backends | `hotvect-catboost`, `hotvect-tensorflow`, Java `hotvect-python` | CatBoost encoding/scoring, TensorFlow feature/schema/TFRecord support, and managed Python-worker infrastructure |
-| Runtime assembly | `hotvect-online-util` | Dynamic loading, parameter resolution, dependency binding, EMS selection, instance repository |
+| Algorithm backends | `hotvect-catboost`, `hotvect-onnx`, `hotvect-tensorflow`, Java `hotvect-python` | CatBoost and ONNX scoring, TensorFlow feature/schema/TFRecord support, and managed Python-worker infrastructure |
+| Runtime assembly | `hotvect-online-util` | Dynamic loading, parameter resolution, ONNX native-model helpers, dependency binding, EMS selection, instance repository |
 | External experiment control plane | Standalone EMS service | Spring Boot EMS persistence and REST API, built and deployed from its own repository with PostgreSQL and OAuth integration |
 | Offline execution | `hotvect-offline-util` | Audit, encode, predict, performance test, and state-generation JVM tasks |
 | Offline orchestration | Python package `hotvect` | Train and backtest planning, dependency preparation, caching, remote submission, result bookkeeping |

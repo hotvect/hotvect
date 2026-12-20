@@ -50,13 +50,36 @@ class MetricMeanBase(Generic[P], ABC):
         return MetricEstimate(value=mean, ci95_lower=ci[0].item(), ci95_upper=ci[1].item())
 
 
+class MetricMeanReward(MetricMeanBase[[Sequence[np.ndarray], Sequence[np.ndarray]]]):
+    """Mean per-request reward in the first k ranks. Unfilled positions contribute zero."""
+
+    def __init__(self, k: int) -> None:
+        if type(k) is not int or k < 1:
+            raise ValueError("mean reward requires a positive integer k")
+        self.k = k
+        self.name = f"mean_reward_at_{k}"
+
+    @staticmethod
+    def _estimate_mean(sample: np.ndarray) -> MetricEstimate:
+        if len(sample) > 1 and np.all(sample == sample[0]):
+            value = float(sample[0])
+            return MetricEstimate(value=value, ci95_lower=value, ci95_upper=value)
+        return MetricMeanBase._estimate_mean(sample)
+
+    def compute_sample_metric(self, rewards: Sequence[np.ndarray], ranks: Sequence[np.ndarray]) -> dict:
+        values = [
+            r[np.argsort(rank, kind="stable")[: self.k]].sum() / self.k for r, rank in zip(rewards, ranks, strict=True)
+        ]
+        return {self.name: np.asarray(values)}
+
+
 class MetricNdcg(MetricMeanBase[[Sequence[np.ndarray] | np.ndarray, Sequence[np.ndarray] | np.ndarray]]):
     """Computation of NDCG at given top k values."""
 
-    def __init__(self, k: int | Sequence[int]) -> None:
+    def __init__(self, k: int | None | Sequence[int | None]) -> None:
         super().__init__()
         self._ks = k if isinstance(k, Sequence) else [k]
-        self._labels = [f"ndcg_at_{k}" for k in self._ks]
+        self._labels = [f"ndcg_at_{k if k is not None else 'all'}" for k in self._ks]
 
     @override
     def compute_sample_metric(

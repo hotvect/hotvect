@@ -17,6 +17,7 @@ from hotvect.extra.commands.metrics import (
     AlgorithmSpecification,
     MetricsCommand,
     _algorithm_specification_for_algorithm,
+    _all_result_json_paths_from_output_base_dir,
     _assemble_latest_section_records,
     _build_cache_usage_lines,
     _build_header_lines,
@@ -54,6 +55,27 @@ from hotvect.extra.commands.metrics import (
 
 
 class TestMetricsCommand(unittest.TestCase):
+    def test_result_discovery_includes_cutoff_directories_and_deduplicates_views(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            local = root / "meta/algo@1.0.0/training_cutoff_time_20000215T234500Z/result.json"
+            downloaded = root / "runs/job/meta/algo@1.0.0/training_cutoff_time_20000216T000000Z/result.json"
+            for path in (local, downloaded):
+                path.parent.mkdir(parents=True)
+                path.write_text("{}")
+            view = root / "meta/algo@1.0.0/last_test_date_2000-02-16/result.json"
+            view.parent.mkdir(parents=True)
+            view.symlink_to(downloaded)
+
+            self.assertCountEqual(
+                _all_result_json_paths_from_output_base_dir(str(root), include_all_runs=True),
+                [local.resolve(), downloaded.resolve()],
+            )
+            self.assertCountEqual(
+                _all_result_json_paths_from_output_base_dir(str(root / "meta"), include_all_runs=False),
+                [local.resolve(), downloaded.resolve()],
+            )
+
     def test_chunked_metrics_groups_four_per_page(self):
         metrics = [f"metric_{i}" for i in range(7)]
         self.assertEqual(
@@ -68,7 +90,7 @@ class TestMetricsCommand(unittest.TestCase):
             ("online", "algorithm", "online:algorithm", "online:algorithm"),
         )
 
-        algorithm_id = _parse_relative_baseline("algo@81.0.8")
+        algorithm_id = _parse_relative_baseline("algo@1.0.0")
         self.assertEqual(
             (
                 algorithm_id.kind,
@@ -76,83 +98,81 @@ class TestMetricsCommand(unittest.TestCase):
                 algorithm_id.display_name,
                 algorithm_id.algorithm_id_selector,
             ),
-            ("algorithm_id", "algo@81.0.8", "algo@81.0.8", "algo@81.0.8"),
+            ("algorithm_id", "algo@1.0.0", "algo@1.0.0", "algo@1.0.0"),
         )
 
     def test_parse_and_validate_plot_descriptions(self):
-        descriptions = _parse_treatment_descriptions(["algo@82.2.34=Candidate using ZMCLIP query encoder"])
-        self.assertEqual(descriptions, {"algo@82.2.34": "Candidate using ZMCLIP query encoder"})
+        descriptions = _parse_treatment_descriptions(["algo@2.0.0=Example treatment"])
+        self.assertEqual(descriptions, {"algo@2.0.0": "Example treatment"})
 
         baseline_description = _validate_plot_descriptions(
-            baseline_description="LMDB example-feature-state control",
+            baseline_description="Example control",
             treatment_descriptions=descriptions,
-            algorithm_ids=["algo@81.0.8", "algo@82.2.34"],
-            baseline=_parse_relative_baseline("algo@81.0.8"),
+            algorithm_ids=["algo@1.0.0", "algo@2.0.0"],
+            baseline=_parse_relative_baseline("algo@1.0.0"),
         )
-        self.assertEqual(baseline_description, "LMDB example-feature-state control")
+        self.assertEqual(baseline_description, "Example control")
 
         with self.assertRaisesRegex(ValueError, "ALGORITHM_ID=TEXT"):
-            _parse_treatment_descriptions(["82.2.34:missing-equals"])
+            _parse_treatment_descriptions(["2.0.0:missing-equals"])
         with self.assertRaisesRegex(ValueError, "not plotted"):
             _validate_plot_descriptions(
                 baseline_description=None,
-                treatment_descriptions={"algo@83.0.0": "unknown"},
-                algorithm_ids=["algo@81.0.8", "algo@82.2.34"],
-                baseline=_parse_relative_baseline("algo@81.0.8"),
+                treatment_descriptions={"algo@3.0.0": "unknown"},
+                algorithm_ids=["algo@1.0.0", "algo@2.0.0"],
+                baseline=_parse_relative_baseline("algo@1.0.0"),
             )
         with self.assertRaisesRegex(ValueError, "use --baseline-description"):
             _validate_plot_descriptions(
                 baseline_description=None,
-                treatment_descriptions={"algo@81.0.8": "wrong flag"},
-                algorithm_ids=["algo@81.0.8", "algo@82.2.34"],
-                baseline=_parse_relative_baseline("algo@81.0.8"),
+                treatment_descriptions={"algo@1.0.0": "wrong flag"},
+                algorithm_ids=["algo@1.0.0", "algo@2.0.0"],
+                baseline=_parse_relative_baseline("algo@1.0.0"),
             )
 
     def test_relative_frame_can_exclude_baseline_for_timeseries(self):
         df = pd.DataFrame(
             [
-                {"algorithm_id": "algo@81.0.8", "test_date": "2000-01-01", "p99": 10.0},
-                {"algorithm_id": "algo@82.2.34", "test_date": "2000-01-01", "p99": 20.0},
-                {"algorithm_id": "algo@81.0.8", "test_date": "2000-01-02", "p99": 5.0},
-                {"algorithm_id": "algo@82.2.34", "test_date": "2000-01-02", "p99": 15.0},
+                {"algorithm_id": "algo@1.0.0", "test_date": "2000-01-01", "p99": 10.0},
+                {"algorithm_id": "algo@2.0.0", "test_date": "2000-01-01", "p99": 20.0},
+                {"algorithm_id": "algo@1.0.0", "test_date": "2000-01-02", "p99": 5.0},
+                {"algorithm_id": "algo@2.0.0", "test_date": "2000-01-02", "p99": 15.0},
             ]
         )
-        df["algorithm_id"] = pd.Categorical(
-            df["algorithm_id"], categories=["algo@81.0.8", "algo@82.2.34"], ordered=True
-        )
+        df["algorithm_id"] = pd.Categorical(df["algorithm_id"], categories=["algo@1.0.0", "algo@2.0.0"], ordered=True)
 
         rel_df = _relative_frame(
             df,
             "p99",
-            ["algo@81.0.8", "algo@82.2.34"],
-            "algo@81.0.8",
+            ["algo@1.0.0", "algo@2.0.0"],
+            "algo@1.0.0",
             include_baseline=False,
         )
 
-        self.assertEqual(rel_df["algorithm_id"].tolist(), ["algo@82.2.34", "algo@82.2.34"])
+        self.assertEqual(rel_df["algorithm_id"].tolist(), ["algo@2.0.0", "algo@2.0.0"])
         self.assertEqual(rel_df["p99"].tolist(), [2.0, 3.0])
 
     def test_relative_frame_uses_difference_for_auc_metrics(self):
         df = pd.DataFrame(
             [
                 {"algorithm_id": "online:algorithm", "test_date": "2000-01-01", "roc_auc": 0.70},
-                {"algorithm_id": "algo@81.0.8", "test_date": "2000-01-01", "roc_auc": 0.69},
-                {"algorithm_id": "algo@82.2.34", "test_date": "2000-01-01", "roc_auc": 0.72},
+                {"algorithm_id": "algo@1.0.0", "test_date": "2000-01-01", "roc_auc": 0.69},
+                {"algorithm_id": "algo@2.0.0", "test_date": "2000-01-01", "roc_auc": 0.72},
                 {"algorithm_id": "online:algorithm", "test_date": "2000-01-02", "roc_auc": 0.74},
-                {"algorithm_id": "algo@81.0.8", "test_date": "2000-01-02", "roc_auc": 0.73},
-                {"algorithm_id": "algo@82.2.34", "test_date": "2000-01-02", "roc_auc": 0.75},
+                {"algorithm_id": "algo@1.0.0", "test_date": "2000-01-02", "roc_auc": 0.73},
+                {"algorithm_id": "algo@2.0.0", "test_date": "2000-01-02", "roc_auc": 0.75},
             ]
         )
         df["algorithm_id"] = pd.Categorical(
             df["algorithm_id"],
-            categories=["online:algorithm", "algo@81.0.8", "algo@82.2.34"],
+            categories=["online:algorithm", "algo@1.0.0", "algo@2.0.0"],
             ordered=True,
         )
 
         rel_df = _relative_frame(
             df,
             "roc_auc",
-            ["online:algorithm", "algo@81.0.8", "algo@82.2.34"],
+            ["online:algorithm", "algo@1.0.0", "algo@2.0.0"],
             "online:algorithm",
             include_baseline=True,
         )
@@ -162,10 +182,10 @@ class TestMetricsCommand(unittest.TestCase):
             [
                 "online:algorithm",
                 "online:algorithm",
-                "algo@81.0.8",
-                "algo@81.0.8",
-                "algo@82.2.34",
-                "algo@82.2.34",
+                "algo@1.0.0",
+                "algo@1.0.0",
+                "algo@2.0.0",
+                "algo@2.0.0",
             ],
         )
         self.assertEqual(
@@ -177,14 +197,14 @@ class TestMetricsCommand(unittest.TestCase):
         df = pd.DataFrame(
             [
                 {
-                    "algorithm_id": "algo@64.4.0",
+                    "algorithm_id": "algo@1.0.0",
                     "test_date": "2000-01-01",
                     "map_at_50": 0.007,
                     "ndcg_at_50": 0.02,
                     "p99": 10.0,
                 },
                 {
-                    "algorithm_id": "algo@77.1.0",
+                    "algorithm_id": "algo@2.0.0",
                     "test_date": "2000-01-01",
                     "map_at_50": 0.008,
                     "ndcg_at_50": 0.03,
@@ -192,7 +212,7 @@ class TestMetricsCommand(unittest.TestCase):
                 },
             ]
         )
-        df["algorithm_id"] = pd.Categorical(df["algorithm_id"], categories=["algo@64.4.0", "algo@77.1.0"], ordered=True)
+        df["algorithm_id"] = pd.Categorical(df["algorithm_id"], categories=["algo@1.0.0", "algo@2.0.0"], ordered=True)
 
         for metric, expected in {
             "map_at_50": [1.0, 0.008 / 0.007],
@@ -202,29 +222,27 @@ class TestMetricsCommand(unittest.TestCase):
             rel_df = _relative_frame(
                 df,
                 metric,
-                ["algo@64.4.0", "algo@77.1.0"],
-                "algo@64.4.0",
+                ["algo@1.0.0", "algo@2.0.0"],
+                "algo@1.0.0",
                 include_baseline=True,
             )
-            self.assertEqual(rel_df["algorithm_id"].tolist(), ["algo@64.4.0", "algo@77.1.0"])
+            self.assertEqual(rel_df["algorithm_id"].tolist(), ["algo@1.0.0", "algo@2.0.0"])
             self.assertEqual(rel_df[metric].tolist(), expected)
 
     def test_collect_relative_metric_frames_excludes_uncalibrated_mean_score(self):
         df = pd.DataFrame(
             [
-                {"algorithm_id": "algo@81.0.8", "test_date": "2000-01-01", "roc_auc": 0.8, "mean_score": -0.1},
-                {"algorithm_id": "algo@82.2.34", "test_date": "2000-01-01", "roc_auc": 0.82, "mean_score": -0.2},
+                {"algorithm_id": "algo@1.0.0", "test_date": "2000-01-01", "roc_auc": 0.8, "mean_score": -0.1},
+                {"algorithm_id": "algo@2.0.0", "test_date": "2000-01-01", "roc_auc": 0.82, "mean_score": -0.2},
             ]
         )
-        df["algorithm_id"] = pd.Categorical(
-            df["algorithm_id"], categories=["algo@81.0.8", "algo@82.2.34"], ordered=True
-        )
+        df["algorithm_id"] = pd.Categorical(df["algorithm_id"], categories=["algo@1.0.0", "algo@2.0.0"], ordered=True)
 
         relative_point_metrics, relative_time_metrics, _, _ = _collect_relative_metric_frames(
             df=df,
             metrics=["roc_auc", "mean_score"],
-            algorithm_ids=["algo@81.0.8", "algo@82.2.34"],
-            baseline_algorithm_id="algo@81.0.8",
+            algorithm_ids=["algo@1.0.0", "algo@2.0.0"],
+            baseline_algorithm_id="algo@1.0.0",
         )
 
         self.assertEqual(relative_point_metrics, ["roc_auc"])
@@ -244,16 +262,16 @@ class TestMetricsCommand(unittest.TestCase):
     def test_build_plot_dataset_synthesizes_online_control_rows(self):
         records = [
             {
-                "algorithm_id": "algo@82.2.34",
-                "test_date": "2026-01-01",
+                "algorithm_id": "algo@2.0.0",
+                "test_date": "2000-01-01",
                 "roc_auc": 0.82,
                 "algorithm.roc_auc": 0.81,
                 "mean_score": 2.0,
                 "algorithm.mean_score": 1.0,
             },
             {
-                "algorithm_id": "algo@82.2.34",
-                "test_date": "2026-01-02",
+                "algorithm_id": "algo@2.0.0",
+                "test_date": "2000-01-02",
                 "roc_auc": 0.83,
                 "algorithm.roc_auc": 0.82,
                 "mean_score": 2.2,
@@ -264,15 +282,15 @@ class TestMetricsCommand(unittest.TestCase):
         dataset = _build_plot_dataset(
             records=records,
             metrics=["roc_auc", "mean_score"],
-            explicit_algorithm_ids=["algo@82.2.34"],
+            explicit_algorithm_ids=["algo@2.0.0"],
             relative_baseline="online:algorithm",
         )
 
-        self.assertEqual(dataset.algorithm_ids, ["online:algorithm", "algo@82.2.34"])
+        self.assertEqual(dataset.algorithm_ids, ["online:algorithm", "algo@2.0.0"])
         self.assertEqual(dataset.baseline.algorithm_id_selector, "online:algorithm")
         self.assertEqual(
             sorted({row["algorithm_id"] for row in dataset.table_rows}),
-            ["algo@82.2.34", "online:algorithm"],
+            ["algo@2.0.0", "online:algorithm"],
         )
         online_rows = [row for row in dataset.table_rows if row["algorithm_id"] == "online:algorithm"]
         self.assertEqual(len(online_rows), 2)
@@ -281,13 +299,13 @@ class TestMetricsCommand(unittest.TestCase):
     def test_build_plot_dataset_places_algorithm_id_baseline_first(self):
         records = [
             {
-                "algorithm_id": "algo@82.2.34",
-                "test_date": "2026-01-01",
+                "algorithm_id": "algo@2.0.0",
+                "test_date": "2000-01-01",
                 "roc_auc": 0.82,
             },
             {
-                "algorithm_id": "algo@81.0.8",
-                "test_date": "2026-01-01",
+                "algorithm_id": "algo@1.0.0",
+                "test_date": "2000-01-01",
                 "roc_auc": 0.81,
             },
         ]
@@ -295,12 +313,12 @@ class TestMetricsCommand(unittest.TestCase):
         dataset = _build_plot_dataset(
             records=records,
             metrics=["roc_auc"],
-            explicit_algorithm_ids=["algo@82.2.34", "algo@81.0.8"],
-            relative_baseline="algo@81.0.8",
+            explicit_algorithm_ids=["algo@2.0.0", "algo@1.0.0"],
+            relative_baseline="algo@1.0.0",
         )
 
-        self.assertEqual(dataset.algorithm_ids, ["algo@81.0.8", "algo@82.2.34"])
-        self.assertEqual(list(dataset.df["algorithm_id"].cat.categories), ["algo@81.0.8", "algo@82.2.34"])
+        self.assertEqual(dataset.algorithm_ids, ["algo@1.0.0", "algo@2.0.0"])
+        self.assertEqual(list(dataset.df["algorithm_id"].cat.categories), ["algo@1.0.0", "algo@2.0.0"])
 
     def test_build_plot_dataset_keeps_same_version_algorithm_ids_distinct(self):
         records = [
@@ -389,8 +407,8 @@ class TestMetricsCommand(unittest.TestCase):
 
     def test_copy_result_metadata_preserves_skipped_timing_stage_for_reports(self):
         record = {
-            "algorithm_id": "algo@81.0.8",
-            "test_date": "2026-01-01",
+            "algorithm_id": "algo@1.0.0",
+            "test_date": "2000-01-01",
         }
         _copy_result_metadata(
             record,
@@ -406,7 +424,7 @@ class TestMetricsCommand(unittest.TestCase):
             },
         )
 
-        dataset = _build_timing_plot_dataset([record], ["algo@81.0.8"])
+        dataset = _build_timing_plot_dataset([record], ["algo@1.0.0"])
 
         self.assertIsNotNone(dataset)
         assert dataset is not None
@@ -414,8 +432,8 @@ class TestMetricsCommand(unittest.TestCase):
 
     def test_extract_timing_breakdown_expands_dependency_components(self):
         result = {
-            "algorithm_id": "algo@81.0.8",
-            "test_date": "2026-01-01",
+            "algorithm_id": "algo@1.0.0",
+            "test_date": "2000-01-01",
             "timing_info_sec": {
                 "total_time": 18.0,
                 "prepare_dependencies": 10.0,
@@ -463,7 +481,7 @@ class TestMetricsCommand(unittest.TestCase):
         self.assertNotIn("dependencies.sibling-algo.unaccounted", breakdown)
         self.assertAlmostEqual(sum(breakdown.values()), 18.0)
 
-        dataset = _build_timing_breakdown_dataset([result], ["algo@81.0.8"])
+        dataset = _build_timing_breakdown_dataset([result], ["algo@1.0.0"])
         self.assertIsNotNone(dataset)
         assert dataset is not None
         self.assertIn("dependencies.child-algo.train", dataset.components)
@@ -472,8 +490,8 @@ class TestMetricsCommand(unittest.TestCase):
 
     def test_extract_timing_breakdown_does_not_emit_opaque_prepare_dependencies(self):
         result = {
-            "algorithm_id": "algo@81.0.8",
-            "test_date": "2026-01-01",
+            "algorithm_id": "algo@1.0.0",
+            "test_date": "2000-01-01",
             "timing_info_sec": {
                 "prepare_dependencies": 2.0,
                 "package_predict_params": 3.0,
@@ -486,8 +504,8 @@ class TestMetricsCommand(unittest.TestCase):
 
     def test_extract_timing_breakdown_keeps_dependency_overhead_when_dependency_total_is_zero(self):
         result = {
-            "algorithm_id": "algo@81.0.8",
-            "test_date": "2026-01-01",
+            "algorithm_id": "algo@1.0.0",
+            "test_date": "2000-01-01",
             "timing_info_sec": {
                 "total_time": 10.0,
                 "prepare_dependencies": 5.0,
@@ -514,8 +532,8 @@ class TestMetricsCommand(unittest.TestCase):
 
     def test_extract_timing_breakdown_omits_skipped_stage_bookkeeping(self):
         result = {
-            "algorithm_id": "algo@81.0.8",
-            "test_date": "2026-01-01",
+            "algorithm_id": "algo@1.0.0",
+            "test_date": "2000-01-01",
             "timing_info_sec": {
                 "total_time": 10.003,
                 "package_predict_params": 0.003,
@@ -576,35 +594,35 @@ class TestMetricsCommand(unittest.TestCase):
     def test_build_timing_plot_dataset_and_summary(self):
         records = [
             {
-                "algorithm_id": "algo@81.0.8",
-                "test_date": "2026-01-01",
+                "algorithm_id": "algo@1.0.0",
+                "test_date": "2000-01-01",
                 "timing_info_sec": {"total_time": 12.5, "predict": 10.0, "evaluate": 2.0, "performance_test": 0.0},
             },
             {
-                "algorithm_id": "algo@81.0.8",
-                "test_date": "2026-01-02",
+                "algorithm_id": "algo@1.0.0",
+                "test_date": "2000-01-02",
                 "timing_info_sec": {"total_time": 13.5, "predict": 11.0, "evaluate": 2.0, "performance_test": 0.0},
             },
             {
-                "algorithm_id": "algo@82.2.34",
-                "test_date": "2026-01-01",
+                "algorithm_id": "algo@2.0.0",
+                "test_date": "2000-01-01",
                 "timing_info_sec": {"total_time": 18.75, "predict": 15.0, "evaluate": 3.0, "performance_test": 0.0},
             },
             {
-                "algorithm_id": "algo@82.2.34",
-                "test_date": "2026-01-02",
+                "algorithm_id": "algo@2.0.0",
+                "test_date": "2000-01-02",
                 "timing_info_sec": {"total_time": 19.25, "predict": 16.0, "evaluate": 3.0, "performance_test": 0.0},
             },
         ]
 
-        dataset = _build_timing_plot_dataset(records, ["algo@81.0.8", "algo@82.2.34"])
+        dataset = _build_timing_plot_dataset(records, ["algo@1.0.0", "algo@2.0.0"])
         self.assertIsNotNone(dataset)
         assert dataset is not None
         self.assertEqual(dataset.metrics, ["total_pipeline", "predict", "evaluate"])
         self.assertNotIn("performance_test", dataset.metrics)
-        self.assertEqual(list(dataset.df["algorithm_id"].cat.categories), ["algo@81.0.8", "algo@82.2.34"])
+        self.assertEqual(list(dataset.df["algorithm_id"].cat.categories), ["algo@1.0.0", "algo@2.0.0"])
 
-        lines = _build_timing_summary_lines(dataset, ["algo@81.0.8", "algo@82.2.34"], "algo@81.0.8")
+        lines = _build_timing_summary_lines(dataset, ["algo@1.0.0", "algo@2.0.0"], "algo@1.0.0")
         joined = "\n".join(lines)
         self.assertIn("Pipeline Performance Summary", joined)
         self.assertIn("total_pipeline", joined)
@@ -642,7 +660,7 @@ class TestMetricsCommand(unittest.TestCase):
                 },
                 "package_predict_params": {
                     "skipped": "Because cache was available",
-                    "sources": ["s3://bucket/cache/algo-2026-01-01-abc123de.parameters.zip"],
+                    "sources": ["s3://bucket/cache/algo-2000-01-01-abc123de.parameters.zip"],
                 },
             }
         )
@@ -656,15 +674,15 @@ class TestMetricsCommand(unittest.TestCase):
                 },
                 "package_predict_params": {
                     "skipped": "Because cache was available",
-                    "sources": ["s3://bucket/cache/algo-2026-01-02-fed987ab.parameters.zip"],
+                    "sources": ["s3://bucket/cache/algo-2000-01-02-fed987ab.parameters.zip"],
                 },
             }
         )
 
         lines = _build_cache_usage_lines(
             [
-                {"algorithm_id": "algo@1", "test_date": "2026-01-01", "cache_usage": usage_one},
-                {"algorithm_id": "algo@1", "test_date": "2026-01-02", "cache_usage": usage_two},
+                {"algorithm_id": "algo@1", "test_date": "2000-01-01", "cache_usage": usage_one},
+                {"algorithm_id": "algo@1", "test_date": "2000-01-02", "cache_usage": usage_two},
             ]
         )
 
@@ -702,14 +720,14 @@ class TestMetricsCommand(unittest.TestCase):
     def test_build_plot_dataset_rejects_inconsistent_online_baseline_values(self):
         records = [
             {
-                "algorithm_id": "algo@82.2.34",
-                "test_date": "2026-01-01",
+                "algorithm_id": "algo@2.0.0",
+                "test_date": "2000-01-01",
                 "roc_auc": 0.82,
                 "algorithm.roc_auc": 0.81,
             },
             {
-                "algorithm_id": "algo@83.0.0",
-                "test_date": "2026-01-01",
+                "algorithm_id": "algo@3.0.0",
+                "test_date": "2000-01-01",
                 "roc_auc": 0.83,
                 "algorithm.roc_auc": 0.80,
             },
@@ -719,7 +737,7 @@ class TestMetricsCommand(unittest.TestCase):
             _build_plot_dataset(
                 records=records,
                 metrics=["roc_auc"],
-                explicit_algorithm_ids=["algo@82.2.34", "algo@83.0.0"],
+                explicit_algorithm_ids=["algo@2.0.0", "algo@3.0.0"],
                 relative_baseline="online:algorithm",
             )
 
@@ -733,15 +751,15 @@ class TestMetricsCommand(unittest.TestCase):
         lines = _build_header_lines(
             source_root="/tmp/results",
             source_files=12,
-            treatment_algorithm_ids=["example-topk-algorithm@8.0.0"],
+            treatment_algorithm_ids=["example-topk@1.0.0"],
             baseline_label="online:algorithm",
             baseline_description="Current production online scorer.",
-            treatment_descriptions={"example-topk-algorithm@8.0.0": "Candidate with example retrieval changes."},
-            from_last_test_date="2026-03-19",
-            to_last_test_date="2026-03-25",
+            treatment_descriptions={"example-topk@1.0.0": "Candidate with article retrieval changes."},
+            from_last_test_date="2000-03-19",
+            to_last_test_date="2000-03-25",
             n_dates=6,
-            date_min="2026-03-19",
-            date_max="2026-03-25",
+            date_min="2000-03-19",
+            date_max="2000-03-25",
             metrics=["roc_auc", "ndcg_at_10", "mean_throughput", "p95", "p99"],
         )
 
@@ -753,15 +771,15 @@ class TestMetricsCommand(unittest.TestCase):
         self.assertIn("Description:", joined)
         self.assertIn("online:algorithm", joined)
         self.assertIn("Current production online scorer.", joined)
-        self.assertIn("example-topk-algorithm@8.0.0", joined)
-        self.assertIn("Candidate with example retrieval changes.", joined)
+        self.assertIn("example-topk@1.0.0", joined)
+        self.assertIn("Candidate with article retrieval changes.", joined)
         self.assertNotIn("Baseline Desc.:", joined)
         self.assertNotIn("Treatment Desc.:", joined)
         self.assertIn("Execution Parameters", joined)
         self.assertIn("Test Date Range:", joined)
-        self.assertIn("2026-03-19 .. 2026-03-25", joined)
+        self.assertIn("2000-03-19 .. 2000-03-25", joined)
         self.assertIn("Common Days:", joined)
-        self.assertIn("6 (2026-03-19 .. 2026-03-25)", joined)
+        self.assertIn("6 (2000-03-19 .. 2000-03-25)", joined)
         self.assertIn("Source Data", joined)
         self.assertIn("Files:", joined)
         self.assertIn("12 result.json", joined)
@@ -769,12 +787,12 @@ class TestMetricsCommand(unittest.TestCase):
         self.assertIn("roc_auc, ndcg_at_10, mean_throughput, p95, p99", joined)
 
     def test_build_specification_lines_includes_eval_spec_and_treatment_commit(self):
-        self.assertEqual(_git_commit_from_git_describe("7.3.11-4-gc5709d7"), "c5709d7")
-        self.assertIsNone(_git_commit_from_git_describe("7.3.12"))
+        self.assertEqual(_git_commit_from_git_describe("1.0.0-1-gabc1234"), "abc1234")
+        self.assertIsNone(_git_commit_from_git_describe("2.0.0"))
 
         lines = _build_specification_lines(
-            generated_at="2026-03-27 15:32 CET",
-            generated_with="hotvect 10.13.7",
+            generated_at="2000-03-27 15:32 CET",
+            generated_with="hotvect 1.0.0",
             evaluation_specification={
                 "evaluation_function": {
                     "name": "standard_evaluation",
@@ -792,9 +810,9 @@ class TestMetricsCommand(unittest.TestCase):
             },
             baseline_specs=[
                 AlgorithmSpecification(
-                    algorithm_id="example-topk-algorithm@8.0.0",
-                    hotvect_version="9.34.0",
-                    git_describe="8.0.0",
+                    algorithm_id="example-topk@1.0.0",
+                    hotvect_version="1.0.0",
+                    git_describe="1.0.0",
                     git_commit=None,
                     algorithm_parameters=None,
                     override_status="not supplied",
@@ -804,10 +822,10 @@ class TestMetricsCommand(unittest.TestCase):
             ],
             treatment_specs=[
                 AlgorithmSpecification(
-                    algorithm_id="anchored-article-topk@9.0.0",
-                    hotvect_version="9.35.0",
-                    git_describe="7.3.11-4-gc5709d7",
-                    git_commit="c5709d7",
+                    algorithm_id="example-topk@2.0.0",
+                    hotvect_version="1.0.0",
+                    git_describe="1.0.0-1-gabc1234",
+                    git_commit="abc1234",
                     algorithm_parameters={"enable_rerank": True},
                     override_status="supplied",
                     override_files=("candidate.override.json",),
@@ -822,7 +840,7 @@ class TestMetricsCommand(unittest.TestCase):
         joined = "\n".join(lines)
         self.assertIn("Report Generation", joined)
         self.assertIn("Generated At:", joined)
-        self.assertIn("hotvect 10.13.7", joined)
+        self.assertIn("hotvect 1.0.0", joined)
         self.assertIn("Evaluation Specification", joined)
         self.assertIn("Function:", joined)
         self.assertIn("standard_evaluation", joined)
@@ -844,7 +862,7 @@ class TestMetricsCommand(unittest.TestCase):
         self.assertIn("Contract:", joined)
         self.assertIn("instance_type=ml.c7i.4xlarge", joined)
         self.assertIn("Baseline Specification", joined)
-        self.assertIn("example-topk-algorithm@8.0.0", joined)
+        self.assertIn("example-topk@1.0.0", joined)
         self.assertIn("Override Status:", joined)
         self.assertIn("not supplied", joined)
         self.assertIn("Code Dirty:", joined)
@@ -857,14 +875,14 @@ class TestMetricsCommand(unittest.TestCase):
         self.assertIn("Git Describe:", joined)
         self.assertIn("Git Commit:", joined)
         self.assertIn("Treatment Specification", joined)
-        self.assertIn("anchored-article-topk@9.0.0", joined)
+        self.assertIn("example-topk@2.0.0", joined)
         self.assertIn("Algorithm Params:", joined)
         self.assertIn("enable_rerank=true", joined)
         self.assertIn("candidate.override.json", joined)
         self.assertIn("force candidate test parameter", joined)
         self.assertIn("hotvect_execution_parameters.with_parameter", joined)
         self.assertIn("not final: override status is supplied", joined)
-        self.assertIn("c5709d7", joined)
+        self.assertIn("abc1234", joined)
 
     def test_metrics_plot_paginates_large_specification(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -877,7 +895,7 @@ class TestMetricsCommand(unittest.TestCase):
                     json.dumps(
                         {
                             "algorithm_id": algorithm_id,
-                            "test_data_time": "2026-01-01",
+                            "test_data_time": "2000-01-01",
                             "algorithm_definition": {
                                 "algorithm_parameters": {
                                     "instance_type": "ml.r7i.4xlarge",
@@ -1291,13 +1309,13 @@ class TestMetricsCommand(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
             result_files = []
-            for version, samples in (("81.0.8", 100000), ("82.2.34", 200000)):
+            for version, samples in (("1.0.0", 100000), ("2.0.0", 200000)):
                 result_file = temp_path / f"{version}.result.json"
                 result_file.write_text(
                     json.dumps(
                         {
                             "algorithm_id": f"algo@{version}",
-                            "test_data_time": "2026-01-01",
+                            "test_data_time": "2000-01-01",
                             "algorithm_definition": {
                                 "hotvect_execution_parameters": {
                                     "performance-test": {"enabled": True, "samples": samples},
@@ -1336,10 +1354,10 @@ class TestMetricsCommand(unittest.TestCase):
                     "--table-out",
                     str(table_out),
                     "--algorithm-ids",
-                    "algo@81.0.8",
-                    "algo@82.2.34",
+                    "algo@1.0.0",
+                    "algo@2.0.0",
                     "--relative-baseline",
-                    "algo@81.0.8",
+                    "algo@1.0.0",
                     "--metrics",
                     "ndcg_at_10",
                     "p95",
@@ -1363,37 +1381,37 @@ class TestMetricsCommand(unittest.TestCase):
 
     def test_build_provenance_lines_includes_source_metadata(self):
         self.assertEqual(
-            _source_sagemaker_job_from_path("s3://bucket/base/ml-job-2026-01-05/algo@1.0.0/result.json"),
-            "ml-job-2026-01-05",
+            _source_sagemaker_job_from_path("s3://bucket/base/ml-job-2000-01-05/algo@1.0.0/result.json"),
+            "ml-job-2000-01-05",
         )
         self.assertIsNone(
-            _source_sagemaker_job_from_path("/tmp/results/meta/algo@1.0.0/last_test_date_2026-01-05/result.json")
+            _source_sagemaker_job_from_path("/tmp/results/meta/algo@1.0.0/last_test_date_2000-01-05/result.json")
         )
 
         lines = _build_provenance_lines(
             [
                 {
                     "algorithm_id": "algo@1.0.0",
-                    "test_date": "2026-01-05",
-                    "source_result_file": "/tmp/downloaded/ml-job-2026-01-05/algo@1.0.0/result.json",
-                    "source_result_uri": "s3://bucket/base/ml-job-2026-01-05/algo@1.0.0/result.json",
-                    "source_sagemaker_job_name": "ml-job-2026-01-05",
-                    "parameter_version": "last_test_date_2026-01-05",
+                    "test_date": "2000-01-05",
+                    "source_result_file": "/tmp/downloaded/ml-job-2000-01-05/algo@1.0.0/result.json",
+                    "source_result_uri": "s3://bucket/base/ml-job-2000-01-05/algo@1.0.0/result.json",
+                    "source_sagemaker_job_name": "ml-job-2000-01-05",
+                    "parameter_version": "last_test_date_2000-01-05",
                     "source_parameter_uri": (
-                        "s3://bucket/params/last_test_date_2026-01-05/"
-                        "algo-2026-01-05-abc123de-catalog-fed987ab.parameters.zip"
+                        "s3://bucket/params/last_test_date_2000-01-05/"
+                        "algo-2000-01-05-abc123de-catalog-fed987ab.parameters.zip"
                     ),
                 },
                 {
                     "algorithm_id": "algo@1.0.1",
-                    "test_date": "2026-01-06",
-                    "source_result_file": "/tmp/downloaded/ml-job-2026-01-06/algo@1.0.1/result.json",
-                    "source_result_uri": "s3://bucket/base/ml-job-2026-01-06/algo@1.0.1/result.json",
-                    "source_sagemaker_job_name": "ml-job-2026-01-06",
-                    "parameter_version": "last_test_date_2026-01-06",
+                    "test_date": "2000-01-06",
+                    "source_result_file": "/tmp/downloaded/ml-job-2000-01-06/algo@1.0.1/result.json",
+                    "source_result_uri": "s3://bucket/base/ml-job-2000-01-06/algo@1.0.1/result.json",
+                    "source_sagemaker_job_name": "ml-job-2000-01-06",
+                    "parameter_version": "last_test_date_2000-01-06",
                     "source_parameter_uri": (
-                        "s3://bucket/params/last_test_date_2026-01-06/"
-                        "algo-2026-01-06-fed987ab-catalog-abc123de.parameters.zip"
+                        "s3://bucket/params/last_test_date_2000-01-06/"
+                        "algo-2000-01-06-fed987ab-catalog-abc123de.parameters.zip"
                     ),
                 },
             ]
@@ -1413,7 +1431,7 @@ class TestMetricsCommand(unittest.TestCase):
         self.assertIn("Param Pattern:", joined)
         self.assertIn("<parameter_version>/algo-<test_date>-<hash>-catalog-<hash>.parameters.zip", joined)
         self.assertIn("SageMaker Jobs:", joined)
-        self.assertIn("ml-job-2026-01-05", joined)
+        self.assertIn("ml-job-2000-01-05", joined)
         self.assertIn("algo@1.0.0", joined)
 
     def test_register_parser(self):
@@ -1447,7 +1465,7 @@ class TestMetricsCommand(unittest.TestCase):
     def test_compare_quality_single_day(self, mock_stdout):
         control = {
             "algorithm_id": "algo@1.0.0",
-            "test_data_time": "2026-01-05",
+            "test_data_time": "2000-01-05",
             "evaluate": {
                 "ndcg_at_10": 0.1,
                 "roc_auc": {"mean": 0.8},
@@ -1456,7 +1474,7 @@ class TestMetricsCommand(unittest.TestCase):
         }
         treatment = {
             "algorithm_id": "algo@1.0.1",
-            "test_data_time": "2026-01-05",
+            "test_data_time": "2000-01-05T02:00:00+02:00",
             "evaluate": {
                 "ndcg_at_10": 0.11,
                 "roc_auc": {"mean": 0.82},
@@ -1482,6 +1500,7 @@ class TestMetricsCommand(unittest.TestCase):
             self.assertIn("ndcg_at_10", payload["metrics"])
             self.assertIn("roc_auc", payload["metrics"])
             self.assertAlmostEqual(payload["metrics"]["roc_auc"]["absolute_change"], 0.02, places=10)
+            self.assertEqual(payload["dates_used"], ["2000-01-05"])
         finally:
             os.unlink(control_path)
             os.unlink(treatment_path)
@@ -1490,7 +1509,7 @@ class TestMetricsCommand(unittest.TestCase):
     def test_compare_system_single_day(self, mock_stdout):
         control = {
             "algorithm_id": "algo@1.0.0",
-            "test_data_time": "2026-01-05",
+            "test_data_time": "2000-01-05",
             "performance_test": {
                 "max_memory_usage": 1000.0,
                 "response_time_metrics": {
@@ -1506,7 +1525,7 @@ class TestMetricsCommand(unittest.TestCase):
         }
         treatment = {
             "algorithm_id": "algo@1.0.1",
-            "test_data_time": "2026-01-05",
+            "test_data_time": "2000-01-05T02:00:00+02:00",
             "performance_test": {
                 "max_memory_usage": 900.0,
                 "response_time_metrics": {
@@ -1538,9 +1557,104 @@ class TestMetricsCommand(unittest.TestCase):
             self.assertIn("metrics", payload)
             self.assertIn("max_memory_usage", payload["metrics"])
             self.assertAlmostEqual(payload["metrics"]["max_memory_usage"]["absolute_change"], -100.0, places=10)
+            self.assertEqual(payload["dates_used"], ["2000-01-05"])
         finally:
             os.unlink(control_path)
             os.unlink(treatment_path)
+
+    def test_compare_reports_read_mixed_v11_and_v12_result_directories(self):
+        from hotvect.extra.cli import main
+
+        with tempfile.TemporaryDirectory() as td:
+            for algorithm_id, directory, test_time, score, generator_field in (
+                (
+                    "algo@1.0.0",
+                    "last_train_date_2000-01-04-last_test_date_2000-01-05",
+                    "2000-01-05",
+                    0.8,
+                    "generator_factory_classname",
+                ),
+                (
+                    "algo@1.0.1",
+                    "training_cutoff_time_20000105T000000Z",
+                    "2000-01-05T00:00:00Z",
+                    0.82,
+                    "snapshot_generator_factory_classname",
+                ),
+            ):
+                result = Path(td) / algorithm_id / directory / "result.json"
+                result.parent.mkdir(parents=True)
+                result.write_text(
+                    json.dumps(
+                        {
+                            "algorithm_id": algorithm_id,
+                            "test_data_time": test_time,
+                            "algorithm_definition": {generator_field: "example.StateFactory"},
+                            "evaluate": {"roc_auc": score},
+                            "performance_test": {
+                                "max_memory_usage": 1000.0,
+                                "mean_throughput": 480.0,
+                                "response_time_metrics": {"p50": {"mean": 10.0}},
+                            },
+                        }
+                    )
+                )
+            for command in ("compare-quality", "compare-system"):
+                with self.subTest(command=command):
+                    with (
+                        patch(
+                            "sys.argv",
+                            [
+                                "hv-ext",
+                                "metrics",
+                                command,
+                                "--output-base-dir",
+                                td,
+                                "--control",
+                                "algo@1.0.0",
+                                "--treatment",
+                                "algo@1.0.1",
+                            ],
+                        ),
+                        patch("sys.stdout", new_callable=StringIO) as stdout,
+                    ):
+                        main()
+                    payload = json.loads(stdout.getvalue())
+                    self.assertEqual(payload["dates_used"], ["2000-01-05"])
+                    self.assertEqual(payload["n_dates"], 1)
+                    self.assertIn("roc_auc" if command == "compare-quality" else "max_memory_usage", payload["metrics"])
+
+    def test_single_file_comparisons_reject_different_or_naive_test_times(self):
+        from hotvect.extra.cli import main
+
+        result = {
+            "algorithm_id": "algo@1.0.0",
+            "test_data_time": "2000-01-05",
+            "evaluate": {"roc_auc": 0.8},
+            "performance_test": {
+                "max_memory_usage": 1000.0,
+                "response_time_metrics": {
+                    "mean_throughput": {"mean": 480.0},
+                    **{metric: {"mean": 10.0} for metric in ("mean", "p50", "p75", "p95", "p99", "p999")},
+                },
+            },
+        }
+        with tempfile.TemporaryDirectory() as td:
+            control = Path(td) / "control.json"
+            treatment = Path(td) / "treatment.json"
+            control.write_text(json.dumps(result))
+            for command in ("compare-quality", "compare-system"):
+                for timestamp in ("2000-01-05T01:00:00Z", "2000-01-05T00:00:00"):
+                    with self.subTest(command=command, timestamp=timestamp):
+                        treatment.write_text(json.dumps({**result, "test_data_time": timestamp}))
+                        with (
+                            patch("sys.argv", ["hv-ext", "metrics", command, str(control), str(treatment)]),
+                            patch("sys.stderr", new_callable=StringIO) as stderr,
+                            self.assertRaises(SystemExit) as failure,
+                        ):
+                            main()
+                        self.assertEqual(failure.exception.code, 1)
+                        self.assertIn("test_data_time", stderr.getvalue())
 
     @patch("sys.stdout", new_callable=StringIO)
     def test_compare_system_single_day_one_shot_result_format(self, mock_stdout):

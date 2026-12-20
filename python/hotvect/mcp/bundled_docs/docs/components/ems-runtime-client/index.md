@@ -56,6 +56,11 @@ refresh lock.
 EMS slot reads are independent HTTP operations. Complete local publication prevents a process-local partial update,
 but it does not turn those reads into a transactional EMS snapshot.
 
+The runtime keys each configured root and reachable slot by `project/slot` when the root declares a project,
+and by the bare slot name otherwise. The status inventory and per-invocation assignments use those same keys.
+This lets two projects select different variants of a slot in one JVM while reusing shared algorithms by
+`name@version`. See [Choose the EMS slot namespace](../../guides/connect-online-runtime-to-ems/index.md#choose-the-ems-slot-namespace).
+
 ## Artifact resolution and reuse
 
 The runtime converts the EMS response into exact algorithm identities and optional parameter identities. Its internal
@@ -65,12 +70,19 @@ graph repository then:
 - reuses every live graph whose artifact, parameter, and effective dependency identities are unchanged;
 - resolves exact shared dependency IDs through one snapshot-wide canonical artifact/classloader catalog;
 - interns identical static shared nodes across all root compositions while parent graphs or preparation scopes retain them;
-- downloads a new parameter package when a parameter identity is selected;
+- retains downloaded parameter ZIPs while their preparations or loaded graphs own them, reusing the same algorithm
+  name/version, parameter ID, and source URI when a dependency change requires a new parent graph;
 - supplies application-provided dependency overrides during construction;
 - closes each retired generation asynchronously after its last invocation lease is released, closing graph-owned
   algorithms before their dependencies and artifact/classloader resources;
 - removes each owner from the reuse registry before closing it, without relying on garbage collection;
 - waits for all current and retired generations to finish cleanup during runtime shutdown.
+
+Private children are bundled into their parent's parameter ZIP, so even a lightweight parent may own a large model
+archive. A shared child update rebuilds the dependent graph while reusing that unchanged ZIP. This saves downloads;
+model construction still runs. The ZIP is deleted after its last preparation or graph owner releases it, including
+owners from failed preparations and retired generations. This cache lasts for the runtime's lifetime and needs no
+operator configuration. Unchanged shared graphs already remain reusable independently of their parents.
 
 All algorithms referenced by the default variant and active experiments must resolve before the new snapshot is
 installed. Every resolved definition must be a committed release without `hyperparameter_version`; that field is
@@ -98,11 +110,38 @@ The value is the number of seconds since `algorithm-parameters.json.ran_at`. Its
 | `AlgorithmParameterId` | Loaded parameter ID |
 
 No gauge is registered for an instance without parameter metadata. A registered gauge reports `-1` when `ran_at` is
-unavailable. Its lifetime follows the internally owned runtime identity.
+unavailable. A shared state revision has its own gauge. Its previous revision can remain visible while
+in-flight requests still own the previous graph.
 
 This metric measures parameter age, not EMS refresh age. `HotvectServingRuntime.status()` reports whether a complete
 generation is active, its generation and activation age, preparation duration, reachable slot assignments, and the
 latest runtime-wide refresh failure.
+
+## Incremental shared state
+
+For patch-enabled shared children, EMS 15.2.0 selects the exact target parameter. The
+`latest-algorithm-parameter` response includes the available bootstrap snapshot and revisions needed to
+reconstruct that target. Preparation retains the target and inventory from that same response; a publication
+during preparation takes effect on the next refresh. Historical reads use `latest-snapshot?through=...` and
+`parameter-revisions?from=...&through=...`; revision bounds mean `from < cutoff <= through`.
+Alternate productions at the same cutoff are alternatives,
+not additional updates. Algorithm name/version and the logical patch base are the compatibility contract.
+
+A running pod reuses its loaded immutable state and applies missing transitions. Cold starts need a retained
+snapshot and connected chain. Missing predecessors fail preparation, preserve the active graph and expose a refresh
+failure; the next refresh retries even if the target ID is unchanged. A newer complete snapshot can heal a gap.
+S3 supplies bytes for the URIs in that inventory. The preparation pass releases its staged snapshot and
+patch ZIPs on completion or failure. Each active graph retains the constructed state and its classloader
+for the lifetime of its invocations.
+
+Offline files can include `parameter_revisions`, keyed by `name@version`, containing the retained registration
+records (`algorithm_parameter_id`, `training_cutoff_time`, `artifact_type`, `base_training_cutoff_time`,
+`absolute_s3_path`). The shared binding identifies the bootstrap snapshot. The inventory is frozen before row
+processing. Fixed offline compositions can instead discover a conventional `file://` directory or `s3://` prefix
+through `parameter_store`. Offline preparation freezes that discovery into the same revision schema and stages local
+patches for remote execution. Explicit candidate dependencies use request-time selection; the generated offline
+document identifies them with `parameter_overrides`. This does not change online EMS discovery. See
+[unregistered feature-state backtests](../../guides/slot-evaluation/index.md#backtest-an-unregistered-feature-state).
 
 ## Request path
 
@@ -118,8 +157,8 @@ flowchart LR
     ramp --> selected["Root algorithm in retained graph"]
 ```
 
-The first applicable rule determines the selected variant for each root or nested dependency slot. Stage 2 requires
-every variant to select exactly one algorithm. The runtime resolves the resulting complete composition and keeps its
+The first applicable rule determines the selected variant for each root or nested dependency slot. Each
+variant selects one algorithm. The runtime resolves the resulting complete composition and keeps its
 immutable generation reachable throughout the synchronous algorithm invocation. It then returns an
 `AlgorithmExecution` containing the algorithm response and immutable serving metadata.
 

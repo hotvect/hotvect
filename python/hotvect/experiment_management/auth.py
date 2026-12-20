@@ -13,7 +13,7 @@ TokenProvider = Callable[[], str]
 
 
 class SecretsManagerAuth(AuthBase):
-    def __init__(self, secret_id: str, *, region_name: str = "eu-central-1"):
+    def __init__(self, secret_id: str, *, region_name: str | None = None):
         self._secret_id = secret_id
         self._region_name = region_name
 
@@ -36,7 +36,7 @@ class TokenProviderAuth(AuthBase):
 @dataclass(frozen=True)
 class CommandTokenProvider:
     """
-    Token provider that executes a command (e.g. `ztoken token -n ems`) and caches the result.
+    Token provider that executes a command (e.g. `get-ems-token`) and caches the result.
 
     This mirrors Claude Code's `apiKeyHelper` behavior: shell out to a helper to obtain a token
     and reuse it for a configured TTL.

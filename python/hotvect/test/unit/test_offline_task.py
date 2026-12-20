@@ -2,14 +2,71 @@ from pathlib import Path
 
 import pytest
 
-from hotvect.offline_task import (
+from hotvect.offline.task import (
     DirectAlgorithmSource,
+    EmsHistorySource,
     EmsSnapshotSource,
     FixedCompositionSource,
     OfflineTaskSpec,
     build_offline_task_main_args,
     resolve_offline_algorithm_source,
 )
+
+
+@pytest.mark.parametrize("task", ["generate-snapshot", "generate-patch"])
+def test_generate_snapshot_uses_one_structured_request(task):
+    args = build_offline_task_main_args(
+        OfflineTaskSpec(
+            task=task,
+            metadata_path=Path("metadata"),
+            algorithm_source=DirectAlgorithmSource(Path("algorithm.jar"), "state"),
+            generation_request_path=Path("request.json"),
+        )
+    )
+    assert args[-2:] == ["--request", "request.json"]
+    assert "--source" not in args
+    assert "--dest" not in args
+
+
+@pytest.mark.parametrize("task", ["generate-snapshot", "generate-patch"])
+def test_generate_snapshot_rejects_separate_source_and_destination(task):
+    with pytest.raises(ValueError, match="belong in its generation request"):
+        build_offline_task_main_args(
+            OfflineTaskSpec(
+                task=task,
+                metadata_path=Path("metadata"),
+                algorithm_source=DirectAlgorithmSource(Path("algorithm.jar"), "state"),
+                generation_request_path=Path("request.json"),
+                source_path=Path("inputs"),
+            )
+        )
+
+
+def test_generate_state_preserves_legacy_source_and_destination():
+    source = '{"events":["a.jsonl","b.jsonl"]}'
+    args = build_offline_task_main_args(
+        OfflineTaskSpec(
+            task="generate-state",
+            metadata_path=Path("metadata"),
+            algorithm_source=DirectAlgorithmSource(Path("algorithm.jar"), "state"),
+            source_path=Path(source),
+            dest_path=Path("generated"),
+        )
+    )
+    assert args[-4:] == ["--dest", "generated", "--source", source]
+    assert "--request" not in args
+
+
+def test_generate_state_rejects_request():
+    with pytest.raises(ValueError, match="only supported for generate-snapshot"):
+        build_offline_task_main_args(
+            OfflineTaskSpec(
+                task="generate-state",
+                metadata_path=Path("metadata"),
+                algorithm_source=DirectAlgorithmSource(Path("algorithm.jar"), "state"),
+                generation_request_path=Path("request.json"),
+            )
+        )
 
 
 def _encode_spec(**overrides) -> OfflineTaskSpec:
@@ -94,23 +151,25 @@ def test_ems_predict_builds_synthetic_state_arguments_without_local_algorithm() 
     assert "--algorithm-definition" not in args
 
 
-def test_fixed_composition_predict_builds_arguments_without_assignment_or_local_root() -> None:
+@pytest.mark.parametrize("task", ["encode", "audit", "predict"])
+def test_fixed_composition_builds_arguments_without_assignment_or_local_root(task) -> None:
     args = build_offline_task_main_args(
         OfflineTaskSpec(
-            task="predict",
+            task=task,
             metadata_path=Path("metadata"),
             algorithm_source=FixedCompositionSource(
                 Path("composition.json"),
                 (Path("domain-a.jar"), Path("domain-b.jar")),
             ),
             source_path=Path("requests.jsonl"),
+            dest_schema_description_path=Path("schema") if task == "encode" else None,
             dest_path=Path("predictions"),
         )
     )
 
     assert args[:8] == [
         "com.hotvect.offlineutils.commandline.Main",
-        "predict",
+        task,
         "--composition",
         "composition.json",
         "--domain-model-jar",
@@ -174,7 +233,7 @@ def test_fixed_composition_performance_test_builds_arguments_without_local_algor
     assert "--parameters" not in args
 
 
-@pytest.mark.parametrize("task", ["predict", "performance-test"])
+@pytest.mark.parametrize("task", ["encode", "audit", "predict", "performance-test"])
 def test_direct_source_retains_domain_model_jars_and_builds_arguments(task: str) -> None:
     domain_model_jars = (Path("domain-a.jar"), Path("domain-b.jar"))
     source = resolve_offline_algorithm_source(
@@ -201,7 +260,8 @@ def test_direct_source_retains_domain_model_jars_and_builds_arguments(task: str)
             metadata_path=Path("metadata"),
             algorithm_source=source,
             source_path=Path("requests.jsonl"),
-            dest_path=Path("predictions") if task == "predict" else None,
+            dest_schema_description_path=Path("schema") if task == "encode" else None,
+            dest_path=Path("output") if task != "performance-test" else None,
         )
     )
     assert args[args.index("--algorithm-jar") : args.index("--metadata-path")] == [
@@ -219,7 +279,7 @@ def test_direct_source_retains_domain_model_jars_and_builds_arguments(task: str)
 def test_direct_domain_model_jars_are_rejected_for_unsupported_tasks() -> None:
     with pytest.raises(ValueError, match="only for predict and performance-test"):
         resolve_offline_algorithm_source(
-            task="audit",
+            task="generate-snapshot",
             algorithm_jar_path=Path("algorithm.jar"),
             algorithm_definition_arg="ranker",
             parameter_path=None,
@@ -262,7 +322,7 @@ def test_ems_predict_rejects_conflicting_or_incomplete_sources(overrides: dict, 
 @pytest.mark.parametrize(
     "overrides, message",
     [
-        ({"task": "audit"}, "only for predict"),
+        ({"task": "generate-snapshot"}, "only for predict"),
         ({"algorithm_jar_path": Path("algorithm.jar")}, "cannot be combined"),
         ({"parameter_path": Path("parameters.zip")}, "selects parameters"),
         ({"ems_slot": "product-ranking"}, "mutually exclusive"),
@@ -286,3 +346,72 @@ def test_fixed_composition_predict_rejects_conflicting_sources(overrides: dict, 
 
     with pytest.raises(ValueError, match=message):
         resolve_offline_algorithm_source(**values)
+
+
+def test_recorded_selection_replay_builds_explicit_predict_flag():
+    source = EmsHistorySource("root", Path("history.json"), "/occurred_at", debug_data_json_pointer="/metadata/debug")
+    args = build_offline_task_main_args(
+        OfflineTaskSpec(
+            task="predict",
+            metadata_path=Path("metadata"),
+            algorithm_source=source,
+            source_path=Path("requests.jsonl"),
+            dest_path=Path("predictions"),
+        )
+    )
+    assert "--ems-history" in args
+    assert args[args.index("--debug-data-json-pointer") + 1] == "/metadata/debug"
+    assert "--assignment-key-json-pointer" not in args
+    assert "history.json" in args
+    assert args[args.index("--request-time-json-pointer") + 1] == "/occurred_at"
+    with pytest.raises(ValueError, match="candidate performance-test"):
+        build_offline_task_main_args(
+            OfflineTaskSpec(
+                task="performance-test",
+                metadata_path=Path("metadata"),
+                algorithm_source=source,
+            )
+        )
+
+
+def test_candidate_history_performance_uses_common_source_and_task_builders():
+    source = resolve_offline_algorithm_source(
+        task="performance-test",
+        algorithm_jar_path=Path("candidate.jar"),
+        algorithm_definition_arg="candidate",
+        parameter_path=Path("parameters.zip"),
+        composition_path=None,
+        ems_slot="search",
+        ems_state_path=None,
+        assignment_key_json_pointer="/customer",
+        domain_model_jars=(),
+        ems_history_path=Path("history.json"),
+        request_time_json_pointer="/at",
+    )
+    args = build_offline_task_main_args(
+        OfflineTaskSpec(
+            task="performance-test",
+            metadata_path=Path("metadata"),
+            algorithm_source=source,
+            source_path=Path("requests.jsonl"),
+            samples=3,
+        )
+    )
+    assert args[args.index("--ems-history") + 1] == "history.json"
+    assert args[args.index("--algorithm-jar") + 1] == "candidate.jar"
+    assert args[args.index("--parameters") + 1] == "parameters.zip"
+
+
+def test_candidate_history_performance_requires_assignment_key_before_execution():
+    source = EmsHistorySource(
+        "search", Path("history.json"), "/time", root=DirectAlgorithmSource(Path("root.jar"), "root")
+    )
+    with pytest.raises(ValueError, match="requires --assignment-key-json-pointer"):
+        build_offline_task_main_args(
+            OfflineTaskSpec(
+                task="performance-test",
+                metadata_path=Path("metadata"),
+                algorithm_source=source,
+                source_path=Path("requests.jsonl"),
+            )
+        )

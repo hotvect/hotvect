@@ -42,7 +42,7 @@ class ExampleArtifactsTest {
         );
         assertEquals(
                 "com.hotvect.example.product.ProductCatalogStateGeneratorFactory",
-                searchIndex.get("generator_factory_classname").textValue()
+                searchIndex.get("snapshot_generator_factory_classname").textValue()
         );
         assertEquals("example_product_catalog", searchIndex.at("/source_data/product_catalog/data_prefix").textValue());
         assertEquals("example_product_examples", scorer.at("/train_data_spec/data_prefix").textValue());

@@ -71,7 +71,7 @@ class ProgressJsonlReporterTest {
         java.nio.file.Files.createDirectories(source.getParent());
         java.nio.file.Files.writeString(source, "{}\n");
         opts.sourceFiles = Map.of("default", List.of(source.getParent().toFile()));
-        AlgorithmDefinition algorithmDefinition = AlgorithmDefinition.externalAlgorithm("example-ranker");
+        AlgorithmDefinition algorithmDefinition = AlgorithmDefinition.externalAlgorithm("example-article-ranker");
 
         ProgressJsonlReporter reporter = new ProgressJsonlReporter(
                 metricRegistry,
@@ -106,7 +106,7 @@ class ProgressJsonlReporterTest {
         JsonNode begin = OM.readTree(lines.get(0));
         assertEquals("begin", begin.get("event_type").asText());
         assertEquals("encode", begin.get("stage").asText());
-        assertEquals("example-ranker", begin.get("algorithm_name").asText());
+        assertEquals("example-article-ranker", begin.get("algorithm_name").asText());
         assertEquals("2000-04-28", begin.get("current_dt").asText());
         assertEquals(1, begin.get("input_files_total").asLong());
 
@@ -127,7 +127,17 @@ class ProgressJsonlReporterTest {
         assertEquals(3, statusLines.size());
         for (int i = 0; i < statusLines.size(); i++) {
             String statusLine = statusLines.get(i);
-            assertEquals(ProgressJsonlReporter.STATUS_LOG_PREFIX + lines.get(i), statusLine);
+            JsonNode console = OM.readTree(statusLine.substring(ProgressJsonlReporter.STATUS_LOG_PREFIX.length()));
+            JsonNode stored = OM.readTree(lines.get(i));
+            assertEquals(stored.get("event_type"), console.get("event_type"));
+            assertEquals(stored.get("records_processed"), console.get("records_processed"));
+            assertEquals(1, console.get("source_paths_total").asInt());
+            assertEquals("2000-04-28", console.get("first_input_date").asText());
+            assertEquals("2000-04-28", console.get("last_input_date").asText());
+            for (String detail : List.of("source_files", "input_dates", "metrics")) {
+                assertTrue(stored.has(detail));
+                assertNull(console.get(detail));
+            }
         }
     }
 
@@ -138,15 +148,15 @@ class ProgressJsonlReporterTest {
         File metadataDir = tempDir.resolve("batched-encode-metadata").toFile();
         java.nio.file.Files.createDirectories(metadataDir.toPath());
 
-        Path firstSource = tempDir.resolve("dt=2026-04-28/first.jsonl");
-        Path secondSource = tempDir.resolve("dt=2026-04-29/second.jsonl");
+        Path firstSource = tempDir.resolve("dt=2000-04-28/first.jsonl");
+        Path secondSource = tempDir.resolve("dt=2000-04-29/second.jsonl");
         java.nio.file.Files.createDirectories(firstSource.getParent());
         java.nio.file.Files.createDirectories(secondSource.getParent());
         java.nio.file.Files.writeString(firstSource, "{}\n");
         java.nio.file.Files.writeString(secondSource, "{}\n");
 
-        Path firstDestination = tempDir.resolve("encoded/dt=2026-04-28");
-        Path secondDestination = tempDir.resolve("encoded/dt=2026-04-29");
+        Path firstDestination = tempDir.resolve("encoded/dt=2000-04-28");
+        Path secondDestination = tempDir.resolve("encoded/dt=2000-04-29");
         Options opts = new Options();
         opts.metadataLocation = metadataDir;
         opts.sourceDestMappings = List.of(
@@ -160,7 +170,7 @@ class ProgressJsonlReporterTest {
                 metadataDir,
                 "encode",
                 opts,
-                AlgorithmDefinition.externalAlgorithm("article-ranker")
+                AlgorithmDefinition.externalAlgorithm("example-article-ranker")
         );
 
         reporter.start();
@@ -207,8 +217,8 @@ class ProgressJsonlReporterTest {
                 secondSource.toAbsolutePath().toString(),
                 begin.at("/source_files/default/1").asText()
         );
-        assertEquals("2026-04-28", begin.at("/input_dates/0").asText());
-        assertEquals("2026-04-29", begin.at("/input_dates/1").asText());
+        assertEquals("2000-04-28", begin.at("/input_dates/0").asText());
+        assertEquals("2000-04-29", begin.at("/input_dates/1").asText());
         assertTrue(begin.get("current_dt").isNull());
         assertEquals(
                 firstDestination.toAbsolutePath().toString(),
@@ -243,7 +253,7 @@ class ProgressJsonlReporterTest {
 
         Options opts = new Options();
         opts.metadataLocation = metadataDir;
-        AlgorithmDefinition algorithmDefinition = AlgorithmDefinition.externalAlgorithm("example-ranker");
+        AlgorithmDefinition algorithmDefinition = AlgorithmDefinition.externalAlgorithm("example-article-ranker");
 
         ProgressJsonlReporter reporter = new ProgressJsonlReporter(
                 metricRegistry,
@@ -274,7 +284,7 @@ class ProgressJsonlReporterTest {
 
         Options opts = new Options();
         opts.metadataLocation = metadataDir;
-        AlgorithmDefinition algorithmDefinition = AlgorithmDefinition.externalAlgorithm("example-ranker");
+        AlgorithmDefinition algorithmDefinition = AlgorithmDefinition.externalAlgorithm("example-article-ranker");
         ProgressJsonlReporter reporter = new ProgressJsonlReporter(
                 metricRegistry,
                 OM,

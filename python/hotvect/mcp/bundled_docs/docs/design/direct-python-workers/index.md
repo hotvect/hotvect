@@ -25,16 +25,14 @@ Hotvect supports a lower-overhead alternative: **long-lived Python worker proces
 `hotvect-python` supplies the process manager, queueing, shutdown, device assignment, and wire protocol. It does not
 turn an arbitrary Python function into a Hotvect algorithm automatically. The algorithm integration still chooses a
 Python module, converts its typed features into worker payloads, interprets results, and closes the worker manager.
-The current repository contains a TensorFlow worker and a specialized PyTorch text-embedding worker; neither is a
-generic adapter for every TensorFlow or PyTorch model. A different library or payload needs an algorithm-owned worker
-and matching JVM integration.
+The built-in TensorFlow worker uses Hotvect's encoded feature schema. For a different library or payload, use an
+algorithm-owned worker and matching JVM integration.
 
 ## Configuration surface (recommended)
 
-For an algorithm integration that supports both the current worker backends and LitServe debugging, keep backend
-selection global and runtime mode scoped:
+For the built-in TensorFlow worker, set the backend once and configure runtime mode per scope:
 
-- `algorithm_parameters.backend` → backend implementation (`tensorflow` or `torch`)
+- `algorithm_parameters.backend` → `tensorflow`
 - `algorithm_parameters.realtime.litserve` or `algorithm_parameters.realtime.direct_workers`
 - `algorithm_parameters.batch.litserve` or `algorithm_parameters.batch.direct_workers`
 

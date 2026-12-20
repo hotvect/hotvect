@@ -416,7 +416,7 @@ def test_noninferiority_system_performance_fails_on_statistically_supported_regr
                     "metrics": {
                         "p99_ms": 106.0,
                         "throughput_rps": 1000.0,
-                        "peak_rss_gib": 8.0,
+                        "peak_heap_gib": 8.0,
                         "system": {"p99": _system_metric([4.0] * 7)},
                     },
                 }
@@ -469,7 +469,7 @@ def test_noninferiority_system_performance_requires_paired_trials_for_statistica
                     "metrics": {
                         "p99_ms": 101.0,
                         "throughput_rps": 1000.0,
-                        "peak_rss_gib": 8.0,
+                        "peak_heap_gib": 8.0,
                         "system": {"p99": _system_metric([1.0])},
                     },
                 }
@@ -500,7 +500,7 @@ def test_noninferiority_system_performance_fails_when_noninferiority_is_not_prov
                     "metrics": {
                         "p99_ms": 101.0,
                         "throughput_rps": 1000.0,
-                        "peak_rss_gib": 8.0,
+                        "peak_heap_gib": 8.0,
                         "system": {"p99": _system_metric([10.0, -10.0, 8.0, -8.0, 6.0, -6.0, 4.0])},
                     },
                 }
@@ -529,7 +529,7 @@ def test_noninferiority_system_performance_passes_when_regression_is_within_marg
                     "metrics": {
                         "p99_ms": 103.0,
                         "throughput_rps": 1000.0,
-                        "peak_rss_gib": 8.0,
+                        "peak_heap_gib": 8.0,
                         "system": {"p99": _system_metric([2.0] * 7)},
                     },
                 }
@@ -573,6 +573,10 @@ def test_noninferiority_multi_day_backtest_uses_statistical_system_safety_when_p
     assert result["stage_judgment"] == "fail"
     assert result["selected_treatments"] == []
     assert result["arm_decisions"][0]["performance_statistically_noninferior"] is False
+    assert {
+        "code": "performance_statistical_noninferiority",
+        "message": "perf-regressed-treatment: system performance noninferiority was not established.",
+    } in result["arm_decisions"][0]["reasons"]
 
 
 def test_noninferiority_predict_parity_passes_with_parameter_source() -> None:

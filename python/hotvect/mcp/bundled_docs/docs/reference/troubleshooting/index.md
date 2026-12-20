@@ -104,7 +104,7 @@ The resource named by `algorithmDefinitionResource` must contain an array:
 
 ### Training partition not found
 
-Common causes are a mismatched `last_test_time`, lag/window setting, data prefix, or declared S3 URI. Resolve the plan
+Common causes are a mismatched `training_cutoff_time`, lag/window setting, data prefix, or declared S3 URI. Resolve the plan
 with the same git reference, override, target, and date as the run:
 
 ```bash
@@ -112,10 +112,24 @@ hv data dependencies inspect --remote --local-dir /path/to/data \
   --repo-url <repo-or-local-path> \
   --git-reference <ref> \
   --scratch-dir /path/to/scratch \
-  --last-test-time YYYY-MM-DD
+  --training-cutoff-time YYYY-MM-DD
 ```
 
 Then compare the reported status with `/path/to/data/<data-prefix>/dt=YYYY-MM-DD/`. `inspect` does not download.
+
+### A historical parameter registration is rejected after the EMS upgrade
+
+V10/v11 writers with IDs of the form `YYYY-MM-DD-<8 lowercase hex characters>` may omit
+`training_cutoff_time`: EMS translates that date to the following midnight UTC. Other live registrations
+must send an explicit cutoff. Keep legacy writers on their matched training image; switching to v12 also
+changes the execution contract. See the
+[EMS migration sequence](../../migrations/v11-to-v12/index.md#coordinate-ems-and-trainer-versions).
+
+### QA cannot infer a custom or hourly test-data path
+
+Set `test_data_spec.partition` to the dataset's actual layout, for example `year=%Y/month=%m/day=%d`. Automatic QA
+input inference supports daily partitions only. For other durations, choose `--training-cutoff-time` and explicit stage
+source paths. See [daily QA inputs](../../guides/hv-qa-release-validation/index.md#daily-partitions-and-automatic-input-paths).
 
 ### Override references an unknown dependency
 
@@ -194,13 +208,26 @@ algorithm-owned resource setting.
 
 ### Input channel missing or wrong
 
-Check the effective `InputDataConfig`, dependency `data_prefix`, resolved `s3_uri`, environment key, and SageMaker role
-permissions. Existing template channels are preserved; auto-attach adds only missing channel names.
+Check the dependency's `data_prefix` and `uri`. If `uri` is a map, check the exact environment key. Confirm the
+SageMaker role can read the S3 path in the effective `InputDataConfig`. Auto-attach adds missing channel names.
 
 ### Result URI exists in metadata but S3 returns 404
 
 The job recorded its intended result location before the pipeline completed. Read CloudWatch and `s3_uri_metadata` to
 find the first failing stage.
+
+## Slot replay errors and low coverage
+
+| Symptom | Check |
+| --- | --- |
+| `missing_selection` increases | Inspect a raw row at `request_data_spec.debug_data_json_pointer`. The path must select the whole debug object; there is no fallback to top-level data. |
+| `unprepared_selection` increases | Compare the recorded recursive runtime and parameter IDs with the period's pinned state and retained history. A stale serving process may legitimately have used an older selection. |
+| Malformed debug JSON or wrong-root selection | Correct the producer's request/debug contract; these are errors, not coverage skips. |
+| History export cannot resolve an artifact | Restore the referenced JAR/parameter artifact or export a retained period. Current EMS snapshots do not replace history. |
+| A completed report has few or no scored examples | Inspect selected rows, skip reasons and decoder-filtered counts. Successful execution can produce a report with partial or zero coverage. |
+
+See [replay payloads](../../guides/slot-evaluation/index.md#locate-the-requests-debug-payload) and
+[coverage behavior](../../guides/slot-evaluation/index.md#coverage-gaps-and-input-errors).
 
 ## Cache errors
 

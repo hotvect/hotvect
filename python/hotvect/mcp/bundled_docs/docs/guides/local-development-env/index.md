@@ -49,7 +49,7 @@ Fill in these values before running commands:
 HOTVECT_REPO=/path/to/hotvect
 ALGO_REPO_URL=https://github.com/example-org/example-algorithm.git
 GIT_REF=main
-LAST_TEST_TIME=2000-02-01
+TRAINING_CUTOFF_TIME=2000-02-01T00:00:00Z
 WORK_DIR=/tmp/hotvect-local-dev
 DATA_BASE_DIR="$WORK_DIR/data"
 OUTPUT_BASE_DIR="$WORK_DIR/output"
@@ -64,8 +64,8 @@ Notes:
 
 - `ALGO_REPO_URL` can also be a local checkout path when validating an unpushed branch.
 - Use a commit SHA for reproducible setup. Use a branch only when you explicitly want the current branch state.
-- Prefer a production `s3_uri` on each dependency. For algorithms that rely on the conventional shared layout, pass
-  `--s3-base-dir`; Hotvect resolves an undeclared dependency as `<base>/<data_prefix>/`. A declared URI takes precedence.
+- Declare each dependency's S3 location in `uri` as a string or a map with the exact `production` key.
+  For inputs that omit `uri`, pass `--s3-base-dir` to use `<base>/<data_prefix>/`.
 - Keep `WORK_DIR` outside the Hotvect and algorithm source checkouts. Training outputs and downloaded data are large.
 
 ## 1. Install and verify Hotvect
@@ -126,7 +126,7 @@ hv data dependencies inspect \
   --repo-url "$ALGO_REPO_URL" \
   --git-reference "$GIT_REF" \
   --scratch-dir "$SCRATCH_DIR/data-dependency-inspect" \
-  --last-test-time "$LAST_TEST_TIME" \
+  --training-cutoff-time "$TRAINING_CUTOFF_TIME" \
   > "$WORK_DIR/dependencies.json"
 ```
 
@@ -162,7 +162,7 @@ hv data dependencies inspect --remote --local-dir "$DATA_BASE_DIR" \
   --repo-url "$ALGO_REPO_URL" \
   --git-reference "$GIT_REF" \
   --scratch-dir "$SCRATCH_DIR/data-dependency-inspect-remote" \
-  --last-test-time "$LAST_TEST_TIME" \
+  --training-cutoff-time "$TRAINING_CUTOFF_TIME" \
   > "$WORK_DIR/download-plan.json"
 
 python -m json.tool "$WORK_DIR/download-plan.json"
@@ -193,7 +193,7 @@ hv data dependencies download --all \
   --repo-url "$ALGO_REPO_URL" \
   --git-reference "$GIT_REF" \
   --scratch-dir "$SCRATCH_DIR/data-dependency-download" \
-  --last-test-time "$LAST_TEST_TIME" \
+  --training-cutoff-time "$TRAINING_CUTOFF_TIME" \
   --sample-ratio "$SAMPLE_RATIO" \
   --max-parallel-downloads 2
 ```
@@ -206,7 +206,7 @@ hv data dependencies download --name example_training_data \
   --repo-url "$ALGO_REPO_URL" \
   --git-reference "$GIT_REF" \
   --scratch-dir "$SCRATCH_DIR/data-dependency-download-one" \
-  --last-test-time "$LAST_TEST_TIME" \
+  --training-cutoff-time "$TRAINING_CUTOFF_TIME" \
   --sample-ratio "$SAMPLE_RATIO" \
   --max-parallel-downloads 2
 ```
@@ -233,7 +233,7 @@ find "$DATA_BASE_DIR" -maxdepth 3 -type d -name 'dt=*' | sort
 
 ## 7. Run a local smoke backtest
 
-Use the same directories and `LAST_TEST_TIME` used for the data download:
+Use the same directories and `TRAINING_CUTOFF_TIME` used for the data download:
 
 ```bash
 hv algorithm backtest \
@@ -242,7 +242,7 @@ hv algorithm backtest \
   --data-base-dir "$DATA_BASE_DIR" \
   --output-base-dir "$OUTPUT_BASE_DIR/backtest" \
   --scratch-dir "$SCRATCH_DIR/backtest" \
-  --last-test-time "$LAST_TEST_TIME" \
+  --training-cutoff-time "$TRAINING_CUTOFF_TIME" \
   --number-of-runs 1 \
   --no-performance-test
 ```
@@ -250,9 +250,9 @@ hv algorithm backtest \
 Expected success artifacts:
 
 ```text
-$OUTPUT_BASE_DIR/backtest/meta/<algorithm_id>/last_test_date_<YYYY-MM-DD>/result.json
-$OUTPUT_BASE_DIR/backtest/meta/<algorithm_id>/last_test_date_<YYYY-MM-DD>/hv.log
-$OUTPUT_BASE_DIR/backtest/meta/<algorithm_id>/last_test_date_<YYYY-MM-DD>/hv.all.log
+$OUTPUT_BASE_DIR/backtest/meta/<algorithm_id>/training_cutoff_time_<YYYYMMDDTHHMMSSZ>/result.json
+$OUTPUT_BASE_DIR/backtest/meta/<algorithm_id>/training_cutoff_time_<YYYYMMDDTHHMMSSZ>/hv.log
+$OUTPUT_BASE_DIR/backtest/meta/<algorithm_id>/training_cutoff_time_<YYYYMMDDTHHMMSSZ>/hv.all.log
 ```
 
 If the sampled data is too small for meaningful model quality, use it only to validate build, dependency wiring, and
@@ -262,7 +262,7 @@ pipeline execution. Use a larger sample or full data for evaluation.
 
 The environment is ready for iteration when the dependency plan names the expected algorithm and dates, the sampled
 `dt=...` directories exist locally, and the smoke backtest writes `result.json` plus its logs. If the backtest reports
-a missing partition, compare `LAST_TEST_TIME` and the local layout with `download-plan.json`; the data and backtest
+a missing partition, compare `TRAINING_CUTOFF_TIME` and the local layout with `download-plan.json`; the data and backtest
 commands must use the same date and effective definition.
 
 This result proves the build, dependency wiring, and lifecycle can run locally. It does not establish model quality

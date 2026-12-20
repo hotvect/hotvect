@@ -17,6 +17,13 @@ Hotvect encoding outputs are **always directory-based** and consist of one or mo
 
 ## Downstream Consumers
 
+Training output is flat by default. With `preserve_training_data_partitions: true` in the algorithm definition,
+windowed training inputs retain their relative partition directories beneath the encoded directory. For example,
+`dt=2000-10-27/` becomes `encoded/dt=2000-10-27/part-00000.jsonl.gz`. Custom and hourly layouts follow the
+declared source layout too. The encoder and its prepared parameters are shared across partitions in one process.
+This setting is independent of caching and does not affect held-out test encoding. See
+[algorithm definition](../../reference/algorithm-definition/index.md#trainingcommand).
+
 If downstream code expects a single file:
 
 - Prefer globbing `part-*<ext>` in the destination directory.

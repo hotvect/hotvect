@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import datetime, timezone
 
 from hotvect.pyhotvect import AlgorithmPipeline, AlgorithmPipelineContext
 
@@ -30,7 +30,7 @@ def test_algorithm_pipeline_preserves_original_override_fragment(tmp_path, monke
             jvm_options=[],
         ),
         algorithm_definition=("demo-algo", override_fragment),
-        last_test_time=date(2026, 4, 18),
+        training_cutoff_time=datetime(2000, 4, 18, tzinfo=timezone.utc),
         evaluation_func=None,
     )
 

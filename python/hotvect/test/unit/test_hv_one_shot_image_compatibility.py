@@ -1,28 +1,14 @@
-import importlib.util
 import sys
-from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-import hotvect.sagemaker_tasks as sagemaker_tasks
-from hotvect.offline_source_manifest import StagedLegacyOneShotSource, StagedOfflineAlgorithmSource
-from hotvect.offline_task import DirectAlgorithmSource, EmsSnapshotSource, FixedCompositionSource
-from hotvect.sagemaker_contracts import OneShotSagemakerHyperparameters
-
-
-def _load_hv_module():
-    for parent in Path(__file__).resolve().parents:
-        candidate = parent / "bin" / "hv"
-        if candidate.exists():
-            loader = SourceFileLoader("hv_cli_one_shot_image_compatibility", str(candidate))
-            spec = importlib.util.spec_from_loader(loader.name, loader)
-            assert spec is not None
-            module = importlib.util.module_from_spec(spec)
-            loader.exec_module(module)
-            return module
-    raise FileNotFoundError("Could not locate bin/hv relative to test file")
+import hotvect.sagemaker.tasks as sagemaker_tasks
+from hotvect.cli import sagemaker as cli_sagemaker
+from hotvect.offline.source_manifest import StagedLegacyOneShotSource, StagedOfflineAlgorithmSource
+from hotvect.offline.task import DirectAlgorithmSource, EmsSnapshotSource, FixedCompositionSource
+from hotvect.sagemaker.contracts import OneShotSagemakerHyperparameters
 
 
 def _args(tmp_path: Path, training_image: str) -> SimpleNamespace:
@@ -55,7 +41,7 @@ def _args(tmp_path: Path, training_image: str) -> SimpleNamespace:
     )
 
 
-def _install_submission_fakes(monkeypatch: pytest.MonkeyPatch, hv, captured: dict) -> None:
+def _install_submission_fakes(monkeypatch: pytest.MonkeyPatch, captured: dict) -> None:
     class FakeExecutor:
         def __init__(self, training_job_definition, output_slug, role_arn_to_assume):
             del output_slug, role_arn_to_assume
@@ -74,11 +60,13 @@ def _install_submission_fakes(monkeypatch: pytest.MonkeyPatch, hv, captured: dic
         def build_submission_manifest(self, _response):
             return {"training_job_name": self.training_job_name}
 
-    monkeypatch.setitem(sys.modules, "hotvect.sagemaker", SimpleNamespace(OneShotSagemakerExecutor=FakeExecutor))
-    monkeypatch.setattr(hv, "resolve_template_path", lambda *_args, **_kwargs: SimpleNamespace(path=None))
-    monkeypatch.setattr(hv, "build_one_shot_training_job_name", lambda **_kwargs: "compatibility-test")
+    monkeypatch.setitem(
+        sys.modules, "hotvect.sagemaker.execution", SimpleNamespace(OneShotSagemakerExecutor=FakeExecutor)
+    )
+    monkeypatch.setattr(cli_sagemaker, "resolve_template_path", lambda *_args, **_kwargs: SimpleNamespace(path=None))
+    monkeypatch.setattr(cli_sagemaker, "build_one_shot_training_job_name", lambda **_kwargs: "compatibility-test")
     monkeypatch.setattr(
-        hv,
+        cli_sagemaker,
         "build_one_shot_effective_algorithm_definition",
         lambda **_kwargs: {
             "algorithm_name": "ranker",
@@ -89,23 +77,22 @@ def _install_submission_fakes(monkeypatch: pytest.MonkeyPatch, hv, captured: dic
 
 
 def test_old_direct_image_submits_original_jar_definition_contract(monkeypatch, tmp_path: Path) -> None:
-    hv = _load_hv_module()
     captured = {}
-    _install_submission_fakes(monkeypatch, hv, captured)
+    _install_submission_fakes(monkeypatch, captured)
     staged = StagedLegacyOneShotSource(
         algorithm_jar_s3_uri="s3://bucket/staged/algorithm.jar",
         algorithm_definition_s3_uri="s3://bucket/staged/effective-definition.json",
         parameter_s3_uri="s3://bucket/staged/parameters.zip",
     )
-    monkeypatch.setattr(hv, "stage_legacy_one_shot_source", lambda *_args, **_kwargs: staged)
+    monkeypatch.setattr(cli_sagemaker, "stage_legacy_one_shot_source", lambda *_args, **_kwargs: staged)
     monkeypatch.setattr(
-        hv,
+        cli_sagemaker,
         "stage_offline_algorithm_source",
         lambda *_args, **_kwargs: pytest.fail("legacy images must not stage an offline-source manifest"),
     )
     args = _args(tmp_path, "registry.example/hotvect:10.41.1")
 
-    hv._submit_one_shot_sagemaker_job(
+    cli_sagemaker._submit_one_shot_sagemaker_job(
         task="predict",
         task_kind_short="pred",
         args=args,
@@ -120,11 +107,10 @@ def test_old_direct_image_submits_original_jar_definition_contract(monkeypatch, 
 
 
 def test_current_direct_image_submits_offline_source_manifest_contract(monkeypatch, tmp_path: Path) -> None:
-    hv = _load_hv_module()
     captured = {}
-    _install_submission_fakes(monkeypatch, hv, captured)
+    _install_submission_fakes(monkeypatch, captured)
     monkeypatch.setattr(
-        hv,
+        cli_sagemaker,
         "stage_legacy_one_shot_source",
         lambda *_args, **_kwargs: pytest.fail("current images must not stage the legacy contract"),
     )
@@ -137,7 +123,7 @@ def test_current_direct_image_submits_offline_source_manifest_contract(monkeypat
         )
 
     monkeypatch.setattr(
-        hv,
+        cli_sagemaker,
         "stage_offline_algorithm_source",
         stage,
     )
@@ -148,7 +134,7 @@ def test_current_direct_image_submits_offline_source_manifest_contract(monkeypat
         domain_model_jars=(tmp_path / "domain.jar",),
     )
 
-    hv._submit_one_shot_sagemaker_job(
+    cli_sagemaker._submit_one_shot_sagemaker_job(
         task="predict",
         task_kind_short="pred",
         args=args,
@@ -163,13 +149,12 @@ def test_current_direct_image_submits_offline_source_manifest_contract(monkeypat
 
 
 def test_old_direct_image_rejects_domain_model_jars_before_executor_creation(monkeypatch, tmp_path: Path) -> None:
-    hv = _load_hv_module()
     captured = {}
-    _install_submission_fakes(monkeypatch, hv, captured)
+    _install_submission_fakes(monkeypatch, captured)
     args = _args(tmp_path, "registry.example/hotvect:10.48.9")
 
     with pytest.raises(ValueError, match=r"direct --domain-model-jar execution requires.*>= 10\.49\.0"):
-        hv._submit_one_shot_sagemaker_job(
+        cli_sagemaker._submit_one_shot_sagemaker_job(
             task="predict",
             task_kind_short="pred",
             args=args,
@@ -184,9 +169,8 @@ def test_old_direct_image_rejects_domain_model_jars_before_executor_creation(mon
 
 
 def test_current_remote_performance_test_records_staged_local_parameter_uri(monkeypatch, tmp_path: Path) -> None:
-    hv = _load_hv_module()
     captured = {}
-    _install_submission_fakes(monkeypatch, hv, captured)
+    _install_submission_fakes(monkeypatch, captured)
     local_parameter_path = tmp_path / "parameters.zip"
     staged_parameter_s3_uri = "s3://bucket/staged/local-parameters.zip"
 
@@ -197,11 +181,11 @@ def test_current_remote_performance_test_records_staged_local_parameter_uri(monk
             parameter_s3_uri=staged_parameter_s3_uri,
         )
 
-    monkeypatch.setattr(hv, "stage_offline_algorithm_source", _stage)
+    monkeypatch.setattr(cli_sagemaker, "stage_offline_algorithm_source", _stage)
     args = _args(tmp_path, "registry.example/hotvect:10.49.0")
     args.parameter_s3_uri = None
 
-    hv._submit_one_shot_sagemaker_job(
+    cli_sagemaker._submit_one_shot_sagemaker_job(
         task="performance-test",
         task_kind_short="perf",
         args=args,
@@ -229,13 +213,12 @@ def test_current_remote_performance_test_records_staged_local_parameter_uri(monk
     ],
 )
 def test_old_image_rejects_composed_sources_before_executor_creation(monkeypatch, tmp_path: Path, source) -> None:
-    hv = _load_hv_module()
     captured = {}
-    _install_submission_fakes(monkeypatch, hv, captured)
+    _install_submission_fakes(monkeypatch, captured)
     args = _args(tmp_path, "registry.example/hotvect:10.48.9")
 
     with pytest.raises(ValueError, match=r"requires a Hotvect training image >= 10\.49\.0"):
-        hv._submit_one_shot_sagemaker_job(
+        cli_sagemaker._submit_one_shot_sagemaker_job(
             task="predict",
             task_kind_short="pred",
             args=args,
@@ -246,13 +229,12 @@ def test_old_image_rejects_composed_sources_before_executor_creation(monkeypatch
 
 
 def test_unversioned_image_is_rejected_before_executor_creation(monkeypatch, tmp_path: Path) -> None:
-    hv = _load_hv_module()
     captured = {}
-    _install_submission_fakes(monkeypatch, hv, captured)
+    _install_submission_fakes(monkeypatch, captured)
     args = _args(tmp_path, "registry.example/hotvect:latest")
 
     with pytest.raises(ValueError, match="requires a versioned Hotvect training image tag"):
-        hv._submit_one_shot_sagemaker_job(
+        cli_sagemaker._submit_one_shot_sagemaker_job(
             task="predict",
             task_kind_short="pred",
             args=args,

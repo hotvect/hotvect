@@ -35,3 +35,14 @@ npm run e2e
 # If jars are not built yet:
 npm run e2e -- --build
 ```
+
+The suite also starts a separate server with two fixed v12 compositions, each binding two slots.
+It checks distinct rankings, each column's slot/dependency details, recorded serving assignments,
+URL view selection, and narrow layouts. Server logs, API responses, launch arguments and screenshots
+are retained under `test-results/`.
+
+To use an installed Chrome instead of Playwright's downloaded Chromium:
+
+```bash
+PLAYWRIGHT_CHANNEL=chrome npm run e2e
+```

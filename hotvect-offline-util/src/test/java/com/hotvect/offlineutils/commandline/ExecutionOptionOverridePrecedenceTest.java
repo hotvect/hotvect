@@ -5,14 +5,11 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hotvect.api.algodefinition.AlgorithmDefinition;
 import com.hotvect.utils.AlgorithmDefinitionReader;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.List;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ExecutionOptionOverridePrecedenceTest {
@@ -59,86 +56,30 @@ class ExecutionOptionOverridePrecedenceTest {
         assertTrue(options.unordered);
     }
 
-    @ParameterizedTest
-    @ValueSource(strings = {"max_threads", "queue_length", "read_queue_length", "write_queue_length",
-            "batch_size", "samples", "writer_num_shards", "reader_threads"})
-    void composedPredictionRejectsConflictingEffectiveSettings(String option) throws Exception {
-        List<AlgorithmDefinition> definitions = List.of(
-                definition("{\"predict\":{\"" + option + "\":2}}"),
-                definition("{\"predict\":{\"" + option + "\":4}}"));
-
-        var failure = assertThrows(IllegalArgumentException.class, () ->
-                Main.applyManagedExecutionOptions(new Options(), definitions, "predict"));
-
-        assertTrue(failure.getMessage().contains("predict." + option));
-    }
-
     @Test
-    void composedPredictionRejectsConflictingOrderingWithoutCliOverride() throws Exception {
-        var definitions = List.of(definition("{\"predict\":{\"ordered\":true}}"), definition("{}"));
-        var failure = assertThrows(IllegalArgumentException.class, () ->
-                Main.applyManagedExecutionOptions(new Options(), definitions, "predict"));
-        assertTrue(failure.getMessage().contains("predict.ordered"));
-    }
-
-    @Test
-    void composedSettingsCompareResolvedValuesRatherThanJsonPlacement() throws Exception {
+    void firstRootSuppliesDefaultsAcrossVariantsAndPeriods() throws Exception {
         Options options = new Options();
-        Main.applyManagedExecutionOptions(options, List.of(
-                definition("{\"max_threads\":4}"),
-                definition("{\"max_threads\":2,\"predict\":{\"max_threads\":4}}")), "predict");
-        assertEquals(4, options.maxThreads);
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = {"predict", "performance-test"})
-    void composedSettingsIgnoreEmptyObjectsAndSettingsTheTaskDoesNotConsume(String task) throws Exception {
-        Options options = new Options();
-        Main.applyManagedExecutionOptions(options, List.of(
-                definition("{}"), definition("{\"" + task + "\":{}}"),
-                definition("{\"" + task + "\":{\"enabled\":false,\"unused\":42}}")), task);
+        var first = definition("{\"predict\":{\"samples\":100,\"ordered\":true}}");
+        var later = definition("{\"predict\":{\"samples\":10000,\"max_threads\":8,\"ordered\":false}}");
+        Main.applyManagedExecutionOptions(options, List.of(first, later), "predict");
+        Main.applyManagedExecutionOptions(options, List.of(later), "predict");
+        assertEquals(100, options.samples);
         assertEquals(-1, options.maxThreads);
+        assertTrue(options.ordered);
+        assertEquals(first.algorithmId().toString(), options.executionDefaultsAlgorithm);
     }
 
     @Test
-    void composedPerformanceTestHonorsCliWorkloadAndSampleOverrides() throws Exception {
+    void composedPerformanceUsesFirstRootButHonorsCliOverrides() throws Exception {
         Options options = new Options();
-        options.performanceTestWorkloadMode = "batch";
         options.samples = 10;
-        options.samplePoolSize = 5;
         Main.applyManagedExecutionOptions(options, List.of(
-                definition("{\"performance-test\":{\"workload_mode\":\"realtime\",\"samples\":20,\"sample_pool_size\":15}}"),
-                definition("{\"performance-test\":{\"workload_mode\":\"batch\",\"samples\":30,\"sample_pool_size\":25}}")),
+                definition("{\"performance-test\":{\"workload_mode\":\"batch\",\"samples\":20,\"sample_pool_size\":15}}"),
+                definition("{\"performance-test\":{\"workload_mode\":\"realtime\",\"samples\":30,\"sample_pool_size\":25}}")),
                 "performance-test");
         assertEquals("batch", options.performanceTestWorkloadMode);
         assertEquals(10, options.samples);
-        assertEquals(5, options.samplePoolSize);
-    }
-
-    @Test
-    void composedPerformanceTestRejectsUnresolvedWorkloadConflict() throws Exception {
-        var definitions = List.of(definition("{}"),
-                definition("{\"performance-test\":{\"workload_mode\":\"batch\"}}"));
-        var failure = assertThrows(IllegalArgumentException.class, () ->
-                Main.applyManagedExecutionOptions(new Options(), definitions, "performance-test"));
-        assertTrue(failure.getMessage().contains("performance-test.workload_mode"));
-    }
-
-    @Test
-    void composedPerformanceTestNormalizesTheDefaultWorkloadMode() throws Exception {
-        Options options = new Options();
-        Main.applyManagedExecutionOptions(options, List.of(definition("{}"),
-                definition("{\"performance-test\":{\"workload_mode\":\"REALTIME\"}}")), "performance-test");
-        assertEquals("realtime", options.performanceTestWorkloadMode);
-    }
-
-    @Test
-    void composedPerformanceTestIgnoresUnusedFileWriterSettings() throws Exception {
-        Main.applyManagedExecutionOptions(new Options(), List.of(definition("{}"),
-                definition("""
-                        {"performance-test":{"ordered":true,"reader_threads":5,"read_queue_length":7,
-                          "write_queue_length":9,"writer_num_shards":11}}
-                        """)), "performance-test");
+        assertEquals(15, options.samplePoolSize);
     }
 
     @Test

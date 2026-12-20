@@ -5,7 +5,6 @@ from pathlib import Path
 
 import pytest
 
-from hotvect.qa.commands.run import _plan_sha256, _validate_frozen_plan
 from hotvect.qa.state import append_jsonl, lock_run, read_json, write_json
 
 
@@ -26,12 +25,3 @@ def test_qa_state_rejects_concurrent_run(tmp_path: Path) -> None:
         with pytest.raises(ValueError, match="QA run is already active"):
             with lock_run(tmp_path):
                 pass
-
-
-def test_qa_state_rejects_modified_plan() -> None:
-    plan = {"run_id": "qa-run", "criteria": {"id": "noninferiority"}}
-    status = {"plan_sha256": _plan_sha256(plan)}
-    plan["criteria"] = {"id": "superiority"}
-
-    with pytest.raises(ValueError, match="QA run plan was modified after start"):
-        _validate_frozen_plan(plan, status)

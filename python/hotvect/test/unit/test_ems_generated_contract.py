@@ -8,6 +8,9 @@ from pydantic import ValidationError
 
 from hotvect.experiment_management import (
     AlgorithmCreate,
+    AlgorithmParameter,
+    AlgorithmParameterCreate,
+    AlgorithmParameterRegistrationResponse,
     AlgorithmPatch,
     AlgorithmWithLatestParameter,
     ChangeRampUpPercentageInput,
@@ -23,6 +26,52 @@ from hotvect.experiment_management import (
     VariantUpdateAlgorithmInput,
 )
 from hotvect.experiment_management._generated_operations import _GeneratedEmsOperations
+
+
+@pytest.mark.parametrize("parameter_id", ["parameter-1", "2000-09-24-a1b2c3d4"])
+def test_legacy_registration_may_omit_cutoff_and_reads_expose_inferred_value(parameter_id):
+    payload = {
+        "algorithm_parameter_id": parameter_id,
+        "algorithm": {"algorithm_name": "algorithm-a", "algorithm_version": "1.0.0"},
+        "absolute_s3_path": "s3://test/parameter-1.zip",
+    }
+    for request in (payload, payload | {"training_cutoff_time": None}):
+        assert AlgorithmParameterCreate.model_validate(request).training_cutoff_time is None
+    with pytest.raises(ValidationError, match="training_cutoff_time"):
+        AlgorithmParameterCreate.model_validate(payload | {"training_cutoff_time": "not-a-timestamp"})
+    cutoff = datetime(2000, 9, 24, 10, tzinfo=timezone.utc)
+    parameter = AlgorithmParameterCreate.model_validate(payload | {"training_cutoff_time": cutoff.isoformat()})
+    assert parameter.training_cutoff_time == cutoff
+    payload = payload | {"algorithm": _variant_payload()["algorithm"]}
+    # Old POST writers receive their original shape; reads always carry the inferred stored cutoff.
+    registered = payload | {"evaluation_results": "{}", "created_at": cutoff.isoformat()}
+    assert AlgorithmParameterRegistrationResponse.model_validate(registered).training_cutoff_time is None
+    with pytest.raises(ValidationError, match="training_cutoff_time"):
+        AlgorithmParameter.model_validate(payload | {"artifact_type": "snapshot"})
+    assert (
+        AlgorithmParameter.model_validate(
+            payload | {"training_cutoff_time": cutoff.isoformat(), "artifact_type": "snapshot"}
+        ).training_cutoff_time
+        == cutoff
+    )
+
+
+def test_algorithm_summary_is_required_but_nullable():
+    payload = _variant_payload()["algorithm"]
+    with pytest.raises(ValidationError, match="latest_algorithm_parameter"):
+        AlgorithmWithLatestParameter.model_validate(payload)
+    empty = AlgorithmWithLatestParameter.model_validate(payload | {"latest_algorithm_parameter": None})
+    assert empty.latest_algorithm_parameter is None
+    populated = AlgorithmWithLatestParameter.model_validate(
+        payload
+        | {
+            "latest_algorithm_parameter": {
+                "algorithm_parameter_id": "parameter-1",
+                "absolute_s3_algorithm_parameter_path": "s3://test/parameter-1.zip",
+            }
+        }
+    )
+    assert populated.latest_algorithm_parameter.algorithm_parameter_id == "parameter-1"
 
 
 def test_algorithm_summary_requires_explicit_nullable_parameter():
@@ -55,7 +104,7 @@ def test_algorithm_create_allows_legacy_parameter_mode_omission():
     algorithm = AlgorithmCreate(
         algorithm_name="algorithm-a",
         algorithm_version="1.0.0",
-        absolute_s3_jar_path="s3://example-bucket/algorithm-a.jar",
+        absolute_s3_jar_path="s3://bucket/algorithm-a.jar",
         algorithm_training_image_name="algorithm-a:1",
     )
     connection = _RecordingConnection(_algorithm_payload() | {"latest_algorithm_parameter": None})
@@ -72,7 +121,7 @@ def test_algorithm_create_allows_legacy_parameter_mode_omission():
             "body": {
                 "algorithm_name": "algorithm-a",
                 "algorithm_version": "1.0.0",
-                "absolute_s3_jar_path": "s3://example-bucket/algorithm-a.jar",
+                "absolute_s3_jar_path": "s3://bucket/algorithm-a.jar",
                 "algorithm_training_image_name": "algorithm-a:1",
             },
         }
@@ -116,7 +165,7 @@ def test_generated_models_accept_parameterless_active_algorithm():
     payload["algorithm"] = {
         "algorithm_name": "parameterless",
         "algorithm_version": "1.0.0",
-        "absolute_s3_algorithm_jar_path": "s3://example-bucket/parameterless.jar",
+        "absolute_s3_algorithm_jar_path": "s3://bucket/parameterless.jar",
     }
 
     variant = SlotActiveInfoVariantResponse.model_validate(payload)
@@ -181,8 +230,8 @@ def test_generated_models_ignore_additional_nested_response_fields():
         "future_algorithm_field": True,
         "latest_algorithm_parameter": {
             "algorithm_parameter_id": "p1",
-            "absolute_s3_algorithm_parameter_path": "s3://example-bucket/p1.zip",
-            "last_test_time": "2000-09-24T10:00:00Z",
+            "absolute_s3_algorithm_parameter_path": "s3://bucket/p1.zip",
+            "training_cutoff_time": "2000-09-24T10:00:00Z",
             "future_parameter_field": {"value": 1},
         },
     }
@@ -192,7 +241,7 @@ def test_generated_models_ignore_additional_nested_response_fields():
     assert algorithm.algorithm_name == "algorithm-a"
     assert algorithm.latest_algorithm_parameter.model_dump() == {
         "algorithm_parameter_id": "p1",
-        "absolute_s3_algorithm_parameter_path": "s3://example-bucket/p1.zip",
+        "absolute_s3_algorithm_parameter_path": "s3://bucket/p1.zip",
     }
 
 
@@ -229,7 +278,7 @@ def test_generated_request_models_enforce_direct_stage2_constraints():
         AlgorithmCreate(
             algorithm_name="algorithm-a",
             algorithm_version="1.0.0",
-            absolute_s3_jar_path="s3://example-bucket/algorithm-a.jar",
+            absolute_s3_jar_path="s3://bucket/algorithm-a.jar",
             algorithm_training_image_name="algorithm-a:1",
             parameter_mode="TYPO",
         )
@@ -265,7 +314,7 @@ def test_generated_operation_uses_direct_update_algorithm_path_and_body():
 
 
 def test_generated_operation_serializes_query_parameters():
-    connection = _RecordingConnection([])
+    connection = _RecordingConnection({"algorithm_parameters": []})
     operations = _GeneratedEmsOperations(connection.make_request)
 
     assert (
@@ -274,7 +323,7 @@ def test_generated_operation_serializes_query_parameters():
             "1.0.0",
             top=10,
             min_created_at=datetime(2000, 4, 11, 10, 15, 30, tzinfo=timezone.utc),
-        )
+        ).algorithm_parameters
         == []
     )
     assert connection.calls[0]["params"] == {"top": 10, "minCreatedAt": "2000-04-11T10:15:30+00:00"}
@@ -337,7 +386,7 @@ def _algorithm_payload() -> dict[str, str]:
     return {
         "algorithm_name": "algorithm-a",
         "algorithm_version": "1.0.0",
-        "absolute_s3_jar_path": "s3://example-bucket/algorithm-a.jar",
+        "absolute_s3_jar_path": "s3://bucket/algorithm-a.jar",
         "algorithm_training_image_name": "algorithm-a:1",
         "parameter_mode": "REQUIRED",
     }
@@ -357,8 +406,8 @@ def _active_variant_payload() -> dict[str, object]:
             "algorithm_name": "active-a",
             "algorithm_version": "1.0.0",
             "latest_algorithm_parameter": "active-a-parameter",
-            "absolute_s3_algorithm_jar_path": "s3://example-bucket/active-a.jar",
-            "absolute_s3_algorithm_parameter_path": "s3://example-bucket/active-a.zip",
+            "absolute_s3_algorithm_jar_path": "s3://bucket/active-a.jar",
+            "absolute_s3_algorithm_parameter_path": "s3://bucket/active-a.zip",
         },
         "created_at": "2000-04-11T10:15:30Z",
     }

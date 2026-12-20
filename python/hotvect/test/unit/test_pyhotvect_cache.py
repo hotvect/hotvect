@@ -3,6 +3,7 @@ from pathlib import Path
 from unittest.mock import ANY, MagicMock
 
 import pytest
+from jinja2 import UndefinedError
 
 from hotvect.utils import read_json
 
@@ -11,15 +12,20 @@ def _make_pipeline(tmp_path: Path, *, algorithm_definition: dict, algorithm_name
     from hotvect.pyhotvect import AlgorithmPipeline, AlgorithmPipelineContext
 
     pipeline = AlgorithmPipeline.__new__(AlgorithmPipeline)
-    pipeline.algorithm_definition = algorithm_definition
+    pipeline._inputs_prepared = True
+    pipeline.input_generation = None
+    pipeline.shared_dependencies = set()
+    from hotvect.algorithm_definition_overrides import normalize_training_definition
+
+    pipeline.algorithm_definition = normalize_training_definition(algorithm_definition)
     pipeline.algorithm_definition_override = None
     pipeline.algorithm_override_metadata = None
     pipeline.algorithm_name = algorithm_name
     pipeline.algorithm_version = algorithm_version
-    pipeline.algorithm_is_state = bool(algorithm_definition.get("generator_factory_classname"))
+    pipeline.algorithm_is_state = bool(algorithm_definition.get("snapshot_generator_factory_classname"))
     pipeline.hyper_parameter_version = ""
-    pipeline.parameter_version = "last_test_date_2000-02-17"
-    pipeline.last_test_time = datetime(2000, 2, 17, tzinfo=timezone.utc)
+    pipeline.parameter_version = "training_cutoff_time_20000217T000000Z-test"
+    pipeline.training_cutoff_time = datetime(2000, 2, 17, tzinfo=timezone.utc)
     pipeline.ran_at = "2000-02-17T00:00:00Z"
     pipeline.run_target = "evaluate"
     pipeline.available_parameter_cache_path = None
@@ -76,7 +82,7 @@ def test_partition_cache_allows_unpinned_trainable_dependency(tmp_path: Path):
         tmp_path,
         name="parent",
         definition={
-            "training_command": ["train"],
+            "training_command": "train",
             "number_of_training_days": 2,
             "hotvect_execution_parameters": {
                 "cache_base_dir": str(tmp_path / "cache"),
@@ -87,7 +93,7 @@ def test_partition_cache_allows_unpinned_trainable_dependency(tmp_path: Path):
     child = _make_partition_cache_pipeline(
         tmp_path,
         name="child",
-        definition={"training_command": ["train"], "number_of_training_days": 2},
+        definition={"training_command": "train", "number_of_training_days": 2},
     )
     parent.dependency_pipelines = {"child": child}
 
@@ -99,7 +105,7 @@ def test_partition_cache_allows_pinned_trainable_dependency(tmp_path: Path):
         tmp_path,
         name="parent",
         definition={
-            "training_command": ["train"],
+            "training_command": "train",
             "number_of_training_days": 2,
             "hotvect_execution_parameters": {
                 "cache_base_dir": str(tmp_path / "cache"),
@@ -111,9 +117,9 @@ def test_partition_cache_allows_pinned_trainable_dependency(tmp_path: Path):
         tmp_path,
         name="child",
         definition={
-            "training_command": ["train"],
+            "training_command": "train",
             "number_of_training_days": 2,
-            "hotvect_execution_parameters": {"with_parameter": "s3://example-bucket/child-parameters.zip"},
+            "hotvect_execution_parameters": {"with_parameter": "s3://bucket/child-parameters.zip"},
         },
     )
     parent.dependency_pipelines = {"child": child}
@@ -126,12 +132,12 @@ def test_partition_cache_does_not_prewarm_pinned_pipeline(tmp_path: Path):
         tmp_path,
         name="pinned",
         definition={
-            "training_command": ["train"],
+            "training_command": "train",
             "number_of_training_days": 2,
             "hotvect_execution_parameters": {
                 "cache_base_dir": str(tmp_path / "cache"),
                 "encode": {"cache": "partition"},
-                "with_parameter": "s3://example-bucket/pinned-parameters.zip",
+                "with_parameter": "s3://bucket/pinned-parameters.zip",
             },
         },
     )
@@ -145,7 +151,7 @@ def test_partition_cache_allows_dated_state_dependency(tmp_path: Path):
         tmp_path,
         name="parent",
         definition={
-            "training_command": ["train"],
+            "training_command": "train",
             "number_of_training_days": 2,
             "hotvect_execution_parameters": {
                 "cache_base_dir": str(tmp_path / "cache"),
@@ -157,7 +163,7 @@ def test_partition_cache_allows_dated_state_dependency(tmp_path: Path):
         tmp_path,
         name="state",
         definition={
-            "generator_factory_classname": "example.StateGeneratorFactory",
+            "snapshot_generator_factory_classname": "example.StateGeneratorFactory",
             "source_data": {
                 "events": {
                     "data_prefix": "events",
@@ -177,7 +183,7 @@ def test_encode_cache_data_dependencies_include_state_dependency_source_data(tmp
         tmp_path,
         name="parent",
         definition={
-            "training_command": ["train"],
+            "training_command": "train",
             "number_of_training_days": 2,
             "hotvect_execution_parameters": {
                 "cache_base_dir": str(tmp_path / "cache"),
@@ -186,12 +192,12 @@ def test_encode_cache_data_dependencies_include_state_dependency_source_data(tmp
         },
     )
     parent.run_target = "encode-cache"
-    parent.last_test_time = date(2000, 2, 17)
+    parent.training_cutoff_time = datetime(2000, 2, 17, tzinfo=timezone.utc)
     state = _make_partition_cache_pipeline(
         tmp_path,
         name="state",
         definition={
-            "generator_factory_classname": "example.StateGeneratorFactory",
+            "snapshot_generator_factory_classname": "example.StateGeneratorFactory",
             "source_data": {
                 "events": {
                     "data_prefix": "events",
@@ -201,7 +207,7 @@ def test_encode_cache_data_dependencies_include_state_dependency_source_data(tmp
             },
         },
     )
-    state.last_test_time = parent.last_test_time
+    state.training_cutoff_time = parent.training_cutoff_time
     parent.dependency_pipelines = {"state": state}
 
     dependencies = parent.data_dependencies(target="encode-cache")
@@ -216,9 +222,9 @@ def test_generate_states_materializes_s3_cached_state_at_the_configured_output_p
         tmp_path,
         algorithm_name="state",
         algorithm_definition={
-            "generator_factory_classname": "example.StateGeneratorFactory",
+            "snapshot_generator_factory_classname": "example.StateGeneratorFactory",
             "state_output_filename": "state.bin",
-            "hotvect_execution_parameters": {"cache_base_dir": "s3://example-bucket/cache"},
+            "hotvect_execution_parameters": {"cache_base_dir": "s3://bucket/cache"},
         },
     )
     cached_state = tmp_path / "cached-state.bin"
@@ -268,7 +274,7 @@ def test_root_encode_cache_mode_inherits_to_dependency_pipeline(tmp_path: Path, 
                 "encode": {"cache": True},
             },
         },
-        last_test_time=date(2000, 2, 17),
+        training_cutoff_time=datetime(2000, 2, 17, tzinfo=timezone.utc),
         evaluation_func=lambda _: {},
     )
 
@@ -309,7 +315,7 @@ def test_encode_cache_partition_dates_by_algorithm_inherit_to_dependency_pipelin
                 "cache": "partition",
             },
         },
-        last_test_time=date(2000, 2, 17),
+        training_cutoff_time=datetime(2000, 2, 17, tzinfo=timezone.utc),
         evaluation_func=lambda _: {},
         run_target="encode-cache",
         encode_partition_dates_by_algorithm={
@@ -333,7 +339,7 @@ def test_unassigned_encode_cache_ancestor_does_not_require_its_training_input(tm
         "algorithm_name": "child-algo",
         "algorithm_version": "1.0.0",
         "algorithm_factory_classname": "example.ChildAlgorithmFactory",
-        "training_command": ["train"],
+        "training_command": "train",
         "train_data_spec": {"data_prefix": "child-train"},
         "number_of_training_days": 1,
         "training_lag_days": 1,
@@ -354,13 +360,13 @@ def test_unassigned_encode_cache_ancestor_does_not_require_its_training_input(tm
             "algorithm_name": "parent-algo",
             "algorithm_version": "1.0.0",
             "algorithm_factory_classname": "example.ParentAlgorithmFactory",
-            "training_command": ["train"],
+            "training_command": "train",
             "train_data_spec": {"data_prefix": "parent-train"},
             "number_of_training_days": 1,
             "training_lag_days": 1,
             "dependencies": ["child-algo"],
         },
-        last_test_time=date(2000, 2, 17),
+        training_cutoff_time=datetime(2000, 2, 17, tzinfo=timezone.utc),
         evaluation_func=lambda _: {},
         run_target="encode-cache",
         encode_partition_dates_by_algorithm={"child-algo": [date(2000, 2, 16)]},
@@ -397,7 +403,7 @@ def test_encode_cache_assignment_propagates_through_nested_dependencies(
             "algorithm_name": "child-algo",
             "algorithm_version": "1.0.0",
             "algorithm_factory_classname": "example.ChildAlgorithmFactory",
-            "training_command": ["train"],
+            "training_command": "train",
             "train_data_spec": {"data_prefix": "child-train"},
             "number_of_training_days": 1,
             "training_lag_days": 1,
@@ -407,7 +413,7 @@ def test_encode_cache_assignment_propagates_through_nested_dependencies(
             "algorithm_name": "grandchild-algo",
             "algorithm_version": "1.0.0",
             "algorithm_factory_classname": "example.GrandchildAlgorithmFactory",
-            "training_command": ["train"],
+            "training_command": "train",
             "train_data_spec": {"data_prefix": "grandchild-train"},
             "number_of_training_days": 1,
             "training_lag_days": 1,
@@ -429,13 +435,13 @@ def test_encode_cache_assignment_propagates_through_nested_dependencies(
             "algorithm_name": "parent-algo",
             "algorithm_version": "1.0.0",
             "algorithm_factory_classname": "example.ParentAlgorithmFactory",
-            "training_command": ["train"],
+            "training_command": "train",
             "train_data_spec": {"data_prefix": "parent-train"},
             "number_of_training_days": 1,
             "training_lag_days": 1,
             "dependencies": ["child-algo"],
         },
-        last_test_time=date(2000, 2, 17),
+        training_cutoff_time=datetime(2000, 2, 17, tzinfo=timezone.utc),
         evaluation_func=lambda _: {},
         run_target="encode-cache",
         encode_partition_dates_by_algorithm=assignments,
@@ -485,7 +491,7 @@ def test_dependency_encode_cache_mode_overrides_root_inherited_mode(tmp_path: Pa
                 "encode": {"cache": True},
             },
         },
-        last_test_time=date(2000, 2, 17),
+        training_cutoff_time=datetime(2000, 2, 17, tzinfo=timezone.utc),
         evaluation_func=lambda _: {},
     )
 
@@ -558,9 +564,11 @@ def test_resolve_cache_path_uses_cache_algorithm_key_and_parameter_version(tmp_p
         algorithm_name="algo",
         algorithm_version="55.7.9",
     )
-    pipeline.parameter_version = "last_test_date_2000-02-17"
+    pipeline.parameter_version = "training_cutoff_time_20000217T000000Z-test"
     cache_path = pipeline._resolve_cache_path(["encode"], "encoded.bin")
-    assert cache_path == "/tmp/hotvect-cache/algo@55.7/runs/last_test_date_2000-02-17/encode/encoded.bin"
+    assert (
+        cache_path == "/tmp/hotvect-cache/algo@55.7/runs/training_cutoff_time_20000217T000000Z-test/encode/encoded.bin"
+    )
 
 
 def test_encode_partition_cache_path_uses_algorithm_scoped_partition_namespace(tmp_path: Path):
@@ -599,10 +607,10 @@ def test_encode_cache_true_enables_run_mode(tmp_path: Path):
         algorithm_name="algo",
         algorithm_version="55.7.9",
     )
-    pipeline.parameter_version = "last_test_date_2000-02-17"
+    pipeline.parameter_version = "training_cutoff_time_20000217T000000Z-test"
 
     assert pipeline._resolve_cache_path(["encode"], "encoded.bin") == (
-        "/tmp/hotvect-cache/algo@55.7/runs/last_test_date_2000-02-17/encode/encoded.bin"
+        "/tmp/hotvect-cache/algo@55.7/runs/training_cutoff_time_20000217T000000Z-test/encode/encoded.bin"
     )
     assert pipeline._resolve_encode_partition_cache_path(date(2000, 2, 16)) is None
     assert pipeline._uses_encode_partition_cache() is False
@@ -623,11 +631,11 @@ def test_cache_base_dir_enables_run_mode_by_default(tmp_path: Path):
         algorithm_name="algo",
         algorithm_version="55.7.9",
     )
-    pipeline.parameter_version = "last_test_date_2000-02-17"
+    pipeline.parameter_version = "training_cutoff_time_20000217T000000Z-test"
 
     assert pipeline._encode_cache_modes() == {"run"}
     assert pipeline._resolve_cache_path(["encode"], "encoded.bin") == (
-        "/tmp/hotvect-cache/algo@55.7/runs/last_test_date_2000-02-17/encode/encoded.bin"
+        "/tmp/hotvect-cache/algo@55.7/runs/training_cutoff_time_20000217T000000Z-test/encode/encoded.bin"
     )
     assert pipeline._resolve_encode_partition_cache_path(date(2000, 2, 16)) is None
     assert pipeline._uses_encode_partition_cache() is False
@@ -669,10 +677,10 @@ def test_root_cache_run_enables_run_encode_mode_only(tmp_path: Path):
 
     assert pipeline._encode_cache_modes() == {"run"}
     assert pipeline._resolve_cache_path(["encode"], "encoded.bin") == (
-        "/tmp/hotvect-cache/algo@55.7.0/runs/last_test_date_2000-02-17/encode/encoded.bin"
+        "/tmp/hotvect-cache/algo@55.7.0/runs/training_cutoff_time_20000217T000000Z-test/encode/encoded.bin"
     )
     assert pipeline._resolve_cache_path(["train"], "predict-parameters.zip") == (
-        "/tmp/hotvect-cache/algo@55.7.0/runs/last_test_date_2000-02-17/train/predict-parameters.zip"
+        "/tmp/hotvect-cache/algo@55.7.0/runs/training_cutoff_time_20000217T000000Z-test/train/predict-parameters.zip"
     )
     assert pipeline._resolve_encode_partition_cache_path(date(2000, 2, 16)) is None
 
@@ -717,10 +725,10 @@ def test_stage_cache_setting_overrides_root_cache_mode(tmp_path: Path):
 
     assert pipeline._encode_cache_modes() == {"run"}
     assert pipeline._resolve_cache_path(["encode"], "encoded.bin") == (
-        "/tmp/hotvect-cache/algo@55.7.0/runs/last_test_date_2000-02-17/encode/encoded.bin"
+        "/tmp/hotvect-cache/algo@55.7.0/runs/training_cutoff_time_20000217T000000Z-test/encode/encoded.bin"
     )
     assert pipeline._resolve_cache_path(["train"], "predict-parameters.zip") == (
-        "/tmp/hotvect-cache/algo@55.7.0/runs/last_test_date_2000-02-17/train/predict-parameters.zip"
+        "/tmp/hotvect-cache/algo@55.7.0/runs/training_cutoff_time_20000217T000000Z-test/train/predict-parameters.zip"
     )
     assert pipeline._resolve_encode_partition_cache_path(date(2000, 2, 16)) is None
 
@@ -744,7 +752,7 @@ def test_stage_cache_setting_can_enable_cache_when_root_cache_is_false(tmp_path:
     assert pipeline._encode_cache_modes() == {"partition"}
     assert pipeline._resolve_cache_path(["encode"], "encoded.bin") is None
     assert pipeline._resolve_cache_path(["train"], "predict-parameters.zip") == (
-        "/tmp/hotvect-cache/algo@55.7.0/runs/last_test_date_2000-02-17/train/predict-parameters.zip"
+        "/tmp/hotvect-cache/algo@55.7.0/runs/training_cutoff_time_20000217T000000Z-test/train/predict-parameters.zip"
     )
     assert pipeline._resolve_encode_partition_cache_path(date(2000, 2, 16)) == (
         "/tmp/hotvect-cache/algo@55.7.0/partitions/encode/dt=2000-02-16"
@@ -784,7 +792,7 @@ def test_root_cache_setting_is_inherited_by_dependency_pipeline(tmp_path: Path, 
                 "cache": "run",
             },
         },
-        last_test_time=date(2000, 2, 17),
+        training_cutoff_time=datetime(2000, 2, 17, tzinfo=timezone.utc),
         evaluation_func=lambda _: {},
     )
 
@@ -797,7 +805,7 @@ def test_invalid_root_cache_value_is_rejected(tmp_path: Path):
         algorithm_definition={
             "hotvect_execution_parameters": {
                 "cache_base_dir": "/tmp/hotvect-cache",
-                "cache": "s3://example-bucket/cache",
+                "cache": "s3://bucket/cache",
             }
         },
     )
@@ -915,7 +923,7 @@ def test_encode_cache_run_enables_only_run_cache(tmp_path: Path):
     )
 
     assert pipeline._resolve_cache_path(["encode"], "encoded.bin") == (
-        "/tmp/hotvect-cache/algo@55.7.0/runs/last_test_date_2000-02-17/encode/encoded.bin"
+        "/tmp/hotvect-cache/algo@55.7.0/runs/training_cutoff_time_20000217T000000Z-test/encode/encoded.bin"
     )
     assert pipeline._resolve_encode_partition_cache_path(date(2000, 2, 16)) is None
 
@@ -1025,7 +1033,7 @@ def test_available_predict_parameter_cache_path_still_requires_with_parameter(tm
                 "cache_base_dir": str(tmp_path / "cache"),
                 "cache": "run",
                 "cache_refresh": True,
-                "with_parameter": "s3://example-bucket/prefix/params.zip",
+                "with_parameter": "s3://bucket/prefix/params.zip",
             }
         },
     )
@@ -1166,7 +1174,7 @@ def test_encode_partition_cache_reuses_cached_date_partitions_without_writing_wh
             },
         },
     )
-    pipeline.last_test_time = date(2000, 2, 17)
+    pipeline.training_cutoff_time = datetime(2000, 2, 17, tzinfo=timezone.utc)
     pipeline.training_lag_days = 1
     pipeline.training_lag = timedelta(days=1)
 
@@ -1204,7 +1212,13 @@ def test_encode_partition_cache_reuses_cached_date_partitions_without_writing_wh
     ) == "encoded-2000-02-16\n"
     assert Path(pipeline.encoded_schema_description_file_path()).read_text(encoding="utf-8") == "schema\n"
     assert not (
-        tmp_path / "cache" / "algo@55.7.0" / "runs" / "last_test_date_2000-02-17" / "encode" / "encoded"
+        tmp_path
+        / "cache"
+        / "algo@55.7.0"
+        / "runs"
+        / "training_cutoff_time_20000217T000000Z-test"
+        / "encode"
+        / "encoded"
     ).exists()
 
 
@@ -1427,7 +1441,7 @@ def test_encode_partition_cache_can_target_explicit_partition_dates(tmp_path: Pa
             },
         },
     )
-    pipeline.last_test_time = date(2000, 2, 17)
+    pipeline.training_cutoff_time = datetime(2000, 2, 17, tzinfo=timezone.utc)
     pipeline.training_lag_days = 1
     pipeline.training_lag = timedelta(days=1)
     pipeline.encode_partition_dates = [date(2000, 2, 10)]
@@ -1501,7 +1515,7 @@ def test_encode_cache_target_does_not_assemble_cached_partitions(tmp_path: Path)
         },
     )
     pipeline.run_target = "encode-cache"
-    pipeline.last_test_time = date(2000, 2, 17)
+    pipeline.training_cutoff_time = datetime(2000, 2, 17, tzinfo=timezone.utc)
     pipeline.training_lag = timedelta(days=1)
     partition_date = date(2000, 2, 16)
     pipeline.encode_partition_dates = [partition_date]
@@ -1539,7 +1553,7 @@ def test_encode_cache_target_does_not_write_whole_run_encode_cache(tmp_path: Pat
         },
     )
     pipeline.run_target = "encode-cache"
-    pipeline.last_test_time = date(2000, 2, 17)
+    pipeline.training_cutoff_time = datetime(2000, 2, 17, tzinfo=timezone.utc)
     pipeline.training_lag_days = 1
     pipeline.training_lag = timedelta(days=1)
     pipeline.encode_partition_dates = [date(2000, 2, 16)]
@@ -1575,13 +1589,13 @@ def test_encode_partition_cache_uses_mounted_partition_when_success_marker_exist
             "training_lag_days": 1,
             "training_command": "echo train",
             "hotvect_execution_parameters": {
-                "cache_base_dir": "s3://example-bucket/cache",
+                "cache_base_dir": "s3://bucket/cache",
                 "encode": {"cache": "partition"},
             },
         },
     )
     pipeline.algorithm_pipeline_context = pipeline.algorithm_pipeline_context._replace(
-        partition_cache_base_paths={"s3://example-bucket/cache/algo@55.7.0": tmp_path / "mounted-cache"}
+        partition_cache_base_paths={"s3://bucket/cache/algo@55.7.0": tmp_path / "mounted-cache"}
     )
 
     partition_date = date(2000, 2, 16)
@@ -1616,13 +1630,13 @@ def test_encode_partition_cache_falls_back_to_s3_when_mounted_content_is_not_mat
             "training_lag_days": 1,
             "training_command": "echo train",
             "hotvect_execution_parameters": {
-                "cache_base_dir": "s3://example-bucket/cache",
+                "cache_base_dir": "s3://bucket/cache",
                 "encode": {"cache": "partition"},
             },
         },
     )
     pipeline.algorithm_pipeline_context = pipeline.algorithm_pipeline_context._replace(
-        partition_cache_base_paths={"s3://example-bucket/cache/algo@55.7.0": tmp_path / "mounted-cache"}
+        partition_cache_base_paths={"s3://bucket/cache/algo@55.7.0": tmp_path / "mounted-cache"}
     )
 
     partition_date = date(2000, 2, 16)
@@ -1659,13 +1673,13 @@ def test_encode_partition_cache_uses_s3_partition_cache_when_mounted_cache_is_in
             "training_lag_days": 1,
             "training_command": "echo train",
             "hotvect_execution_parameters": {
-                "cache_base_dir": "s3://example-bucket/cache",
+                "cache_base_dir": "s3://bucket/cache",
                 "encode": {"cache": "partition"},
             },
         },
     )
     pipeline.algorithm_pipeline_context = pipeline.algorithm_pipeline_context._replace(
-        partition_cache_base_paths={"s3://example-bucket/cache/algo@55.7.0": tmp_path / "mounted-cache"}
+        partition_cache_base_paths={"s3://bucket/cache/algo@55.7.0": tmp_path / "mounted-cache"}
     )
 
     partition_date = date(2000, 2, 16)
@@ -1689,7 +1703,7 @@ def test_encode_partition_cache_uses_s3_partition_cache_when_mounted_cache_is_in
     monkeypatch.setattr(pyhotvect_module, "download_s3_file", write_s3_file)
 
     def materialize_encoded_cache(cache_path, local_cache_path):
-        assert cache_path == "s3://example-bucket/cache/algo@55.7.0/partitions/encode/dt=2000-02-16/encoded/"
+        assert cache_path == "s3://bucket/cache/algo@55.7.0/partitions/encode/dt=2000-02-16/encoded/"
         assert local_cache_path.endswith("partitions/encode/dt=2000-02-16")
         local_encoded_path.mkdir(parents=True)
         (local_encoded_path / "part-00000.tsv").write_text("encoded\n", encoding="utf-8")
@@ -1723,7 +1737,7 @@ def test_encode_cache_target_reports_started_partition_without_reencoding(tmp_pa
         },
     )
     pipeline.run_target = "encode-cache"
-    pipeline.last_test_time = date(2000, 2, 17)
+    pipeline.training_cutoff_time = datetime(2000, 2, 17, tzinfo=timezone.utc)
     pipeline.training_lag = timedelta(days=1)
     partition_date = date(2000, 2, 16)
     pipeline.encode_partition_dates = [partition_date]
@@ -1762,7 +1776,7 @@ def test_s3_encode_partition_cache_without_success_marker_is_incomplete(tmp_path
 
     result, publish_blocked = pipeline._load_s3_encode_partition_cache(
         partition_date=date(2000, 2, 16),
-        partition_cache_path="s3://example-bucket/cache/algo@55.7.0/partitions/encode/dt=2000-02-16",
+        partition_cache_path="s3://bucket/cache/algo@55.7.0/partitions/encode/dt=2000-02-16",
         local_cache_dir=str(tmp_path / "local-cache"),
         source_paths=[str(tmp_path / "source")],
     )
@@ -1793,7 +1807,7 @@ def test_s3_encode_partition_cache_without_success_marker_but_existing_content_b
 
     result, publish_blocked = pipeline._load_s3_encode_partition_cache(
         partition_date=date(2000, 2, 16),
-        partition_cache_path="s3://example-bucket/cache/algo@55.7.0/partitions/encode/dt=2000-02-16",
+        partition_cache_path="s3://bucket/cache/algo@55.7.0/partitions/encode/dt=2000-02-16",
         local_cache_dir=str(tmp_path / "local-cache"),
         source_paths=[str(tmp_path / "source")],
     )
@@ -1822,7 +1836,7 @@ def test_s3_encode_partition_cache_started_marker_blocks_publish(tmp_path: Path,
 
     result, publish_blocked = pipeline._load_s3_encode_partition_cache(
         partition_date=date(2000, 2, 16),
-        partition_cache_path="s3://example-bucket/cache/algo@55.7.0/partitions/encode/dt=2000-02-16",
+        partition_cache_path="s3://bucket/cache/algo@55.7.0/partitions/encode/dt=2000-02-16",
         local_cache_dir=str(tmp_path / "local-cache"),
         source_paths=[str(tmp_path / "source")],
     )
@@ -1852,7 +1866,7 @@ def test_s3_encode_partition_cache_materializes_published_encoded_directory(tmp_
 
     result, publish_blocked = pipeline._load_s3_encode_partition_cache(
         partition_date=date(2000, 2, 16),
-        partition_cache_path="s3://example-bucket/cache/algo@55.7.0/partitions/encode/dt=2000-02-16",
+        partition_cache_path="s3://bucket/cache/algo@55.7.0/partitions/encode/dt=2000-02-16",
         local_cache_dir=str(tmp_path / "local-cache"),
         source_paths=[str(tmp_path / "source")],
     )
@@ -1861,7 +1875,7 @@ def test_s3_encode_partition_cache_materializes_published_encoded_directory(tmp_
     assert result["encoded_path"] == str(encoded_dir)
     assert publish_blocked is False
     materialize_encoded.assert_called_once_with(
-        "s3://example-bucket/cache/algo@55.7.0/partitions/encode/dt=2000-02-16/encoded/",
+        "s3://bucket/cache/algo@55.7.0/partitions/encode/dt=2000-02-16/encoded/",
         str(tmp_path / "local-cache"),
     )
 
@@ -1889,7 +1903,7 @@ def test_s3_encode_partition_cache_with_success_marker_propagates_missing_schema
     with pytest.raises(ClientError):
         pipeline._load_s3_encode_partition_cache(
             partition_date=date(2000, 2, 16),
-            partition_cache_path="s3://example-bucket/cache/algo@55.7.0/partitions/encode/dt=2000-02-16",
+            partition_cache_path="s3://bucket/cache/algo@55.7.0/partitions/encode/dt=2000-02-16",
             local_cache_dir=str(tmp_path / "local-cache"),
             source_paths=[str(tmp_path / "source")],
         )
@@ -1952,7 +1966,7 @@ def test_s3_encode_partition_cache_claim_returns_false_when_started_marker_exist
     monkeypatch.setattr(pyhotvect_module.boto3, "client", MagicMock(return_value=s3_client))
 
     claimed = pipeline._claim_encode_partition_cache_write(
-        "s3://example-bucket/cache/algo@55.7.0/partitions/encode/dt=2000-02-16"
+        "s3://bucket/cache/algo@55.7.0/partitions/encode/dt=2000-02-16"
     )
 
     assert claimed is False
@@ -2100,7 +2114,7 @@ def test_encode_partition_cache_miss_writes_direct_s3_partition_without_deleting
             "training_lag_days": 1,
             "training_command": "echo train",
             "hotvect_execution_parameters": {
-                "cache_base_dir": "s3://example-bucket/cache",
+                "cache_base_dir": "s3://bucket/cache",
                 "encode": {"cache": "partition"},
             },
         },
@@ -2135,7 +2149,7 @@ def test_encode_partition_cache_miss_writes_direct_s3_partition_without_deleting
         ("store", f"{partition_cache_path}/_SUCCESS"),
     ]
     started_call = s3_client.put_object.call_args.kwargs
-    assert started_call["Bucket"] == "example-bucket"
+    assert started_call["Bucket"] == "bucket"
     assert started_call["Key"] == "cache/algo@55.7.0/partitions/encode/dt=2000-02-16/_STARTED"
     assert started_call["IfNoneMatch"] == "*"
     s3_client.delete_objects.assert_not_called()
@@ -2152,7 +2166,7 @@ def test_encode_cache_target_does_not_overwrite_dirty_s3_partition_cache(tmp_pat
             "training_lag_days": 1,
             "training_command": "echo train",
             "hotvect_execution_parameters": {
-                "cache_base_dir": "s3://example-bucket/cache",
+                "cache_base_dir": "s3://bucket/cache",
                 "encode": {"cache": "partition"},
             },
         },
@@ -2201,7 +2215,7 @@ def test_s3_partition_writer_skips_publish_when_started_claim_exists(tmp_path: P
             "training_lag_days": 1,
             "training_command": "echo train",
             "hotvect_execution_parameters": {
-                "cache_base_dir": "s3://example-bucket/cache",
+                "cache_base_dir": "s3://bucket/cache",
                 "encode": {"cache": "partition"},
             },
         },
@@ -2360,10 +2374,10 @@ def test_per_task_cache_string_override_template_is_rendered(tmp_path: Path):
         algorithm_version="55.7.0",
     )
     pipeline.hyper_parameter_version = "ordered"
-    pipeline.parameter_version = "last_test_date_2000-02-17"
+    pipeline.parameter_version = "training_cutoff_time_20000217T000000Z-test"
 
     cache_path = pipeline._resolve_cache_path(["encode"], "encoded.bin")
-    assert cache_path == "/tmp/override/last_test_date_2000-02-17/algo@55.7.0-ordered/encoded.bin"
+    assert cache_path == "/tmp/override/training_cutoff_time_20000217T000000Z-test/algo@55.7.0-ordered/encoded.bin"
 
 
 def test_with_parameter_is_still_used_when_cache_refresh_enabled_if_available(tmp_path: Path, monkeypatch):
@@ -2376,7 +2390,7 @@ def test_with_parameter_is_still_used_when_cache_refresh_enabled_if_available(tm
                 "cache_base_dir": str(tmp_path / "cache"),
                 "cache": "run",
                 "cache_refresh": True,
-                "with_parameter": "s3://example-bucket/prefix/params.zip",
+                "with_parameter": "s3://bucket/prefix/params.zip",
             }
         },
     )
@@ -2399,17 +2413,20 @@ def test_with_parameter_skips_dependency_preparation(tmp_path: Path, monkeypatch
     from hotvect.pyhotvect import AlgorithmPipeline
 
     pipeline = AlgorithmPipeline.__new__(AlgorithmPipeline)
+    pipeline._inputs_prepared = True
+    pipeline.input_generation = None
+    pipeline.shared_dependencies = set()
     pipeline.algorithm_definition = {
         "algorithm_factory_classname": "example.Factory",
-        "hotvect_execution_parameters": {"with_parameter": "s3://example-bucket/params.zip"},
+        "hotvect_execution_parameters": {"with_parameter": "s3://bucket/params.zip"},
     }
     pipeline.algorithm_definition_override = None
     pipeline.algorithm_override_metadata = None
     pipeline.algorithm_name = "algo"
     pipeline.algorithm_version = "55.7.0"
     pipeline.hyper_parameter_version = ""
-    pipeline.parameter_version = "last_test_date_2000-02-17"
-    pipeline.last_test_time = datetime(2000, 2, 17, tzinfo=timezone.utc)
+    pipeline.parameter_version = "training_cutoff_time_20000217T000000Z-test"
+    pipeline.training_cutoff_time = datetime(2000, 2, 17, tzinfo=timezone.utc)
     pipeline.ran_at = "2000-02-17T00:00:00Z"
     pipeline.run_target = "evaluate"
     pipeline.encode_partition_dates = None
@@ -2432,8 +2449,13 @@ def test_with_parameter_skips_dependency_preparation(tmp_path: Path, monkeypatch
     pipeline.execute_audit = False
 
     dependency_pipeline = MagicMock()
+    dependency_pipeline.shared_dependencies = set()
     dependency_pipeline.run_all = MagicMock()
     pipeline.dependency_pipelines = {"dep": dependency_pipeline}
+
+    pipeline.algorithm_pipeline_context = pyhotvect_module.AlgorithmPipelineContext(
+        tmp_path / "algo.jar", tmp_path / "data", tmp_path / "metadata", tmp_path / "output"
+    )
 
     monkeypatch.setattr(pyhotvect_module, "clean_dir", MagicMock())
 
@@ -2454,7 +2476,7 @@ def test_run_all_reuses_cached_child_without_regenerating_nested_state(tmp_path:
             tmp_path,
             algorithm_name="model",
             algorithm_definition={
-                "training_command": ["train"],
+                "training_command": "train",
                 "hotvect_execution_parameters": {
                     "cache_base_dir": str(tmp_path / "persisted-cache"),
                     "generate-state": {"cache": cache_stage == "encode"},
@@ -2466,7 +2488,7 @@ def test_run_all_reuses_cached_child_without_regenerating_nested_state(tmp_path:
             tmp_path,
             algorithm_name="state",
             algorithm_definition={
-                "generator_factory_classname": "example.StateFactory",
+                "snapshot_generator_factory_classname": "example.StateFactory",
                 "state_output_filename": "state.bin",
                 "hotvect_execution_parameters": {
                     "cache_base_dir": str(tmp_path / "persisted-cache"),
@@ -2528,6 +2550,67 @@ def test_run_all_reuses_cached_child_without_regenerating_nested_state(tmp_path:
             assert archive.read("state/algorithm-parameters.json") != cached_state_metadata
 
 
+@pytest.mark.parametrize("cache_stage", ["generate-state", "predict"])
+def test_cached_or_reused_state_dependency_keeps_generate_state_metadata(tmp_path: Path, cache_stage):
+    from hotvect.utils import ALGORITHM_DEFINITION_FILENAME, hotvect_state_dependency_metadata
+
+    def make_tree():
+        cache_base_dir = str(tmp_path / "persisted-cache")
+        parent = _make_pipeline(
+            tmp_path,
+            algorithm_name="parent",
+            algorithm_definition={
+                "hotvect_execution_parameters": {
+                    "cache_base_dir": cache_base_dir,
+                    "train": {"cache": cache_stage == "predict"},
+                },
+            },
+        )
+        state = _make_pipeline(
+            tmp_path,
+            algorithm_name="state",
+            algorithm_definition={
+                "snapshot_generator_factory_classname": "example.StateFactory",
+                "source_data": {},
+                "hotvect_execution_parameters": {
+                    "cache_base_dir": cache_base_dir,
+                    "generate-state": {"cache": cache_stage == "generate-state"},
+                    "train": {"cache": False},
+                },
+            },
+        )
+        parent.dependency_pipelines = {"state": state}
+        parent._set_parameter_source_root(parent.parameter_source_path(), owns_root=True)
+
+        def generate(*, stage, cmd):
+            state_path = Path(state.state_output_path())
+            state_path.mkdir(parents=True, exist_ok=True)
+            (state_path / "vocab.txt").write_text("a\nb\n")
+            Path(state._stage_metadata_file(stage)).write_text('{"vocab_size": 2}')
+
+        state._base_command = MagicMock(return_value=[])
+        state._stream_output_to_stage_log = MagicMock(side_effect=generate)
+        return parent, state
+
+    def assert_dependency_metadata(parent, state):
+        assert hotvect_state_dependency_metadata(Path(parent.metadata_path()) / ALGORITHM_DEFINITION_FILENAME) == {
+            "state": {
+                "generate_state_metadata_path": state._stage_metadata_file("generate-state"),
+                "generate_state_metadata": {"vocab_size": 2},
+            }
+        }
+
+    parent, state = make_tree()
+    parent.run_all(target="parameters")
+    state._stream_output_to_stage_log.assert_called_once()
+    assert_dependency_metadata(parent, state)
+
+    parent, state = make_tree()
+    parent.run_all(target="parameters")
+    state._stream_output_to_stage_log.assert_not_called()
+    assert_dependency_metadata(parent, state)
+
+
 @pytest.mark.parametrize("cache_enabled", [False, True])
 @pytest.mark.parametrize("stage", ["predict", "evaluate", "performance-test"])
 @pytest.mark.parametrize("nested", [False, True])
@@ -2550,7 +2633,7 @@ def test_cached_parent_preserves_requested_child_inference(tmp_path: Path, cache
             algorithm_name="child",
             algorithm_definition={
                 "algorithm_factory_classname": "example.ChildFactory",
-                "training_command": ["train"],
+                "training_command": "train",
                 "hotvect_execution_parameters": {stage: {"enabled": True}},
             },
         )
@@ -2558,7 +2641,7 @@ def test_cached_parent_preserves_requested_child_inference(tmp_path: Path, cache
             tmp_path,
             algorithm_name="state",
             algorithm_definition={
-                "generator_factory_classname": "example.StateFactory",
+                "snapshot_generator_factory_classname": "example.StateFactory",
                 "state_output_filename": "state.bin",
             },
         )
@@ -2637,7 +2720,7 @@ def test_evaluate_publication_package_on_cache_hit_and_miss(tmp_path: Path, cach
             tmp_path,
             algorithm_definition={
                 "algorithm_factory_classname": "example.Factory",
-                "training_command": ["train"],
+                "training_command": "train",
                 "hotvect_execution_parameters": {
                     "cache_base_dir": str(tmp_path / "persisted-cache"),
                     "cache": cache_enabled,
@@ -2738,7 +2821,10 @@ def test_dependency_clean_does_not_clear_the_shared_parameter_source(tmp_path: P
 def test_child_parameter_cache_can_be_reused_with_an_updated_sibling(tmp_path: Path, is_encode: bool):
     import zipfile
 
-    state_definition = {"generator_factory_classname": "example.StateFactory", "state_output_filename": "state.bin"}
+    state_definition = {
+        "snapshot_generator_factory_classname": "example.StateFactory",
+        "state_output_filename": "state.bin",
+    }
     model_definition = {
         "training_command": "train",
         "hotvect_execution_parameters": {"cache_base_dir": str(tmp_path / "cache")},
@@ -3056,12 +3142,15 @@ def _make_model_parameter_pipeline(tmp_path: Path, *, hotvect_version: str):
     meta_base.mkdir()
 
     pipeline = AlgorithmPipeline.__new__(AlgorithmPipeline)
-    pipeline.algorithm_definition = {"hotvect_version": hotvect_version, "training_command": "train"}
+    pipeline._inputs_prepared = True
+    pipeline.input_generation = None
+    pipeline.shared_dependencies = set()
+    pipeline.algorithm_definition = {"hotvect_version": hotvect_version, "training": {"command": "train"}}
     pipeline.algorithm_name = "algo"
     pipeline.algorithm_version = "55.7.0"
     pipeline.hyper_parameter_version = ""
-    pipeline.parameter_version = "last_test_date_2000-02-17"
-    pipeline.last_test_time = datetime(2000, 2, 17, tzinfo=timezone.utc)
+    pipeline.parameter_version = "training_cutoff_time_20000217T000000Z-test"
+    pipeline.training_cutoff_time = datetime(2000, 2, 17, tzinfo=timezone.utc)
     pipeline.ran_at = "2000-02-17T00:00:00Z"
     pipeline.available_parameter_cache_path = None
     pipeline.algorithm_pipeline_context = AlgorithmPipelineContext(
@@ -3218,12 +3307,12 @@ def test_state_predict_parameters_include_primary_file_when_sidecars_exist(tmp_p
     pipeline.algorithm_is_state = True
     pipeline.dependency_pipelines = {}
     pipeline.ran_at = "2000-02-17T00:00:00+00:00"
-    pipeline.last_test_time = date(2000, 2, 17)
+    pipeline.training_cutoff_time = datetime(2000, 2, 17, tzinfo=timezone.utc)
 
     state_output = Path(pipeline.state_output_path())
     state_output.parent.mkdir(parents=True, exist_ok=True)
     state_output.write_text("{}\n")
-    (state_output.parent / "example_feature_state-extra.jsonl").write_text("{}\n")
+    (state_output.parent / "example_feature_state-example.jsonl").write_text("{}\n")
 
     result = pipeline._prepare_parameter_source(is_encode=False, package_path=None)
 
@@ -3232,13 +3321,13 @@ def test_state_predict_parameters_include_primary_file_when_sidecars_exist(tmp_p
         "example-feature-state/example_feature_state.jsonl",
     ) in result["sources"]
     assert (
-        str(state_output.parent / "example_feature_state-extra.jsonl"),
-        "example-feature-state/example_feature_state-extra.jsonl",
+        str(state_output.parent / "example_feature_state-example.jsonl"),
+        "example-feature-state/example_feature_state-example.jsonl",
     ) in result["sources"]
 
     source = Path(pipeline.parameter_source_path())
     assert (source / "example-feature-state" / "example_feature_state.jsonl").exists()
-    assert (source / "example-feature-state" / "example_feature_state-extra.jsonl").exists()
+    assert (source / "example-feature-state" / "example_feature_state-example.jsonl").exists()
     assert not Path(pipeline.predict_parameter_file_path()).exists()
 
     parameter_package = pipeline.materialize_predict_parameter_package()
@@ -3246,7 +3335,7 @@ def test_state_predict_parameters_include_primary_file_when_sidecars_exist(tmp_p
         names = zip_ref.namelist()
 
     assert "example-feature-state/example_feature_state.jsonl" in names
-    assert "example-feature-state/example_feature_state-extra.jsonl" in names
+    assert "example-feature-state/example_feature_state-example.jsonl" in names
     assert names.count("example-feature-state/algorithm-parameters.json") == 1
 
 
@@ -3264,12 +3353,12 @@ def test_state_predict_parameters_preserve_configured_file_path(tmp_path: Path):
     pipeline.algorithm_is_state = True
     pipeline.dependency_pipelines = {}
     pipeline.ran_at = "2000-02-17T00:00:00+00:00"
-    pipeline.last_test_time = date(2000, 2, 17)
+    pipeline.training_cutoff_time = datetime(2000, 2, 17, tzinfo=timezone.utc)
 
     state_output = Path(pipeline.state_output_path())
     state_output.parent.mkdir(parents=True, exist_ok=True)
     state_output.write_text("{}\n")
-    (state_output.parent / "example_feature_state-extra.jsonl").write_text("{}\n")
+    (state_output.parent / "example_feature_state-example.jsonl").write_text("{}\n")
 
     pipeline._prepare_parameter_source(is_encode=False, package_path=None)
 
@@ -3278,7 +3367,7 @@ def test_state_predict_parameters_preserve_configured_file_path(tmp_path: Path):
         names = zip_ref.namelist()
 
     assert "example-feature-state/states/example_feature_state.jsonl" in names
-    assert "example-feature-state/states/example_feature_state-extra.jsonl" in names
+    assert "example-feature-state/states/example_feature_state-example.jsonl" in names
 
 
 def test_state_predict_parameters_allow_configured_directory_path(tmp_path: Path):
@@ -3295,7 +3384,7 @@ def test_state_predict_parameters_allow_configured_directory_path(tmp_path: Path
     pipeline.algorithm_is_state = True
     pipeline.dependency_pipelines = {}
     pipeline.ran_at = "2000-02-17T00:00:00+00:00"
-    pipeline.last_test_time = date(2000, 2, 17)
+    pipeline.training_cutoff_time = datetime(2000, 2, 17, tzinfo=timezone.utc)
 
     state_output = Path(pipeline.state_output_path())
     (state_output / "nested").mkdir(parents=True, exist_ok=True)
@@ -3324,7 +3413,7 @@ def test_state_predict_parameters_require_configured_primary_file(tmp_path: Path
     pipeline.algorithm_is_state = True
     pipeline.dependency_pipelines = {}
     pipeline.ran_at = "2000-02-17T00:00:00+00:00"
-    pipeline.last_test_time = date(2000, 2, 17)
+    pipeline.training_cutoff_time = datetime(2000, 2, 17, tzinfo=timezone.utc)
 
     state_output = Path(pipeline.state_output_path())
     state_output.parent.mkdir(parents=True, exist_ok=True)
@@ -3371,8 +3460,8 @@ def test_package_encode_parameters_cached_zip_rejects_zip_slip(tmp_path: Path, m
 @pytest.mark.parametrize(
     ("expression", "formatted_time"),
     [
-        ('last_test_time.strftime("%Y-%m-%d")', "2000-02-17"),
-        ("last_test_time.isoformat()", "2000-02-17T00:00:00+00:00"),
+        ('training_cutoff_time.strftime("%Y-%m-%d")', "2000-02-17"),
+        ("training_cutoff_time.isoformat()", "2000-02-17T00:00:00+00:00"),
     ],
 )
 def test_train_template_formats_last_test_datetime(tmp_path: Path, expression: str, formatted_time: str):
@@ -3380,11 +3469,12 @@ def test_train_template_formats_last_test_datetime(tmp_path: Path, expression: s
         tmp_path,
         algorithm_definition={"training_command": "echo {{ " + expression + " }}"},
     )
-    anchor = date(2000, 2, 17)
-    pipeline.last_test_time = anchor
+    anchor = datetime(2000, 2, 17, tzinfo=timezone.utc)
+    pipeline.training_cutoff_time = anchor
     encoded_dir = Path(pipeline.encoded_data_file_path())
     encoded_dir.mkdir(parents=True, exist_ok=True)
 
+    pipeline._prepare_python_project = MagicMock(return_value=None)
     pipeline._stream_output_to_stage_log = MagicMock()
 
     metadata = pipeline.train()
@@ -3394,10 +3484,27 @@ def test_train_template_formats_last_test_datetime(tmp_path: Path, expression: s
         stage="train", cmd=["/bin/bash", "-c", expected_command]
     )
     assert metadata == {"training_command": expected_command}
-    assert pipeline.last_test_time is anchor
+    assert pipeline.training_cutoff_time is anchor
 
 
-def test_train_without_last_test_time_template_remains_backward_compatible(tmp_path: Path):
+def test_train_template_rejects_undefined_variable(tmp_path: Path):
+    pipeline = _make_pipeline(
+        tmp_path,
+        algorithm_definition={"training_command": "echo {{ last_test_time }}"},
+    )
+    Path(pipeline.encoded_data_file_path()).mkdir(parents=True, exist_ok=True)
+    pipeline._prepare_python_project = MagicMock(return_value=None)
+    pipeline._stream_output_to_stage_log = MagicMock()
+
+    with pytest.raises(UndefinedError, match="last_test_time"):
+        pipeline.train()
+
+    pipeline._stream_output_to_stage_log.assert_not_called()
+
+
+def test_train_without_training_cutoff_time_template_remains_backward_compatible(
+    tmp_path: Path,
+):
     pipeline = _make_pipeline(
         tmp_path,
         algorithm_definition={
@@ -3413,6 +3520,7 @@ def test_train_without_last_test_time_template_remains_backward_compatible(tmp_p
     schema_path.parent.mkdir(parents=True, exist_ok=True)
     schema_path.write_text("schema")
 
+    pipeline._prepare_python_project = MagicMock(return_value=None)
     pipeline._stream_output_to_stage_log = MagicMock()
 
     pipeline.train()

@@ -1,34 +1,15 @@
-import importlib.util
 import sys
-from importlib.machinery import SourceFileLoader
 from pathlib import Path
 
 import pytest
 
-
-def _load_hv_module():
-    hotvectjar_dir = Path(__file__).resolve().parents[2] / "hotvectjar"
-    hotvectjar_dir.mkdir(parents=True, exist_ok=True)
-    for jar_name in (
-        "hotvect-offline-util-test-jar-with-dependencies.jar",
-        "hotvect-algorithm-demo-test-jar-with-dependencies.jar",
-    ):
-        jar_path = hotvectjar_dir / jar_name
-        jar_path.touch(exist_ok=True)
-    for parent in Path(__file__).resolve().parents:
-        candidate = parent / "bin" / "hv"
-        if candidate.exists():
-            loader = SourceFileLoader("hv_cli", str(candidate))
-            spec = importlib.util.spec_from_loader(loader.name, loader)
-            assert spec is not None
-            module = importlib.util.module_from_spec(spec)
-            loader.exec_module(module)
-            return module
-    raise FileNotFoundError("Could not locate bin/hv relative to test file")
+import hotvect.hotvectjar
+from hotvect.cli import common as cli_common
+from hotvect.cli import main as cli_main
+from hotvect.cli import serve as cli_serve
 
 
 def test_local_effective_definition_loader_uses_offline_override_semantics(monkeypatch):
-    hv = _load_hv_module()
     captured = {}
 
     def _capture_loader(*args, **kwargs):
@@ -36,9 +17,9 @@ def test_local_effective_definition_loader_uses_offline_override_semantics(monke
         captured["kwargs"] = kwargs
         return {"algorithm_name": "demo-algo"}
 
-    monkeypatch.setattr(hv, "_shared_load_effective_algorithm_definition", _capture_loader)
+    monkeypatch.setattr(cli_common, "_shared_load_effective_algorithm_definition", _capture_loader)
 
-    result = hv._load_effective_algorithm_definition("algo.jar", "demo-algo", "override.json")
+    result = cli_common._load_effective_algorithm_definition("algo.jar", "demo-algo", "override.json")
 
     assert result == {"algorithm_name": "demo-algo"}
     assert captured == {
@@ -48,10 +29,9 @@ def test_local_effective_definition_loader_uses_offline_override_semantics(monke
 
 
 def test_hv_serve_uses_algorithm_demo_server(monkeypatch):
-    hv = _load_hv_module()
     captured = {}
 
-    monkeypatch.setattr(hv.hotvect.hotvectjar, "HOTVECT_ALGORITHM_DEMO_JAR_PATH", Path("/tmp/demo.jar"))
+    monkeypatch.setattr(hotvect.hotvectjar, "HOTVECT_ALGORITHM_DEMO_JAR_PATH", Path("/tmp/demo.jar"))
 
     def _capture_run(cmd, *, host, port, health_timeout_seconds, health_request_timeout_seconds, env=None):
         captured["cmd"] = cmd
@@ -60,7 +40,7 @@ def test_hv_serve_uses_algorithm_demo_server(monkeypatch):
         captured["env"] = env
         captured["health_timeout_seconds"] = health_timeout_seconds
 
-    monkeypatch.setattr(hv, "_run_http_server_process", _capture_run)
+    monkeypatch.setattr(cli_serve, "_run_http_server_process", _capture_run)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -82,7 +62,7 @@ def test_hv_serve_uses_algorithm_demo_server(monkeypatch):
         ],
     )
 
-    hv.main()
+    cli_main.main()
 
     cmd = captured["cmd"]
     assert cmd[:2] == ["java", "-Xmx2g"]
@@ -98,15 +78,14 @@ def test_hv_serve_uses_algorithm_demo_server(monkeypatch):
 
 
 def test_hv_serve_uses_default_runtime_jvm_args_without_passthrough(monkeypatch):
-    hv = _load_hv_module()
     captured = {}
 
-    monkeypatch.setattr(hv.hotvect.hotvectjar, "HOTVECT_ALGORITHM_DEMO_JAR_PATH", Path("/tmp/demo.jar"))
+    monkeypatch.setattr(hotvect.hotvectjar, "HOTVECT_ALGORITHM_DEMO_JAR_PATH", Path("/tmp/demo.jar"))
 
     def _capture_run(cmd, *, host, port, health_timeout_seconds, health_request_timeout_seconds, env=None):
         captured["cmd"] = cmd
 
-    monkeypatch.setattr(hv, "_run_http_server_process", _capture_run)
+    monkeypatch.setattr(cli_serve, "_run_http_server_process", _capture_run)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -124,23 +103,22 @@ def test_hv_serve_uses_default_runtime_jvm_args_without_passthrough(monkeypatch)
         ],
     )
 
-    hv.main()
+    cli_main.main()
 
     assert captured["cmd"][1:3] == ["-XX:MaxRAMPercentage=80", "-XX:+ExitOnOutOfMemoryError"]
 
 
 def test_hv_serve_ui_passes_ui_flags(monkeypatch, tmp_path: Path):
-    hv = _load_hv_module()
     captured = {}
 
-    monkeypatch.setattr(hv.hotvect.hotvectjar, "HOTVECT_ALGORITHM_DEMO_JAR_PATH", Path("/tmp/demo.jar"))
+    monkeypatch.setattr(hotvect.hotvectjar, "HOTVECT_ALGORITHM_DEMO_JAR_PATH", Path("/tmp/demo.jar"))
 
     def _capture_run(cmd, *, host, port, health_timeout_seconds, health_request_timeout_seconds, env=None):
         captured["cmd"] = cmd
         captured["host"] = host
         captured["port"] = port
 
-    monkeypatch.setattr(hv, "_run_http_server_process", _capture_run)
+    monkeypatch.setattr(cli_serve, "_run_http_server_process", _capture_run)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -164,12 +142,14 @@ def test_hv_serve_ui_passes_ui_flags(monkeypatch, tmp_path: Path):
             str(tmp_path / "demo.db"),
             "--default-select-json-path",
             ".relevance_request.context",
+            "--ui-start-query",
+            "example=0&compare_example=1&control=query%3Dcoat",
             "--max-request-mib",
             "512",
         ],
     )
 
-    hv.main()
+    cli_main.main()
 
     cmd = captured["cmd"]
     assert cmd[cmd.index("-jar") + 1] == "/tmp/demo.jar"
@@ -178,20 +158,20 @@ def test_hv_serve_ui_passes_ui_flags(monkeypatch, tmp_path: Path):
     assert cmd[cmd.index("--action-metadata-path") + 1] == str(tmp_path / "metadata")
     assert cmd[cmd.index("--demo-sqlite-path") + 1] == str(tmp_path / "demo.db")
     assert cmd[cmd.index("--default-select-json-path") + 1] == ".relevance_request.context"
+    assert cmd[cmd.index("--ui-start-query") + 1] == "example=0&compare_example=1&control=query%3Dcoat"
     assert cmd[cmd.index("--max-request-mib") + 1] == "512"
 
 
 def test_hv_serve_passes_custom_startup_timeout(monkeypatch):
-    hv = _load_hv_module()
     captured = {}
 
-    monkeypatch.setattr(hv.hotvect.hotvectjar, "HOTVECT_ALGORITHM_DEMO_JAR_PATH", Path("/tmp/demo.jar"))
+    monkeypatch.setattr(hotvect.hotvectjar, "HOTVECT_ALGORITHM_DEMO_JAR_PATH", Path("/tmp/demo.jar"))
 
     def _capture_run(cmd, *, host, port, health_timeout_seconds, health_request_timeout_seconds, env=None):
         captured["cmd"] = cmd
         captured["health_timeout_seconds"] = health_timeout_seconds
 
-    monkeypatch.setattr(hv, "_run_http_server_process", _capture_run)
+    monkeypatch.setattr(cli_serve, "_run_http_server_process", _capture_run)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -211,23 +191,22 @@ def test_hv_serve_passes_custom_startup_timeout(monkeypatch):
         ],
     )
 
-    hv.main()
+    cli_main.main()
 
     assert captured["health_timeout_seconds"] == 300
 
 
 def test_hv_serve_local_runtime_config_passes_runtime_config(monkeypatch, tmp_path: Path):
-    hv = _load_hv_module()
     captured = {}
 
-    monkeypatch.setattr(hv.hotvect.hotvectjar, "HOTVECT_ALGORITHM_DEMO_JAR_PATH", Path("/tmp/demo.jar"))
+    monkeypatch.setattr(hotvect.hotvectjar, "HOTVECT_ALGORITHM_DEMO_JAR_PATH", Path("/tmp/demo.jar"))
 
     def _capture_run(cmd, *, host, port, health_timeout_seconds, health_request_timeout_seconds, env=None):
         captured["cmd"] = cmd
         captured["host"] = host
         captured["port"] = port
 
-    monkeypatch.setattr(hv, "_run_http_server_process", _capture_run)
+    monkeypatch.setattr(cli_serve, "_run_http_server_process", _capture_run)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -241,7 +220,7 @@ def test_hv_serve_local_runtime_config_passes_runtime_config(monkeypatch, tmp_pa
         ],
     )
 
-    hv.main()
+    cli_main.main()
 
     cmd = captured["cmd"]
     assert cmd[cmd.index("--local-runtime-config") + 1] == str(tmp_path / "local-runtimes.json")
@@ -252,9 +231,72 @@ def test_hv_serve_local_runtime_config_passes_runtime_config(monkeypatch, tmp_pa
     assert captured["port"] == 8082
 
 
-def test_hv_serve_rejects_mixed_single_runtime_flags_with_local_runtime_config(monkeypatch, tmp_path: Path):
-    hv = _load_hv_module()
+def test_hv_serve_passes_each_composition_domain_model_jar_and_demo_paths(monkeypatch, tmp_path: Path):
+    captured = {}
 
+    monkeypatch.setattr(hotvect.hotvectjar, "HOTVECT_ALGORITHM_DEMO_JAR_PATH", Path("/tmp/demo.jar"))
+
+    def _capture_run(cmd, *, host, port, health_timeout_seconds, health_request_timeout_seconds, env=None):
+        captured["cmd"] = cmd
+
+    monkeypatch.setattr(cli_serve, "_run_http_server_process", _capture_run)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "hv",
+            "serve",
+            "--composition",
+            str(tmp_path / "a.json"),
+            "--composition",
+            str(tmp_path / "b.json"),
+            "--domain-model-jar",
+            str(tmp_path / "domain.jar"),
+            "--domain-model-jar",
+            str(tmp_path / "runtime.jar"),
+            "--ui",
+            "--source-path",
+            str(tmp_path / "examples"),
+            "--slot-assignments-json-path",
+            ".debug__json.slot_assignments",
+            "--port",
+            "8083",
+        ],
+    )
+
+    cli_main.main()
+
+    cmd = captured["cmd"]
+    compositions = [cmd[index + 1] for index, arg in enumerate(cmd) if arg == "--composition"]
+    assert compositions == [str(tmp_path / "a.json"), str(tmp_path / "b.json")]
+    domain_model_jars = [cmd[index + 1] for index, arg in enumerate(cmd) if arg == "--domain-model-jar"]
+    assert domain_model_jars == [str(tmp_path / "domain.jar"), str(tmp_path / "runtime.jar")]
+    assert cmd.index("--domain-model-jar") > cmd.index("-jar")
+    assert "--algorithm-jar" not in cmd
+    assert cmd[cmd.index("--slot-assignments-json-path") + 1] == ".debug__json.slot_assignments"
+
+
+def test_hv_serve_rejects_composition_with_local_runtime_config(monkeypatch, tmp_path: Path):
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "hv",
+            "serve",
+            "--composition",
+            str(tmp_path / "a.json"),
+            "--local-runtime-config",
+            str(tmp_path / "local-runtimes.json"),
+            "--port",
+            "8082",
+        ],
+    )
+
+    with pytest.raises(ValueError, match="--composition cannot be combined with --local-runtime-config"):
+        cli_main.main()
+
+
+def test_hv_serve_rejects_mixed_single_runtime_flags_with_local_runtime_config(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(
         sys,
         "argv",
@@ -271,12 +313,10 @@ def test_hv_serve_rejects_mixed_single_runtime_flags_with_local_runtime_config(m
     )
 
     with pytest.raises(ValueError, match="--algorithm-jar is only supported in single-runtime local mode"):
-        hv.main()
+        cli_main.main()
 
 
 def test_hv_serve_rejects_source_path_without_ui(monkeypatch, tmp_path: Path):
-    hv = _load_hv_module()
-
     monkeypatch.setattr(
         sys,
         "argv",
@@ -297,12 +337,10 @@ def test_hv_serve_rejects_source_path_without_ui(monkeypatch, tmp_path: Path):
     )
 
     with pytest.raises(ValueError, match="--source-path is only supported with --ui"):
-        hv.main()
+        cli_main.main()
 
 
 def test_hv_serve_rejects_removed_action_image_path(monkeypatch, tmp_path: Path, capsys):
-    hv = _load_hv_module()
-
     monkeypatch.setattr(
         sys,
         "argv",
@@ -323,13 +361,15 @@ def test_hv_serve_rejects_removed_action_image_path(monkeypatch, tmp_path: Path,
     )
 
     with pytest.raises(SystemExit):
-        hv.main()
+        cli_main.main()
     assert "--action-image-path" in capsys.readouterr().err
 
 
-def test_hv_serve_rejects_default_select_json_path_without_ui(monkeypatch):
-    hv = _load_hv_module()
-
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [("--default-select-json-path", ".foo.bar"), ("--ui-start-query", "example=0")],
+)
+def test_hv_serve_rejects_ui_start_options_without_ui(monkeypatch, option, value):
     monkeypatch.setattr(
         sys,
         "argv",
@@ -342,20 +382,18 @@ def test_hv_serve_rejects_default_select_json_path_without_ui(monkeypatch):
             "demo-algo",
             "--parameter-path",
             "params.zip",
-            "--default-select-json-path",
-            ".foo.bar",
+            option,
+            value,
             "--port",
             "8080",
         ],
     )
 
-    with pytest.raises(ValueError, match="--default-select-json-path is only supported with --ui"):
-        hv.main()
+    with pytest.raises(ValueError, match=f"{option} is only supported with --ui"):
+        cli_main.main()
 
 
 def test_hv_serve_rejects_invalid_max_request_mib(monkeypatch):
-    hv = _load_hv_module()
-
     monkeypatch.setattr(
         sys,
         "argv",
@@ -376,12 +414,10 @@ def test_hv_serve_rejects_invalid_max_request_mib(monkeypatch):
     )
 
     with pytest.raises(ValueError, match="--max-request-mib must be between 1 and 512, got 513"):
-        hv.main()
+        cli_main.main()
 
 
 def test_hv_serve_rejects_non_positive_startup_timeout(monkeypatch):
-    hv = _load_hv_module()
-
     monkeypatch.setattr(
         sys,
         "argv",
@@ -402,15 +438,15 @@ def test_hv_serve_rejects_non_positive_startup_timeout(monkeypatch):
     )
 
     with pytest.raises(ValueError, match="--startup-timeout-seconds must be a positive integer, got 0"):
-        hv.main()
+        cli_main.main()
 
 
 def test_hv_worker_serve_uses_tensorflow_backend_from_algo_def(monkeypatch, tmp_path: Path):
-    hv = _load_hv_module()
     captured = {}
+    monkeypatch.setenv("PYTHONPATH", "/existing/python")
 
     monkeypatch.setattr(
-        hv,
+        cli_common,
         "_load_effective_algorithm_definition",
         lambda *_args, **_kwargs: {
             "algorithm_name": "demo-model",
@@ -431,7 +467,7 @@ def test_hv_worker_serve_uses_tensorflow_backend_from_algo_def(monkeypatch, tmp_
         },
     )
     monkeypatch.setattr(
-        hv,
+        cli_serve,
         "_extract_model_and_schema_from_parameters",
         lambda *_args, **_kwargs: (tmp_path / "model_parameter", tmp_path / "encoded-schema-description"),
     )
@@ -444,7 +480,7 @@ def test_hv_worker_serve_uses_tensorflow_backend_from_algo_def(monkeypatch, tmp_
         captured["env"] = env
         captured["health_request_timeout_seconds"] = health_request_timeout_seconds
 
-    monkeypatch.setattr(hv, "_run_http_server_process", _capture_run)
+    monkeypatch.setattr(cli_serve, "_run_http_server_process", _capture_run)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -463,12 +499,11 @@ def test_hv_worker_serve_uses_tensorflow_backend_from_algo_def(monkeypatch, tmp_
         ],
     )
 
-    hv.main()
+    cli_main.main()
 
     cmd = captured["cmd"]
     assert cmd[0] == "/usr/bin/python3"
     assert cmd[1:3] == ["-m", "hotvect.worker.litserve_server"]
-    assert cmd[cmd.index("--backend") + 1] == "tensorflow"
     assert cmd[cmd.index("--model-name") + 1] == "demo-model"
     assert "--debug-include-tf-inputs" not in cmd
     assert captured["host"] == "127.0.0.1"
@@ -477,13 +512,11 @@ def test_hv_worker_serve_uses_tensorflow_backend_from_algo_def(monkeypatch, tmp_
     assert captured["health_request_timeout_seconds"] == 31
     assert captured["env"]["FOO"] == "bar"
     assert captured["env"]["CUDA_VISIBLE_DEVICES"] == ""
-    assert "PYTHONPATH" in captured["env"]
+    assert captured["env"]["PYTHONPATH"] == f"{Path(hotvect.__file__).resolve().parent.parent}:/existing/python"
     assert captured["env"]["PYTHONUNBUFFERED"] == "1"
 
 
 def test_hv_worker_serve_requires_algorithm_jar(monkeypatch):
-    hv = _load_hv_module()
-
     monkeypatch.setattr(
         sys,
         "argv",
@@ -499,15 +532,14 @@ def test_hv_worker_serve_requires_algorithm_jar(monkeypatch):
     )
 
     with pytest.raises(ValueError, match="--algorithm-jar is required in worker serve"):
-        hv.main()
+        cli_main.main()
 
 
 def test_hv_worker_serve_uses_batch_scope_debug_flag(monkeypatch, tmp_path: Path):
-    hv = _load_hv_module()
     captured = {}
 
     monkeypatch.setattr(
-        hv,
+        cli_common,
         "_load_effective_algorithm_definition",
         lambda *_args, **_kwargs: {
             "algorithm_name": "demo-model",
@@ -537,7 +569,7 @@ def test_hv_worker_serve_uses_batch_scope_debug_flag(monkeypatch, tmp_path: Path
         },
     )
     monkeypatch.setattr(
-        hv,
+        cli_serve,
         "_extract_model_and_schema_from_parameters",
         lambda *_args, **_kwargs: (tmp_path / "model_parameter", tmp_path / "encoded-schema-description"),
     )
@@ -546,7 +578,7 @@ def test_hv_worker_serve_uses_batch_scope_debug_flag(monkeypatch, tmp_path: Path
         captured["cmd"] = cmd
         captured["health_timeout_seconds"] = health_timeout_seconds
 
-    monkeypatch.setattr(hv, "_run_http_server_process", _capture_run)
+    monkeypatch.setattr(cli_serve, "_run_http_server_process", _capture_run)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -567,17 +599,15 @@ def test_hv_worker_serve_uses_batch_scope_debug_flag(monkeypatch, tmp_path: Path
         ],
     )
 
-    hv.main()
+    cli_main.main()
 
     assert "--debug-include-tf-inputs" in captured["cmd"]
     assert captured["health_timeout_seconds"] == 33
 
 
 def test_hv_worker_serve_requires_backend_in_algo_def(monkeypatch):
-    hv = _load_hv_module()
-
     monkeypatch.setattr(
-        hv,
+        cli_common,
         "_load_effective_algorithm_definition",
         lambda *_args, **_kwargs: {
             "algorithm_name": "demo-model",
@@ -605,15 +635,14 @@ def test_hv_worker_serve_requires_backend_in_algo_def(monkeypatch):
     )
 
     with pytest.raises(ValueError, match="algorithm_parameters.backend must be a non-empty string"):
-        hv.main()
+        cli_main.main()
 
 
 def test_hv_worker_serve_auto_prefers_realtime_litserve_scope(monkeypatch, tmp_path: Path):
-    hv = _load_hv_module()
     captured = {}
 
     monkeypatch.setattr(
-        hv,
+        cli_common,
         "_load_effective_algorithm_definition",
         lambda *_args, **_kwargs: {
             "algorithm_name": "demo-model",
@@ -637,7 +666,7 @@ def test_hv_worker_serve_auto_prefers_realtime_litserve_scope(monkeypatch, tmp_p
         },
     )
     monkeypatch.setattr(
-        hv,
+        cli_serve,
         "_extract_model_and_schema_from_parameters",
         lambda *_args, **_kwargs: (tmp_path / "model_parameter", tmp_path / "encoded-schema-description"),
     )
@@ -646,7 +675,7 @@ def test_hv_worker_serve_auto_prefers_realtime_litserve_scope(monkeypatch, tmp_p
         captured["cmd"] = cmd
         captured["health_timeout_seconds"] = health_timeout_seconds
 
-    monkeypatch.setattr(hv, "_run_http_server_process", _capture_run)
+    monkeypatch.setattr(cli_serve, "_run_http_server_process", _capture_run)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -665,18 +694,17 @@ def test_hv_worker_serve_auto_prefers_realtime_litserve_scope(monkeypatch, tmp_p
         ],
     )
 
-    hv.main()
+    cli_main.main()
 
     assert captured["cmd"][1:3] == ["-m", "hotvect.worker.litserve_server"]
     assert captured["health_timeout_seconds"] == 47
 
 
 def test_hv_worker_serve_falls_back_to_direct_workers_scope(monkeypatch, tmp_path: Path):
-    hv = _load_hv_module()
     captured = {}
 
     monkeypatch.setattr(
-        hv,
+        cli_common,
         "_load_effective_algorithm_definition",
         lambda *_args, **_kwargs: {
             "algorithm_name": "demo-model",
@@ -695,12 +723,12 @@ def test_hv_worker_serve_falls_back_to_direct_workers_scope(monkeypatch, tmp_pat
         },
     )
     monkeypatch.setattr(
-        hv,
+        cli_serve,
         "_extract_model_and_schema_from_parameters",
         lambda *_args, **_kwargs: (tmp_path / "model_parameter", tmp_path / "encoded-schema-description"),
     )
     monkeypatch.setattr(
-        hv,
+        cli_serve,
         "_run_http_server_process",
         lambda cmd, **kwargs: captured.update({"cmd": cmd, **kwargs}),
     )
@@ -722,120 +750,22 @@ def test_hv_worker_serve_falls_back_to_direct_workers_scope(monkeypatch, tmp_pat
         ],
     )
 
-    hv.main()
+    cli_main.main()
 
     assert captured["cmd"][1:3] == ["-m", "hotvect.worker.litserve_server"]
-    assert captured["cmd"][captured["cmd"].index("--backend") + 1] == "tensorflow"
     assert captured["health_timeout_seconds"] == 21
 
 
 def test_select_cuda_visible_device_tokens_rejects_fractional_count():
-    hv = _load_hv_module()
-
     with pytest.raises(ValueError, match="devices numeric value must be an integer"):
-        hv._select_cuda_visible_device_tokens(1.5, ["0", "1"])
+        cli_serve._select_cuda_visible_device_tokens(1.5, ["0", "1"])
 
 
-def test_hv_worker_serve_supports_torch_backend(monkeypatch, tmp_path: Path):
-    hv = _load_hv_module()
-    captured = {}
-
+def test_hv_worker_serve_rejects_unsupported_backend(monkeypatch):
     monkeypatch.setattr(
-        hv,
+        cli_common,
         "_load_effective_algorithm_definition",
-        lambda *_args, **_kwargs: {
-            "algorithm_name": "zmclip-text-encoder",
-            "algorithm_parameters": {
-                "backend": "torch",
-                "realtime": {
-                    "litserve": {
-                        "python_executable": "/usr/bin/python3",
-                        "accelerator": "cpu",
-                        "startup_timeout_ms": 25000,
-                    }
-                },
-                "zmclip": {
-                    "model_name": "xlm-roberta-base-ViT-B-32",
-                    "use_torch_compile": True,
-                    "torch_num_threads": 8,
-                    "torch_num_interop_threads": 1,
-                    "warmup_iterations": 2,
-                },
-            },
-        },
-    )
-    monkeypatch.setattr(
-        hv,
-        "_extract_model_and_schema_from_parameters",
-        lambda *_args, **_kwargs: (tmp_path / "model_parameter", tmp_path / "encoded-schema-description"),
-    )
-
-    def _capture_run(cmd, *, host, port, health_timeout_seconds, health_request_timeout_seconds, env=None):
-        captured["cmd"] = cmd
-        captured["host"] = host
-        captured["port"] = port
-        captured["health_timeout_seconds"] = health_timeout_seconds
-        captured["env"] = env
-
-    monkeypatch.setattr(hv, "_run_http_server_process", _capture_run)
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "hv",
-            "worker",
-            "serve",
-            "--algorithm-jar",
-            "algo.jar",
-            "--algorithm-name",
-            "zmclip-text-encoder",
-            "--parameter-path",
-            "params.zip",
-            "--port",
-            "18080",
-        ],
-    )
-
-    hv.main()
-
-    cmd = captured["cmd"]
-    assert cmd[0] == "/usr/bin/python3"
-    assert cmd[1:3] == ["-m", "hotvect.worker.litserve_server"]
-    assert cmd[cmd.index("--backend") + 1] == "torch"
-    assert cmd[cmd.index("--model-name") + 1] == "zmclip-text-encoder"
-    assert cmd[cmd.index("--torch-model-name") + 1] == "xlm-roberta-base-ViT-B-32"
-    assert cmd[cmd.index("--torch-num-threads") + 1] == "8"
-    assert cmd[cmd.index("--torch-num-interop-threads") + 1] == "1"
-    assert cmd[cmd.index("--warmup-iterations") + 1] == "2"
-    assert "--use-torch-compile" in cmd
-    assert captured["health_timeout_seconds"] == 25
-
-
-def test_hv_worker_serve_rejects_tf_debug_flag_for_torch(monkeypatch, tmp_path: Path):
-    hv = _load_hv_module()
-
-    monkeypatch.setattr(
-        hv,
-        "_load_effective_algorithm_definition",
-        lambda *_args, **_kwargs: {
-            "algorithm_name": "zmclip-text-encoder",
-            "algorithm_parameters": {
-                "backend": "torch",
-                "realtime": {
-                    "litserve": {
-                        "python_executable": "/usr/bin/python3",
-                        "accelerator": "cpu",
-                        "startup_timeout_ms": 25000,
-                    }
-                },
-                "zmclip": {"model_name": "xlm-roberta-base-ViT-B-32"},
-            },
-        },
-    )
-    monkeypatch.setattr(
-        hv,
-        "_extract_model_and_schema_from_parameters",
-        lambda *_args, **_kwargs: (tmp_path / "model_parameter", tmp_path / "encoded-schema-description"),
+        lambda *_args, **_kwargs: {"algorithm_parameters": {"backend": "example"}},
     )
     monkeypatch.setattr(
         sys,
@@ -847,14 +777,13 @@ def test_hv_worker_serve_rejects_tf_debug_flag_for_torch(monkeypatch, tmp_path: 
             "--algorithm-jar",
             "algo.jar",
             "--algorithm-name",
-            "zmclip-text-encoder",
+            "example-model",
             "--parameter-path",
             "params.zip",
             "--port",
             "18080",
-            "--debug-include-tf-inputs",
         ],
     )
 
-    with pytest.raises(ValueError, match="only supported for tensorflow"):
-        hv.main()
+    with pytest.raises(ValueError, match="Unsupported worker backend: 'example'; expected tensorflow"):
+        cli_main.main()

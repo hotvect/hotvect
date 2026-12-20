@@ -25,6 +25,7 @@ public class DemoUiRankerFactory implements CompositeRankerFactory<JsonNode, Jso
             Optional<JsonNode> configuration,
             Map<String, InputStream> parameters,
             AlgorithmDependencies dependencies) {
+        boolean reverseOrder = configuration.map(value -> value.path("reverse_order").asBoolean()).orElse(false);
         return new Ranker<>() {
             @Override
             public RankingResponse<JsonNode> rank(RankingRequest<JsonNode, JsonNode> rankingRequest) {
@@ -34,7 +35,8 @@ public class DemoUiRankerFactory implements CompositeRankerFactory<JsonNode, Jso
                     var action = actions.get(i);
                     sorted.add(new ActionWithId(i, action.actionId(), action.action()));
                 }
-                sorted.sort(Comparator.comparing(ActionWithId::actionId));
+                Comparator<ActionWithId> order = Comparator.comparing(ActionWithId::actionId);
+                sorted.sort(reverseOrder ? order.reversed() : order);
 
                 List<RankingDecision<JsonNode>> decisions = new ArrayList<>(sorted.size());
                 for (int rank = 0; rank < sorted.size(); rank++) {

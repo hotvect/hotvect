@@ -1,4 +1,5 @@
 import pathlib
+import re
 from collections.abc import Iterable, Sequence
 from typing import Any, Literal
 
@@ -9,6 +10,7 @@ from hotvect.evaluation.data_models import EvaluationMetadata, MetricEstimate, M
 from hotvect.evaluation.metrics import (
     MetricDiversity,
     MetricMap,
+    MetricMeanReward,
     MetricMeanScore,
     MetricNdcg,
     MetricPenalisedNdcg,
@@ -20,14 +22,30 @@ from hotvect.prediction_reader import MissingRewardPolicy, PredictionReader, Pre
 _SEED = 6948
 
 
+def standard_metric_names(ks=None, diversity_ks=None, mean_reward_ks=None) -> set[str]:
+    ks = ks or [10, 50, 100]
+    diversity_ks = diversity_ks or [5, 10, 30]
+    return (
+        {"roc_auc", "pr_auc", "mean_score"}
+        | {f"{metric}_at_{k if k is not None else 'all'}" for metric in ("ndcg", "map") for k in ks}
+        | {MetricMeanReward(k).name for k in mean_reward_ks or []}
+        | {f"diversity@{k}" for k in diversity_ks}
+    )
+
+
 class EvaluatorBase:
     """Base class for computation of evaluation metrics from predictions."""
 
     def __init__(self, missing_reward_policy: MissingRewardPolicy) -> None:
         self._missing_reward_policy = missing_reward_policy
+        self._include_empty_rows = False
+        self._read_scores = True
 
     def run(self, path: pathlib.Path) -> tuple[list[MetricEvaluationResult], EvaluationMetadata]:
-        reader = PredictionReader(path, missing_reward_policy=self._missing_reward_policy)
+        kwargs = {"include_empty_rows": True} if self._include_empty_rows else {}
+        if not self._read_scores:
+            kwargs["read_scores"] = False
+        reader = PredictionReader(path, missing_reward_policy=self._missing_reward_policy, **kwargs)
         metrics = self._run(row for row in reader.iter_rows())
         meta = self._build_metadata(reader.get_stats())
         return metrics, meta
@@ -48,7 +66,7 @@ class EvaluatorBase:
                 if total_results == 0
                 else (total_results - missing_reward_count) / total_results,
             }
-        if total_results == 0:
+        if total_results == 0 and not (self._include_empty_rows and read_stats.total_examples):
             meta["skipped"] = "This algorithm always returns empty results. No metrics can be calculated."
         return meta
 
@@ -66,9 +84,11 @@ class StandardEvaluator(EvaluatorBase):
 
     def __init__(
         self,
-        ks: Sequence[int],
+        ks: Sequence[int | None],
         diversity_ks: Sequence[int],
         missing_reward_policy: MissingRewardPolicy,
+        metric_names: set[str] | None = None,
+        mean_reward_ks: Sequence[int] | None = None,
     ) -> None:
         """
         Initialise.
@@ -82,6 +102,18 @@ class StandardEvaluator(EvaluatorBase):
         super().__init__(missing_reward_policy)
         self._ks = ks
         self._diversity_ks = diversity_ks
+        available = standard_metric_names(ks, diversity_ks, mean_reward_ks)
+        available.update(name for name in metric_names or () if re.fullmatch(r"mean_reward_at_[1-9][0-9]*", name))
+        self._metric_names = available if metric_names is None else metric_names
+        if self._metric_names - available:
+            raise ValueError(f"Unknown standard metrics: {self._metric_names - available}")
+        self._mean_reward = [
+            MetricMeanReward(int(name.removeprefix("mean_reward_at_")))
+            for name in sorted(self._metric_names)
+            if name.startswith("mean_reward_at_")
+        ]
+        self._include_empty_rows = bool(self._mean_reward)
+        self._read_scores = self._metric_names != {metric.name for metric in self._mean_reward}
 
     def _calculate_metrics(
         self,
@@ -105,25 +137,26 @@ class StandardEvaluator(EvaluatorBase):
 
         evaluate_dict = {}
 
-        # Example-level metrics
-        ndcg_calculator = MetricNdcg(k=self._ks)
-        evaluate_dict.update(ndcg_calculator.compute(reward_arrays, rank_arrays))
+        for name, calculator, rewards in (
+            ("ndcg", MetricNdcg, reward_arrays),
+            ("map", MetricMap, binary_reward_arrays),
+        ):
+            ks = [k for k in self._ks if f"{name}_at_{k if k is not None else 'all'}" in self._metric_names]
+            if ks:
+                evaluate_dict.update(calculator(k=ks).compute(rewards, rank_arrays))
 
-        map_calculator = MetricMap(k=self._ks)
-        evaluate_dict.update(map_calculator.compute(binary_reward_arrays, rank_arrays))
-
-        # Action-level metrics
-        all_rewards = np.concatenate(binary_reward_arrays)
-        all_scores = np.concatenate(score_arrays)
-
-        roc_auc_calculator = MetricRocAuc()
-        evaluate_dict.update(roc_auc_calculator.compute(all_rewards, all_scores))
-
-        pr_auc_calculator = MetricPrAuc(seed=_SEED)
-        evaluate_dict.update(pr_auc_calculator.compute(all_rewards, all_scores))
-
-        mean_score_calculator = MetricMeanScore()
-        evaluate_dict.update(mean_score_calculator.compute(all_scores))
+        if self._metric_names & {"roc_auc", "pr_auc", "mean_score"}:
+            all_scores = np.concatenate(score_arrays)
+            if self._metric_names & {"roc_auc", "pr_auc"}:
+                all_rewards = np.concatenate(binary_reward_arrays)
+                # A replayed composition may have only one reward class; AUC is undefined.
+                if np.unique(all_rewards).size == 2:
+                    if "roc_auc" in self._metric_names:
+                        evaluate_dict.update(MetricRocAuc().compute(all_rewards, all_scores))
+                    if "pr_auc" in self._metric_names:
+                        evaluate_dict.update(MetricPrAuc(seed=_SEED).compute(all_rewards, all_scores))
+            if "mean_score" in self._metric_names:
+                evaluate_dict.update(MetricMeanScore().compute(all_scores))
 
         return evaluate_dict
 
@@ -140,8 +173,9 @@ class StandardEvaluator(EvaluatorBase):
             return []
 
         metrics_dict = self._calculate_metrics(reward_arrays, binary_reward_arrays, rank_arrays, score_arrays)
-        if categories:
-            diversity_calculator = MetricDiversity(k=self._diversity_ks)
+        diversity_ks = [k for k in self._diversity_ks if f"diversity@{k}" in self._metric_names]
+        if categories and diversity_ks:
+            diversity_calculator = MetricDiversity(k=diversity_ks)
             metrics_dict.update(diversity_calculator.compute(rank_arrays, categories))
 
         metrics = [
@@ -157,7 +191,12 @@ class StandardEvaluator(EvaluatorBase):
                 metrics_dict = self._calculate_metrics(reward_arrays, binary_reward_arrays, ranks, scores)
                 for name, estimate in metrics_dict.items():
                     metrics.append(
-                        MetricEvaluationResult(name=name, is_online=True, dimension=dim_name, estimate=estimate)
+                        MetricEvaluationResult(
+                            name=name,
+                            is_online=True,
+                            dimension=dim_name,
+                            estimate=estimate,
+                        )
                     )
         return metrics
 
@@ -169,10 +208,19 @@ class StandardEvaluator(EvaluatorBase):
         categories = []
         dimensions = {}
 
+        mean_rewards = []
+        mean_ranks = []
         for prediction in rows:
-            rewards.append(np.asarray(prediction.rewards))
+            reward_array = np.asarray(prediction.rewards)
+            rank_array = np.asarray(prediction.ranks)
+            if self._mean_reward:
+                mean_rewards.append(reward_array)
+                mean_ranks.append(rank_array)
+                if not prediction.num_actions:
+                    continue
+            rewards.append(reward_array)
             binary_rewards.append(np.asarray(prediction.binary_rewards))
-            ranks.append(np.asarray(prediction.ranks))
+            ranks.append(rank_array)
             scores.append(np.asarray(prediction.scores))
             if prediction.categories is not None:
                 categories.append(np.asarray(prediction.categories))
@@ -190,7 +238,12 @@ class StandardEvaluator(EvaluatorBase):
         }
         dimensions = {name: data for name, data in dimensions.items() if name in complete_online_dimensions}
 
-        return self._calculate_all_metrics(rewards, binary_rewards, ranks, scores, categories, dimensions)
+        result = self._calculate_all_metrics(rewards, binary_rewards, ranks, scores, categories, dimensions)
+        if mean_rewards:
+            for metric in self._mean_reward:
+                for name, estimate in metric.compute(mean_rewards, mean_ranks).items():
+                    result.append(MetricEvaluationResult(name=name, is_online=False, estimate=estimate))
+        return result
 
 
 class PenalisedRewardEvaluator(EvaluatorBase):
@@ -233,9 +286,11 @@ class PenalisedRewardEvaluator(EvaluatorBase):
 
 def standard_evaluation(
     path: str | pathlib.Path,
-    ks: Sequence[int] | None = None,
+    ks: Sequence[int | None] | None = None,
     diversity_ks: Sequence[int] | None = None,
     missing_reward_policy: MissingRewardPolicy | str = MissingRewardPolicy.ERROR,
+    metric_names: set[str] | None = None,
+    mean_reward_ks: Sequence[int] | None = None,
 ) -> dict[str, Any]:
     """Wrapper around StandardEvaluator."""
 
@@ -248,7 +303,13 @@ def standard_evaluation(
     if not isinstance(missing_reward_policy, MissingRewardPolicy):
         missing_reward_policy = MissingRewardPolicy(missing_reward_policy)
 
-    evaluator = StandardEvaluator(ks=ks, diversity_ks=diversity_ks, missing_reward_policy=missing_reward_policy)
+    evaluator = StandardEvaluator(
+        ks=ks,
+        diversity_ks=diversity_ks,
+        missing_reward_policy=missing_reward_policy,
+        metric_names=metric_names,
+        mean_reward_ks=mean_reward_ks,
+    )
     metrics, stats = evaluator.run(path)
     return repack_metrics(metrics) | stats
 

@@ -22,6 +22,7 @@
 hs_err_pid*
 
 target
+.flattened-pom.xml
 python/hotvect.egg-info
 __pycache__
 python/hotvect/__pycache__
@@ -42,6 +43,10 @@ site
 .vscode
 
 .DS_Store
-CLAUDE.md
-.claude
 .m2repo/
+
+# Local environments and secrets
+.env
+.env.*
+!.env.example
+.venv/

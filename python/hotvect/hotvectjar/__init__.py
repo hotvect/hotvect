@@ -14,7 +14,7 @@ def _extract_version_from_jar_name(jar_name: str) -> str | None:
 
 
 def _normalize_version_for_sorting(version_str: str) -> str:
-    # CDP snapshot builds produce JARs like `10.13.4-SNAPSHOT`; normalize them so they
+    # Maven snapshot builds produce JARs like `10.13.4-SNAPSHOT`; normalize them so they
     # sort after older releases but before the exact same released version.
     if version_str.endswith("-SNAPSHOT"):
         return version_str.removesuffix("-SNAPSHOT") + ".dev0"

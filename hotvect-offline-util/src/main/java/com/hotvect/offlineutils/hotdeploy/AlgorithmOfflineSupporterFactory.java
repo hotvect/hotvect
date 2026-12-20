@@ -62,11 +62,18 @@ public class AlgorithmOfflineSupporterFactory extends AlgorithmInstanceFactory {
     public <EXAMPLE extends Example<? extends OfflineRequest, ?>> ExampleEncoder<EXAMPLE> prepareTrainEncoder(
             AlgorithmDefinition algorithmDefinition,
             File parameters) throws MalformedAlgorithmException {
+        Object dependency = prepareFeatureExtraction(algorithmDefinition, parameters, AlgorithmDependencies.empty());
+        return createTrainEncoder(algorithmDefinition, dependency);
+    }
+
+    /** Creates a codec over a borrowed, already-prepared feature-extraction graph. */
+    public <EXAMPLE extends Example<? extends OfflineRequest, ?>> ExampleEncoder<EXAMPLE> createTrainEncoder(
+            AlgorithmDefinition algorithmDefinition,
+            Object dependency) throws MalformedAlgorithmException {
         String factoryName = algorithmDefinition.encoderFactoryName();
         RewardFunction<?> rewardFunction = this.getRewardFunction(algorithmDefinition);
 
         ExampleEncoderFactory encoderFactory = instantiate(factoryName);
-        Object dependency = prepareFeatureExtraction(algorithmDefinition, parameters, AlgorithmDependencies.empty());
         Object rawEncoder = encoderFactory.create(dependency, rewardFunction);
         return adaptTrainEncoder(rawEncoder);
     }

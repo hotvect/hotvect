@@ -78,19 +78,19 @@ function createFixtures(baseDir) {
 
   writeJson(path.join(examplesDir, '02-beta.json'), {
     example_id: 'beta-example',
-    shared: { context: 'beta' },
+    shared: { query: 'beta', context: 'beta' },
     actions: [{ action_id: 'B-001', label: 'Only' }],
   });
 
   const gammaJsonl = [
     {
       example_id: 'gamma-1',
-      shared: { context: 'gamma' },
+      shared: { query: 'gamma', context: 'gamma' },
       actions: [{ action_id: 'G-001', label: 'One' }],
     },
     {
       example_id: 'gamma-2',
-      shared: { context: 'gamma' },
+      shared: { query: 'gamma', context: 'gamma' },
       actions: [{ action_id: 'G-002', label: 'Two' }],
     },
   ]
@@ -100,7 +100,7 @@ function createFixtures(baseDir) {
 
   writeJson(path.join(examplesDir, '04-delta.json'), {
     example_id: 'delta-empty-actions',
-    shared: { context: 'delta' },
+    shared: { query: 'delta', context: 'delta' },
     actions: [],
   });
 
@@ -200,10 +200,14 @@ async function main() {
   const algoJar = findBuiltPlainJar(path.join(root, 'hotvect-integration-test', 'target'), 'hotvect-integration-test-');
   if (!uiJar) throw new Error('Missing demo UI jar; run with --build to build it first.');
   if (!algoJar) throw new Error('Missing integration-test jar; run with --build to build it first.');
+  const algorithmOverride = path.join(tmpBase, 'demo-controls.json');
+  writeJson(algorithmOverride, { demo: { request_controls: [
+    { id: 'query', label: 'Query', type: 'text', json_pointer: '/shared/query', placement: 'primary' }
+  ] } });
   writeJson(path.join(tmpBase, 'local-runtimes.json'), {
     runtimes: [
-      { algorithm_jar: algoJar, algorithm_name: 'demo-ranker', parameter_path: paramsZip },
-      { algorithm_jar: algoJar, algorithm_name: 'demo-ranker', parameter_path: secondParamsZip },
+      { algorithm_jar: algoJar, algorithm_name: 'demo-ranker', algorithm_override: algorithmOverride, parameter_path: paramsZip },
+      { algorithm_jar: algoJar, algorithm_name: 'demo-ranker', algorithm_override: algorithmOverride, parameter_path: secondParamsZip },
     ],
   });
 
@@ -268,7 +272,11 @@ async function main() {
   }
 }
 
-main().catch((e) => {
-  console.error(e && e.stack ? e.stack : String(e));
-  process.exit(1);
-});
+module.exports = { repoRoot, createFixtures, getFreePort, waitForOk, findBuiltJar, findBuiltPlainJar };
+
+if (require.main === module) {
+  main().catch((e) => {
+    console.error(e && e.stack ? e.stack : String(e));
+    process.exit(1);
+  });
+}

@@ -5,7 +5,10 @@ import com.hotvect.api.algodefinition.AlgorithmInstance;
 import com.hotvect.api.algodefinition.AlgorithmTypeContract;
 import com.hotvect.api.algorithms.Algorithm;
 import com.hotvect.api.algorithms.BulkScorer;
+import com.hotvect.api.algorithms.InteractiveSearch;
+import com.hotvect.api.algorithms.MultiThemedTopK;
 import com.hotvect.api.algorithms.Ranker;
+import com.hotvect.api.algorithms.Search;
 import com.hotvect.api.algorithms.ThemedTopK;
 import com.hotvect.api.algorithms.TopK;
 import java.util.List;
@@ -48,6 +51,15 @@ final class OfflineServingRootValidator {
         if (BulkScorer.class.isAssignableFrom(declaredType)) {
             return resolvedSupertype(instance.algorithmType(), BulkScorer.class);
         }
+        if (InteractiveSearch.class.isAssignableFrom(declaredType)) {
+            return resolvedSupertype(instance.algorithmType(), InteractiveSearch.class);
+        }
+        if (Search.class.isAssignableFrom(declaredType)) {
+            return resolvedSupertype(instance.algorithmType(), Search.class);
+        }
+        if (MultiThemedTopK.class.isAssignableFrom(declaredType)) {
+            return resolvedSupertype(instance.algorithmType(), MultiThemedTopK.class);
+        }
         if (ThemedTopK.class.isAssignableFrom(declaredType)) {
             return resolvedSupertype(instance.algorithmType(), ThemedTopK.class);
         }
@@ -55,7 +67,7 @@ final class OfflineServingRootValidator {
             return resolvedSupertype(instance.algorithmType(), TopK.class);
         }
         throw new IllegalArgumentException(
-                rootDescription + " must implement Ranker, BulkScorer, TopK, or ThemedTopK; got "
+                rootDescription + " must implement Ranker, BulkScorer, TopK, ThemedTopK, MultiThemedTopK, Search, or InteractiveSearch; got "
                         + instance.algorithmType());
     }
 

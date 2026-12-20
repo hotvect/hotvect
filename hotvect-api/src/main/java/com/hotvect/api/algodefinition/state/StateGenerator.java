@@ -5,6 +5,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.BiFunction;
 
+/**
+ * Legacy snapshot generator that receives only source files and a destination.
+ *
+ * @deprecated implement {@link SnapshotGenerator} through {@link SnapshotGeneratorFactory} to receive the
+ *     logical target time and partition times.
+ */
+@Deprecated
 public interface StateGenerator extends BiFunction<Map<String, List<File>>, File, Map<String, Object>> {
     /**
      *

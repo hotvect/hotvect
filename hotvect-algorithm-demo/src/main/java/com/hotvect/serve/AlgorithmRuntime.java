@@ -14,6 +14,7 @@ import com.hotvect.api.execution.WorkloadMode;
 import com.hotvect.onlineutils.hotdeploy.AlgorithmGraph;
 import com.hotvect.onlineutils.hotdeploy.AlgorithmInstanceFactory;
 import com.hotvect.onlineutils.hotdeploy.util.AlgorithmParameterSource;
+import com.hotvect.onlineutils.serving.FixedCompositionRuntime;
 import com.hotvect.utils.AlgorithmDefinitionOverrideUtils;
 import com.hotvect.utils.AlgorithmDefinitionReader;
 import org.slf4j.Logger;
@@ -25,6 +26,7 @@ import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.util.Map;
 import java.util.Objects;
+import java.util.TreeMap;
 import java.util.Optional;
 import java.util.Set;
 import java.util.SortedSet;
@@ -41,16 +43,22 @@ final class AlgorithmRuntime implements AutoCloseable {
     private final AlgorithmInstance<?> algorithmInstance;
     private final AlgorithmRuntimeId identity;
     private final ClassLoader rootArtifactClassLoader;
-    private final AlgorithmGraph<?> algorithmGraph;
-    private final AlgorithmInstanceFactory artifactFactory;
+    private final AutoCloseable owner;
     private final String hotvectVersion;
+    private final File compositionPath;
+    private final Map<String, String> slotBindings;
 
-    AlgorithmRuntime(File algorithmJar, String algorithmName, File algorithmOverride, File parameterPath) throws Exception {
+    AlgorithmRuntime(
+            File algorithmJar,
+            String algorithmName,
+            File algorithmOverride,
+            File parameterPath,
+            ClassLoader algorithmParentClassLoader) throws Exception {
         this.algorithmJar = algorithmJar;
         this.parameterPath = parameterPath;
         AlgorithmInstanceFactory factory = new AlgorithmInstanceFactory(
                 algorithmJar,
-                Thread.currentThread().getContextClassLoader(),
+                algorithmParentClassLoader,
                 new AlgorithmInstanceFactory.Options(
                         InputSemantic.OFFLINE,
                         false,
@@ -65,12 +73,18 @@ final class AlgorithmRuntime implements AutoCloseable {
                     parameterPath,
                     AlgorithmDependencies.empty(),
                     ExecutionContext.of(WorkloadMode.BATCH, InputSemantic.OFFLINE));
-            this.algorithmGraph = graph;
             this.algorithmInstance = graph.root();
             this.identity = graph.runtimeId();
             this.rootArtifactClassLoader = graph.rootArtifactClassLoader();
-            this.artifactFactory = factory;
+            AlgorithmGraph<?> ownedGraph = graph;
+            this.owner = () -> {
+                try (factory; ownedGraph) {
+                    // Close the graph before its artifact factory.
+                }
+            };
             this.hotvectVersion = readHotvectVersionFromMaven(algorithmJar);
+            this.compositionPath = null;
+            this.slotBindings = Map.of();
         } catch (Throwable failure) {
             closeAfterConstructionFailure(graph, factory, failure);
             throw failure;
@@ -88,9 +102,37 @@ final class AlgorithmRuntime implements AutoCloseable {
         this.rootArtifactClassLoader = Objects.requireNonNull(
                 rootArtifactClassLoader,
                 "rootArtifactClassLoader must not be null");
-        this.algorithmGraph = null;
-        this.artifactFactory = null;
+        this.owner = () -> {};
         this.hotvectVersion = null;
+        this.compositionPath = null;
+        this.slotBindings = Map.of();
+    }
+
+    AlgorithmRuntime(FixedCompositionRuntime fixedCompositionRuntime) {
+        this.owner = Objects.requireNonNull(
+                fixedCompositionRuntime, "fixedCompositionRuntime must not be null");
+        this.algorithmJar = null;
+        this.parameterPath = null;
+        this.algorithmDefinition = fixedCompositionRuntime.rootDefinition();
+        this.algorithmInstance = fixedCompositionRuntime.context().algorithmInstance();
+        this.identity = fixedCompositionRuntime.runtimeId();
+        this.rootArtifactClassLoader = fixedCompositionRuntime.context().rootArtifactClassLoader();
+        this.hotvectVersion = null;
+        this.compositionPath = fixedCompositionRuntime.compositionSource().toFile();
+        TreeMap<String, String> bindings = new TreeMap<>();
+        fixedCompositionRuntime.canonicalComposition().get("slot_bindings").properties()
+                .forEach(binding -> bindings.put(binding.getKey(), binding.getValue().asText()));
+        this.slotBindings = Map.copyOf(bindings);
+    }
+
+    /** The fixed-composition document, or null for runtimes loaded from a JAR and parameter path. */
+    File compositionPathOrNull() {
+        return compositionPath;
+    }
+
+    /** Slot-backed dependency names bound by the fixed composition to an exact algorithm ID. */
+    Map<String, String> slotBindings() {
+        return slotBindings;
     }
 
     AlgorithmDefinition getAlgorithmDefinition() {
@@ -144,6 +186,7 @@ final class AlgorithmRuntime implements AutoCloseable {
             addMavenPomPropertiesVersionIfPresent(zf, "com.hotvect", "hotvect-core", versions);
             addMavenPomPropertiesVersionIfPresent(zf, "com.hotvect", "hotvect-tensorflow", versions);
             addMavenPomPropertiesVersionIfPresent(zf, "com.hotvect", "hotvect-catboost", versions);
+            addMavenPomPropertiesVersionIfPresent(zf, "com.hotvect", "hotvect-onnx", versions);
         } catch (IOException e) {
             throw new UncheckedIOException(
                     "Cannot read Hotvect module versions from algorithm JAR " + algorithmJar, e);
@@ -169,9 +212,9 @@ final class AlgorithmRuntime implements AutoCloseable {
         node.put("algorithm_version", metadata.algorithmId().algorithmVersion());
         node.put("parameter_id", metadata.parameterId());
         node.put("ran_at", metadata.ranAt().toString());
-        metadata.lastTestTime().ifPresentOrElse(
-                lastTestTime -> node.put("last_test_time", lastTestTime.toString()),
-                () -> node.putNull("last_test_time"));
+        metadata.trainingCutoffTime().ifPresentOrElse(
+                trainingCutoffTime -> node.put("training_cutoff_time", trainingCutoffTime.toString()),
+                () -> node.putNull("training_cutoff_time"));
         return node;
     }
 
@@ -215,26 +258,9 @@ final class AlgorithmRuntime implements AutoCloseable {
 
     @Override
     public void close() {
-        Throwable failure = null;
         try {
-            if (algorithmGraph != null) {
-                algorithmGraph.close();
-            }
-        } catch (Throwable closeFailure) {
-            failure = closeFailure;
-        }
-        try {
-            if (artifactFactory != null) {
-                artifactFactory.close();
-            }
-        } catch (Throwable closeFailure) {
-            if (failure == null) {
-                failure = closeFailure;
-            } else {
-                failure.addSuppressed(closeFailure);
-            }
-        }
-        if (failure != null) {
+            owner.close();
+        } catch (Exception failure) {
             log.warn("Failed to close algorithm runtime", failure);
         }
     }

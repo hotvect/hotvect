@@ -27,6 +27,15 @@ public interface StreamingRankingTransformer<SHARED, ACTION> extends RankingTran
      * Returns a batch stream together with any feature store responses collected during transformation.
      *
      * <p>Implementations that use feature stores should return actual responses in the result.</p>
+     *
+     * <p>The batch stream must preserve request action order and is closed by the consuming scorer.
+     * Parallel consumption requires read-only shared transformation state and stateless intermediate
+     * operations, as emitted by generated transformers. Complete stateful operations such as sorting
+     * sequentially during preparation; parallel stateful stages can start work outside the scorer's
+     * task lifetime. A splittable source enables parallel transformation of independent batches.</p>
+     *
+     * <p>Preparation and each batch transformation must finish their own work before returning or
+     * throwing. Scorers must likewise finish all batch work before returning or propagating a failure.</p>
      */
     PreparedBatchStream<ACTION> prepareBatchStream(RankingRequest<SHARED, ACTION> request);
 

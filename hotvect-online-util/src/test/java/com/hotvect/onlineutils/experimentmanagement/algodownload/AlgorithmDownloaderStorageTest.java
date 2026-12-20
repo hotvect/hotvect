@@ -59,13 +59,35 @@ class AlgorithmDownloaderStorageTest {
         Path featureState = tempDir.resolve("feature-state");
         RecordingDownloadClient client = new RecordingDownloadClient();
         AlgorithmDownloader downloader = downloader(client, tempDir.resolve("scratch"), Optional.of(featureState));
+        StubFactory factory = new StubFactory();
 
-        try (DownloadedAlgorithmArtifact artifact = artifact(new StubFactory());
+        try (DownloadedAlgorithmArtifact artifact = artifact(factory);
                 AlgorithmGraph<?> graph = loadGraph(downloader, metadata(), artifact)) {
             assertEquals(featureState.resolve("downloads").toAbsolutePath(), client.parameterDestination.getParent());
             assertTrue(client.parameterDestination.getFileName().toString().endsWith(".part"));
             assertFalse(Files.exists(client.parameterDestination));
         }
+
+        assertFalse(factory.parameterFile.exists());
+    }
+
+    @Test
+    void usesLocalParameterDirectoryWithoutDownloadingOrDeletingIt() throws Exception {
+        Path parameterDirectory = Files.createDirectory(tempDir.resolve("parameters"));
+        Path parameterFile = Files.writeString(parameterDirectory.resolve("model.txt"), "parameters");
+        AlgorithmMetadata metadata = new AlgorithmMetadata(
+                "test", "1", null, "/test.jar", parameterDirectory.toUri().toString());
+        RecordingDownloadClient client = new RecordingDownloadClient();
+        AlgorithmDownloader downloader = downloader(client, tempDir.resolve("scratch"), Optional.empty());
+        StubFactory factory = new StubFactory();
+
+        try (DownloadedAlgorithmArtifact artifact = artifact(factory);
+                AlgorithmGraph<?> graph = loadGraph(downloader, metadata, artifact)) {
+            assertEquals(parameterDirectory.toFile(), factory.parameterFile);
+        }
+
+        assertEquals(0, client.parameterDownloads);
+        assertEquals("parameters", Files.readString(parameterFile));
     }
 
     @Test
@@ -197,6 +219,7 @@ class AlgorithmDownloaderStorageTest {
                 : null) {
             return downloader.loadAlgorithmGraph(
                     metadata,
+                    downloader.readAlgorithmDefinition(artifact, metadata.algorithmName()),
                     artifact,
                     parameters == null ? null : parameters.file(),
                     AlgorithmDependencies.empty(),

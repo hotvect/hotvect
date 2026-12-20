@@ -3,11 +3,12 @@ package com.hotvect.onlineutils.hotdeploy;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hotvect.api.algodefinition.AlgorithmDefinition;
 import com.hotvect.api.algodefinition.AlgorithmDependencies;
-import com.hotvect.api.algodefinition.AlgorithmInstance;
 import com.hotvect.api.algorithms.Scorer;
+import com.hotvect.api.algorithms.Ranker;
 import com.hotvect.api.execution.ExecutionContext;
 import com.hotvect.api.execution.InputSemantic;
 import com.hotvect.onlineutils.hotdeploy.util.MalformedAlgorithmException;
+import com.hotvect.onlineutils.serving.FixedCompositionRuntime;
 import com.hotvect.utils.AlgorithmDefinitionOverrideUtils;
 import com.hotvect.utils.AlgorithmDefinitionReader;
 import java.io.IOException;
@@ -27,7 +28,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -38,7 +38,7 @@ class AlgorithmJarSetTest {
     Path tempDir;
 
     @Test
-    void resolvesExactSharedVersionAcrossIsolatedProvidersAndRetainsTheLogicalRootLoader() throws Exception {
+    void resolvesSharedDependenciesAcrossIsolatedProvidersAndRetainsTheLogicalRootLoader() throws Exception {
         Path rootJar = compileJar(
                 "root.jar",
                 Map.of("fixtures.root.RootFactory", """
@@ -55,16 +55,17 @@ class AlgorithmJarSetTest {
                         import java.util.Map;
                         import java.util.Optional;
 
-                        public final class RootFactory implements CompositeAlgorithmFactory<Scorer<String>> {
+                        public final class RootFactory implements CompositeAlgorithmFactory<com.hotvect.api.algorithms.Ranker<String, String>> {
                             @Override
-                            public Scorer<String> create(
+                            public com.hotvect.api.algorithms.Ranker<String, String> create(
                                     ExecutionContext executionContext,
                                     Optional<LocalStateStorage> localStateStorage,
                                     Optional<JsonNode> hyperparameters,
                                     Map<String, InputStream> parameters,
                                     AlgorithmDependencies dependencies) {
                                 Scorer<String> child = dependencies.only("child", new TypeToken<Scorer<String>>() {});
-                                return child::applyAsDouble;
+                                return request -> com.hotvect.api.data.ranking.RankingResponse.newResponse(
+                                        java.util.List.of(), Map.of("score", child.applyAsDouble("record")));
                             }
                         }
                         """),
@@ -100,53 +101,15 @@ class AlgorithmJarSetTest {
                           "algorithm_factory_classname": "fixtures.child.ChildFactory"
                         }
                         """));
-        Path otherChildVersionJar = compileJar(
-                "child-v2.jar",
-                Map.of("fixtures.childv2.ChildFactory", """
-                        package fixtures.childv2;
-
-                        import com.fasterxml.jackson.databind.JsonNode;
-                        import com.hotvect.api.algodefinition.common.SimpleAlgorithmFactory;
-                        import com.hotvect.api.algorithms.Scorer;
-                        import java.util.Optional;
-
-                        public final class ChildFactory implements SimpleAlgorithmFactory<Scorer<String>> {
-                            @Override
-                            public Scorer<String> apply(Optional<JsonNode> hyperparameter) {
-                                return value -> 8.0;
-                            }
-                        }
-                        """),
-                Map.of("child-algorithm-definition.json", """
-                        {
-                          "algorithm_name": "child",
-                          "algorithm_version": "2",
-                          "algorithm_factory_classname": "fixtures.childv2.ChildFactory"
-                        }
-                        """));
-
-        try (AlgorithmJarSet algorithmJars = new AlgorithmJarSet(
-                List.of(rootJar.toFile(), childJar.toFile(), otherChildVersionJar.toFile()),
-                getClass().getClassLoader())) {
-            ClassLoader rootLoader = algorithmJars.classLoader("root");
-            try (AlgorithmGraph<Scorer<String>> graph = algorithmJars.load(
-                    algorithmJars.readAlgorithmDefinition("root"),
-                    null,
-                    AlgorithmDependencies.empty(),
-                    ExecutionContext.realtime(InputSemantic.ONLINE),
-                    true,
-                    false,
-                    Optional.empty())) {
-                assertSame(
-                        algorithmJars.classLoader("root"),
-                        graph.algorithm().getClass().getClassLoader());
-                assertSame(algorithmJars.classLoader("root"), graph.rootArtifactClassLoader());
-                algorithmJars.close();
-                assertNotNull(rootLoader.getResource("root-algorithm-definition.json"));
-                assertEquals(7.0, graph.algorithm().applyAsDouble("record"));
-            }
-            assertNull(rootLoader.getResource("root-algorithm-definition.json"));
+        ClassLoader rootLoader;
+        try (FixedCompositionRuntime runtime = fixedComposition(
+                Map.of("root@1", rootJar, "child@1", childJar), Map.of())) {
+            rootLoader = runtime.context().rootArtifactClassLoader();
+            Ranker<String, String> scorer = (Ranker<String, String>) runtime.context().algorithmInstance().algorithm();
+            assertSame(rootLoader, scorer.getClass().getClassLoader());
+            assertEquals(7.0, scorer.rank(null).additionalProperties().get("score"));
         }
+        assertNull(rootLoader.getResource("root-algorithm-definition.json"));
     }
 
     @Test
@@ -168,16 +131,17 @@ class AlgorithmJarSetTest {
                                 import java.util.Map;
                                 import java.util.Optional;
 
-                                public final class RootFactory implements CompositeAlgorithmFactory<Scorer<String>> {
+                                public final class RootFactory implements CompositeAlgorithmFactory<com.hotvect.api.algorithms.Ranker<String, String>> {
                                     @Override
-                                    public Scorer<String> create(
+                                    public com.hotvect.api.algorithms.Ranker<String, String> create(
                                             ExecutionContext executionContext,
                                             Optional<LocalStateStorage> localStateStorage,
                                             Optional<JsonNode> hyperparameters,
                                             Map<String, InputStream> parameters,
                                             AlgorithmDependencies dependencies) {
                                         Scorer<String> child = dependencies.only("private-child", new TypeToken<Scorer<String>>() {});
-                                        return child::applyAsDouble;
+                                        return request -> com.hotvect.api.data.ranking.RankingResponse.newResponse(
+                                                java.util.List.of(), Map.of("score", child.applyAsDouble("record")));
                                     }
                                 }
                                 """,
@@ -253,23 +217,15 @@ class AlgorithmJarSetTest {
                         }
                         """));
 
-        try (AlgorithmJarSet algorithmJars = new AlgorithmJarSet(
-                List.of(rootJar.toFile(), sharedGrandchildJar.toFile()),
-                getClass().getClassLoader());
-             AlgorithmGraph<Scorer<String>> graph = algorithmJars.load(
-                     algorithmJars.readAlgorithmDefinition("root"),
-                     null,
-                     AlgorithmDependencies.empty(),
-                     ExecutionContext.realtime(InputSemantic.ONLINE),
-                     true,
-                     false,
-                     Optional.empty())) {
-            assertEquals(9.0, graph.algorithm().applyAsDouble("record"));
+        try (FixedCompositionRuntime runtime = fixedComposition(
+                Map.of("root@1", rootJar, "shared-grandchild@1", sharedGrandchildJar), Map.of())) {
+            Ranker<String, String> scorer = (Ranker<String, String>) runtime.context().algorithmInstance().algorithm();
+            assertEquals(9.0, scorer.rank(null).additionalProperties().get("score"));
         }
     }
 
     @Test
-    void treatsSharedDeclarationsAsPrivateWhenLoadedOffline() throws Exception {
+    void offlineRejectsParentProvidedSharedCodeAndOverrides() throws Exception {
         Path rootJar = compileJar(
                 "offline-root.jar",
                 Map.of(
@@ -339,30 +295,13 @@ class AlgorithmJarSetTest {
                 List.of(rootJar.toFile()),
                 getClass().getClassLoader())) {
             AlgorithmDefinition base = algorithmJars.readAlgorithmDefinition("root");
-            AlgorithmDefinition effective = new AlgorithmDefinitionReader(
-                    AlgorithmDefinitionReader.DependencyResolution.OFFLINE).parse(
-                            AlgorithmDefinitionOverrideUtils.applyOverride(
-                                    base.rawAlgorithmDefinition(),
-                                    new ObjectMapper().readTree("""
-                                            {
-                                              "dependencies": {
-                                                "child": {
-                                                  "algorithm_parameters": {"threshold": 7.0}
-                                                }
-                                              }
-                                            }
-                                            """),
-                                    AlgorithmDefinitionReader.DependencyResolution.OFFLINE));
-            try (AlgorithmGraph<Scorer<String>> graph = algorithmJars.load(
-                    effective,
-                    null,
-                    AlgorithmDependencies.empty(),
-                    ExecutionContext.batch(InputSemantic.OFFLINE),
-                    true,
-                    false,
-                    Optional.empty())) {
-                assertEquals(7.0, graph.algorithm().applyAsDouble("record"));
-            }
+            assertThrows(IllegalArgumentException.class, () -> AlgorithmDefinitionOverrideUtils.applyOverride(
+                    base.rawAlgorithmDefinition(),
+                    new ObjectMapper().readTree("{\"dependencies\":{\"child\":{\"algorithm_parameters\":{\"threshold\":7}}}}"),
+                    AlgorithmDefinitionReader.DependencyResolution.OFFLINE));
+            assertThrows(IllegalArgumentException.class, () -> algorithmJars.load(
+                    base, null, AlgorithmDependencies.empty(), ExecutionContext.batch(InputSemantic.OFFLINE),
+                    true, false, Optional.empty()));
         }
     }
 
@@ -384,16 +323,17 @@ class AlgorithmJarSetTest {
                         import java.util.Map;
                         import java.util.Optional;
 
-                        public final class RootFactory implements CompositeAlgorithmFactory<Scorer<String>> {
+                        public final class RootFactory implements CompositeAlgorithmFactory<com.hotvect.api.algorithms.Ranker<String, String>> {
                             @Override
-                            public Scorer<String> create(
+                            public com.hotvect.api.algorithms.Ranker<String, String> create(
                                     ExecutionContext executionContext,
                                     Optional<LocalStateStorage> localStateStorage,
                                     Optional<JsonNode> hyperparameters,
                                     Map<String, InputStream> parameters,
                                     AlgorithmDependencies dependencies) {
                                 Scorer<String> child = dependencies.only("child", new TypeToken<Scorer<String>>() {});
-                                return child::applyAsDouble;
+                                return request -> com.hotvect.api.data.ranking.RankingResponse.newResponse(
+                                        java.util.List.of(), Map.of("score", child.applyAsDouble("record")));
                             }
                         }
                         """),
@@ -448,41 +388,16 @@ class AlgorithmJarSetTest {
                           "algorithm_factory_classname": "fixtures.child.ChildFactory"
                         }
                         """));
-        Path parameterArchive = parameterArchive("parameters.zip", Map.of(
-                "root/algorithm-parameters.json", """
-                        {
-                          "algorithm_name": "root",
-                          "algorithm_version": "1",
-                          "parameter_id": "root-parameters",
-                          "ran_at": "2026-08-15T00:00:00Z"
-                        }
-                        """,
+        Path childParameters = parameterArchive("child-only.zip", Map.of(
                 "child/algorithm-parameters.json", """
-                        {
-                          "algorithm_name": "child",
-                          "algorithm_version": "1",
-                          "parameter_id": "child-parameters",
-                          "ran_at": "2026-08-15T00:00:00Z"
-                        }
-                        """,
-                "child/model.parameter", "17.25"));
-
-        try (AlgorithmJarSet algorithmJars = new AlgorithmJarSet(
-                List.of(rootJar.toFile(), childJar.toFile()),
-                getClass().getClassLoader())) {
-            try (AlgorithmGraph<Scorer<String>> graph = algorithmJars.load(
-                    algorithmJars.readAlgorithmDefinition("root"),
-                    parameterArchive.toFile(),
-                    AlgorithmDependencies.empty(),
-                    ExecutionContext.realtime(InputSemantic.ONLINE),
-                    true,
-                    false,
-                    Optional.empty())) {
-                assertSame(
-                        graph.rootArtifactClassLoader(),
-                        graph.algorithm().getClass().getClassLoader());
-                assertEquals(17.25, graph.algorithm().applyAsDouble("record"));
-            }
+                        {"algorithm_name":"child","algorithm_version":"1",
+                         "parameter_id":"child-p1","ran_at":"2000-08-15T00:00:00Z"}
+                        """, "child/model.parameter", "17.25"));
+        try (FixedCompositionRuntime runtime = fixedComposition(
+                Map.of("root@1", rootJar, "child@1", childJar), Map.of("child@1", childParameters))) {
+            Ranker<String, String> scorer = (Ranker<String, String>) runtime.context().algorithmInstance().algorithm();
+            assertSame(runtime.context().rootArtifactClassLoader(), scorer.getClass().getClassLoader());
+            assertEquals(17.25, scorer.rank(null).additionalProperties().get("score"));
         }
     }
 
@@ -768,26 +683,13 @@ class AlgorithmJarSetTest {
                         }
                         """));
 
-        try (AlgorithmJarSet algorithmJars = new AlgorithmJarSet(
-                List.of(rootJar.toFile(), childJar.toFile()),
-                getClass().getClassLoader())) {
-            IllegalStateException error = assertThrows(
-                    IllegalStateException.class,
-                    () -> {
-                        try (AlgorithmGraph<?> ignored = algorithmJars.load(
-                                algorithmJars.readAlgorithmDefinition("root"),
-                                null,
-                                AlgorithmDependencies.empty(),
-                                ExecutionContext.realtime(InputSemantic.ONLINE),
-                                true,
-                                false,
-                                Optional.empty())) {
-                            throw new AssertionError("Expected domain model boundary validation to fail");
-                        }
-                    });
-
-            assertTrue(error.getMessage().contains("fixtures.domain.Model"));
-        }
+        IllegalStateException error = assertThrows(IllegalStateException.class, () -> {
+            try (FixedCompositionRuntime ignored = fixedComposition(
+                    Map.of("root@1", rootJar, "child@1", childJar), Map.of())) {
+                throw new AssertionError("Expected domain model boundary validation to fail");
+            }
+        });
+        assertTrue(error.getMessage().contains("fixtures.domain.Model"));
     }
 
     @Test
@@ -797,6 +699,24 @@ class AlgorithmJarSetTest {
                 () -> new AlgorithmJarSet(List.of(), null));
 
         assertEquals("parentClassLoader must not be null", error.getMessage());
+    }
+
+    private FixedCompositionRuntime fixedComposition(Map<String, Path> jars, Map<String, Path> parameters) throws Exception {
+        Map<String, Object> algorithms = new LinkedHashMap<>();
+        jars.forEach((id, jar) -> {
+            Map<String, Object> selected = new LinkedHashMap<>();
+            selected.put("jar_uri", jar.toUri().toString());
+            if (parameters.containsKey(id)) {
+                selected.put("parameter", Map.of("uri", parameters.get(id).toUri().toString()));
+            }
+            algorithms.put(id, selected);
+        });
+        Path document = tempDir.resolve("composition.json");
+        new ObjectMapper().writeValue(document.toFile(), Map.of("root", "root@1", "algorithms", algorithms, "slot_bindings", Map.of()));
+        return FixedCompositionRuntime.builder().composition(document)
+                .downloadClient(new com.hotvect.onlineutils.experimentmanagement.algodownload.ArtifactUriAlgorithmDownloadClient())
+                .executionContext(ExecutionContext.realtime(InputSemantic.ONLINE))
+                .scratchDirectory(tempDir.resolve("runtime")).algorithmParentClassLoader(getClass().getClassLoader()).build();
     }
 
     private Path parameterArchive(String archiveName, Map<String, String> entries) throws IOException {

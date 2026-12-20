@@ -15,7 +15,7 @@ related_docs:
 
 # How to: Use Hotvect caching
 
-Hotvect can reuse a small set of expensive pipeline outputs between runs. This is most useful when you repeatedly run backtests (locally or on SageMaker) against the same algorithm version(s) and the same `--last-test-time`.
+Hotvect can reuse a small set of expensive pipeline outputs between runs. This is most useful when you repeatedly run backtests (locally or on SageMaker) against the same algorithm version(s) and the same `--training-cutoff-time`.
 
 Caching is **best-effort**:
 - If a cache artifact exists, Hotvect uses it and skips the corresponding step.
@@ -58,11 +58,11 @@ Notes:
 Full-run cache keys always include `parameter_version`. If you do not explicitly set `parameter_version`, Hotvect generates:
 
 ```
-last_test_date_YYYY-MM-DD
+training_cutoff_time_YYYYMMDDTHHMMSSZ
 ```
 
-This means a full-run cache created for `--last-test-time 2000-01-07` will not be used as a full-run cache for
-`--last-test-time 2000-01-08` because they have different `parameter_version` values.
+This means a full-run cache created for `--training-cutoff-time 2000-01-07T00:00:00Z` will not be used as a full-run cache for
+`--training-cutoff-time 2000-01-08T00:00:00Z` because they have different `parameter_version` values.
 
 ## Cache layout on disk / S3
 
@@ -80,7 +80,7 @@ If you enable caching via `cache_base_dir`, Hotvect stores artifacts under:
 
 Where:
 - `algorithm_key` is controlled by `cache_scope` (see next section).
-- `parameter_version` defaults to `last_test_date_YYYY-MM-DD`.
+- `parameter_version` defaults to `training_cutoff_time_YYYYMMDDTHHMMSSZ`.
 
 When the encode partition cache is enabled, Hotvect also stores reusable date partitions under the algorithm cache root:
 
@@ -134,7 +134,7 @@ hv algorithm backtest \
   --algo-repo-url https://github.com/example-org/example-algorithm.git \
   --output-base-dir /tmp/out \
   --scratch-dir /tmp/scratch \
-  --last-test-time 2000-01-07 \
+  --training-cutoff-time 2000-01-07T00:00:00Z \
   --sagemaker \
   --sagemaker-job-prefix example-cache-backtest \
   --sagemaker-config sagemaker-config.json \
@@ -151,7 +151,7 @@ hv algorithm backtest \
   --data-base-dir /data \
   --output-base-dir /tmp/out \
   --scratch-dir /tmp/scratch \
-  --last-test-time 2000-01-07 \
+  --training-cutoff-time 2000-01-07T00:00:00Z \
   --cache /tmp/hotvect-cache \
   --cache-scope hyperparam
 ```
@@ -163,7 +163,7 @@ hv algorithm train \
   --algorithm-jar /path/to/my-algorithm.jar \
   --data-base-dir /data \
   --output-base-dir /tmp/out \
-  --last-test-time 2000-01-07 \
+  --training-cutoff-time 2000-01-07T00:00:00Z \
   --cache /tmp/hotvect-cache \
   --cache-scope hyperparam
 ```
@@ -297,7 +297,7 @@ dependency when that child needs a different encode cache mode:
 
 If you use `cache: "<explicit path>"`, you can use the following template variables:
 - `{{ hyperparameter_slug }}` (e.g. `example-parent-algorithm@1.2.3-2day`)
-- `{{ parameter_version }}` (e.g. `last_test_date_2000-01-07`)
+- `{{ parameter_version }}` (e.g. `training_cutoff_time_20000107T000000Z`)
 
 Example:
 ```json

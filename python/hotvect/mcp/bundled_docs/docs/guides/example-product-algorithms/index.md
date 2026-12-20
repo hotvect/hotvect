@@ -49,8 +49,8 @@ example-product-search-topk@1.3.0
 | `example-product-ranker@1.2.3` | `Ranker` | Order candidates with `BulkScoreGreedyRanker` |
 | `example-product-ranker@1.3.0` | `Ranker` | Apply up to ±18% stable example/action-ID hash jitter to each model score |
 | `example-product-search-index@1.2.3` | state | Package the product catalogue and retrieve lexical candidates |
-| `example-product-search-topk@1.2.3` | `TopK` | Accept a query, retrieve candidates, rerank them, and return `k` products |
-| `example-product-search-topk@1.3.0` | `TopK` | Reuse the index and delegate reranking to the exploration Ranker |
+| `example-product-search-topk@1.2.3` | `Search` | Accept a query, retrieve candidates, rerank them, and return `k` products |
+| `example-product-search-topk@1.3.0` | `Search` | Reuse the index and delegate reranking to the exploration Ranker |
 
 Training the outer TopK algorithm resolves this graph recursively: Hotvect generates the catalogue state, trains the
 scorer, packages it into the ranker, then packages both dependencies into the search TopK artifact.
@@ -115,7 +115,7 @@ The search TopK has a different public contract. Its rows live under
 }
 ```
 
-The product catalogue is a separate dated dataset under `example-data/example_product_catalog/`. During
+The product catalogue is a separate static dataset under `example-data/example_product_catalog/`. During
 `generate-state`, Hotvect validates it and packages `catalog.jsonl` into `example-product-search-index`. At runtime the
 request supplies only `shared` and `k`; the index retrieves candidates, then the ranker orders them. The `outcomes`
 array is evaluation data and is not passed to the algorithm request.
@@ -131,8 +131,8 @@ python3 examples/product-search-and-ranking/scripts/generate-example-data.py --c
 python3 examples/product-search-and-ranking/scripts/fetch-gso-images.py --check
 ```
 
-These checks are offline. Running `fetch-gso-images.py` without `--check` deliberately contacts the public source,
-checks its license metadata, downloads the selected thumbnails, and validates their SHA-256 hashes.
+These checks are offline. Running `fetch-gso-images.py` without `--check` contacts the public source, checks license
+metadata and downloads the nine unmodified thumbnails. It verifies and retains the three modified images from the checkout.
 
 ## 2. Inspect the evaluation evidence
 
@@ -143,7 +143,7 @@ TopK algorithm.
 Locate the outer result and inspect its main ranking metrics:
 
 ```bash
-RESULT="$OUTPUT/metadata/example-product-search-topk@$ALGORITHM_VERSION/last_test_date_2000-01-03/result.json"
+RESULT="$OUTPUT/metadata/example-product-search-topk@$ALGORITHM_VERSION/training_cutoff_time_20000103T000000Z/result.json"
 test -f "$RESULT"
 
 jq '.evaluate | {ndcg_at_10, map_at_10, roc_auc, pr_auc}' "$RESULT"
@@ -154,11 +154,11 @@ not a product-quality benchmark.
 
 ## 3. Search the packaged catalogue in the Demo UI
 
-Find the outer parameter ZIP and start the local UI:
+Use the outer parameter directory produced by the first run to start the local UI.
 
 ```bash
-PARAMETERS="$OUTPUT/example-product-search-topk@$ALGORITHM_VERSION/last_test_date_2000-01-03/example-product-search-topk@$ALGORITHM_VERSION@last_test_date_2000-01-03.parameters.zip"
-test -f "$PARAMETERS"
+PARAMETERS="$OUTPUT/example-product-search-topk@$ALGORITHM_VERSION/training_cutoff_time_20000103T000000Z.parameters"
+test -d "$PARAMETERS"
 
 hv algorithm serve \
   --algorithm-name example-product-search-topk \
@@ -174,14 +174,14 @@ Open `http://127.0.0.1:8080`, then try these interactions:
 
 1. Type `wooden helicopter` into **Query** and press Enter. No JSON-path selection is needed.
 2. Try `rainbow stacker` and observe a different candidate set and ordering.
-3. Under **Advanced JSON editing**, select `.k`, change `4` to `2`, and run again; the result pane should contain two cards.
-4. Change `.shared.preferred_category` or `.shared.budget` and inspect how reranking changes.
+3. Set **Results** to `2` and run again. The pane shows two cards and reports the number eligible before truncation.
+4. Under **More**, edit **Preferred category** or **Budget** and inspect how reranking changes.
 5. Click a card to inspect the product image, source, and license metadata.
-6. Click `Algo:` to inspect the effective definition, then `Params:` to inspect the packaged state and model metadata.
-7. Enter `0` for `.k`; the output pane should show `k must be a positive integer`. Reset the example and run again.
+6. Open **Details**, then **Algorithm definition** or **Parameter metadata** to inspect the loaded runtime.
+7. Set **Results** to `0` and run. The decoder reports `k must be a positive integer`. Choose **Reset**, then **Run**.
 
-With one available runtime the UI uses a single result pane. To compare two versions of the `Search TopK` contract,
-stop the first server and package the exploration version:
+With multiple recorded examples, you can compare two queries on the same runtime side by side. To compare the
+baseline and exploration versions of the Search algorithm, stop the first server and package the exploration version.
 
 ```bash
 EXPLORATION_OUTPUT=output/example-product-exploration
@@ -191,16 +191,16 @@ hv algorithm train \
   --algorithm-jar "$EXPLORATION_JAR" \
   --data-base-dir examples/product-search-and-ranking/example-data \
   --output-base-dir "$EXPLORATION_OUTPUT" \
-  --last-test-time 2000-01-03 \
+  --training-cutoff-time 2000-01-03T00:00:00Z \
   --target parameters
 ```
 
-Create a local runtime config that points each version at its own JAR and parameter ZIP:
+Point the baseline runtime at its evaluated parameter directory and the exploration runtime at its packaged ZIP.
 
 ```bash
-BASELINE_PARAMETERS="$OUTPUT/example-product-search-topk@$ALGORITHM_VERSION/last_test_date_2000-01-03/example-product-search-topk@$ALGORITHM_VERSION@last_test_date_2000-01-03.parameters.zip"
-EXPLORATION_PARAMETERS="$EXPLORATION_OUTPUT/example-product-search-topk@$EXPLORATION_VERSION/last_test_date_2000-01-03/example-product-search-topk@$EXPLORATION_VERSION@last_test_date_2000-01-03.parameters.zip"
-test -f "$BASELINE_PARAMETERS"
+BASELINE_PARAMETERS="$OUTPUT/example-product-search-topk@$ALGORITHM_VERSION/training_cutoff_time_20000103T000000Z.parameters"
+EXPLORATION_PARAMETERS="$EXPLORATION_OUTPUT/example-product-search-topk@$EXPLORATION_VERSION/training_cutoff_time_20000103T000000Z/example-product-search-topk@$EXPLORATION_VERSION@training_cutoff_time_20000103T000000Z.parameters.zip"
+test -d "$BASELINE_PARAMETERS"
 test -f "$EXPLORATION_PARAMETERS"
 RUNTIME_CONFIG=output/example-product-runtimes.json
 
@@ -252,8 +252,8 @@ The generated transformer declares these features:
 Audit two examples against the scorer parameters created by the outer training run:
 
 ```bash
-SCORER_PARAMETERS="$OUTPUT/example-product-scorer@$ALGORITHM_VERSION/last_test_date_2000-01-03/example-product-scorer@$ALGORITHM_VERSION@last_test_date_2000-01-03.parameters.zip"
-test -f "$SCORER_PARAMETERS"
+SCORER_PARAMETERS="$PARAMETERS"
+test -f "$SCORER_PARAMETERS/example-product-scorer/algorithm-parameters.json"
 
 hv algorithm audit \
   --algorithm-name example-product-scorer \
@@ -291,12 +291,13 @@ shape.
 
 ## Data and image license
 
-Product titles, queries, numeric attributes, and click labels are synthetic Hotvect tutorial data. The twelve unchanged
+Product titles, queries, numeric attributes, and click labels are synthetic Hotvect tutorial data. The twelve
 thumbnails are a curated subset of [Google Scanned Objects](https://research.google/blog/scanned-objects-by-google-research-a-dataset-of-3d-scanned-common-household-items/),
 created by Google Research and licensed under
 [Creative Commons Attribution 4.0 International](https://creativecommons.org/licenses/by/4.0/).
 
 That license permits sharing and adaptation, including commercial use, provided its attribution and notice terms are
-followed. Attribution, the license link, the unchanged-file declaration, per-file source URLs, and SHA-256 hashes are committed in `THIRD_PARTY_NOTICES.md` and
+followed. Three thumbnails have product logos blurred; the others are unmodified. Attribution, the license link,
+modification details, per-file source URLs, and SHA-256 hashes are committed in `THIRD_PARTY_NOTICES.md` and
 `example-data/action-images/manifest.json`. Image metadata is kept outside the algorithm request and joined by
 `action_id` for the Demo UI, matching the serving boundary the UI is intended to demonstrate.

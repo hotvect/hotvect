@@ -7,7 +7,7 @@
     <parent>
         <groupId>com.hotvect</groupId>
         <artifactId>hotvect-parent</artifactId>
-        <version>11.2.4</version>
+        <version>${revision}${changelist}</version>
         <relativePath>../../../pom.xml</relativePath>
     </parent>
 
@@ -63,6 +63,14 @@
             <resource>
                 <directory>src/main/resources</directory>
                 <filtering>true</filtering>
+            </resource>
+            <resource>
+                <directory>${project.basedir}/../../..</directory>
+                <targetPath>META-INF</targetPath>
+                <includes>
+                    <include>LICENSE</include>
+                    <include>NOTICE</include>
+                </includes>
             </resource>
         </resources>
         <plugins>

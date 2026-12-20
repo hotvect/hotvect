@@ -50,7 +50,8 @@ workflow, while `hv-ext` prepares or analyzes its inputs and outputs.
 
 `hv exp` inspects active versions, slot and experiment state, ramp-up, parameters, and online results. It also exposes
 10 typed business mutations. Protected writes create server-stored approval requests, which another operator reviews
-and applies in EMS UI. Use `approval get` and `approval list` for CLI inspection.
+and applies in EMS UI. Use `approval get` and `approval list` for CLI inspection. `hv exp algorithm train` submits
+initial package training for an already-registered algorithm.
 
 Read [EMS clients and operator tools](../ems-clients-and-tools/index.md) and the
 [dual-approved EMS mutations guide](../../guides/ems-dual-approval/index.md).

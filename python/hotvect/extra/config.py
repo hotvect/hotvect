@@ -1,23 +1,48 @@
 """Shared config loading for hv/hv-ext.
 
-This is intentionally small and convention-driven:
-- Default path: ~/.hotvect/config.json
-- The config file is expected to contain either:
-    - the config object directly, or
-    - a wrapper with top-level key "config" (as some tools output).
+One JSON object supplies shared settings, directly or under a top-level "config"
+object. An explicit CLI path takes precedence over HOTVECT_CONFIG, then
+~/.hotvect/config.json.
 """
 
 from __future__ import annotations
 
 import json
+import os
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 DEFAULT_CONFIG_PATH = Path("~/.hotvect/config.json").expanduser()
+_selected_config_path: Path | None = None
+
+
+@contextmanager
+def use_config_path(path: Path | None):
+    """Select a process-wide path for this invocation, including its worker threads."""
+    global _selected_config_path
+    previous = _selected_config_path
+    _selected_config_path = path.expanduser().resolve() if path is not None else None
+    try:
+        yield
+    finally:
+        _selected_config_path = previous
 
 
 def get_config_path() -> Path:
+    if _selected_config_path is not None:
+        return _selected_config_path
+    if "HOTVECT_CONFIG" in os.environ:
+        path = os.environ["HOTVECT_CONFIG"].strip()
+        if not path:
+            raise ValueError("HOTVECT_CONFIG must be a non-empty configuration file path")
+        return Path(path).expanduser()
     return DEFAULT_CONFIG_PATH
+
+
+def config_cli_args() -> list[str]:
+    """Propagate an explicit selection to child hv processes."""
+    return ["--config-path", str(_selected_config_path)] if _selected_config_path is not None else []
 
 
 def load_config() -> dict[str, Any]:
@@ -36,6 +61,8 @@ def try_load_config() -> dict[str, Any] | None:
     try:
         return load_config()
     except FileNotFoundError:
+        if _selected_config_path is not None or "HOTVECT_CONFIG" in os.environ:
+            raise
         return None
 
 
@@ -60,7 +87,7 @@ def _load_qa_run_section() -> dict[str, Any]:
 
 
 def load_qa_run_defaults() -> dict[str, Any]:
-    """Return optional hv-qa run defaults from ~/.hotvect/config.json.
+    """Return optional hv-qa run defaults from the selected shared config.
 
     Expected shape:
       {
@@ -83,7 +110,7 @@ def load_qa_run_defaults() -> dict[str, Any]:
 
 
 def load_qa_run_execution_context() -> dict[str, Any]:
-    """Return optional hv-qa run execution defaults from ~/.hotvect/config.json.
+    """Return optional hv-qa run execution defaults from the selected shared config.
 
     Expected shape:
       {
@@ -177,7 +204,7 @@ def load_directory_defaults() -> dict[str, Any]:
 
 
 def resolve_meta_dir(*, meta_dir: str | None = None) -> Path:
-    """Resolve a meta directory from CLI arg or ~/.hotvect/config.json directories.output_base_dir/meta."""
+    """Resolve a meta directory from CLI arg or the selected config's directories.output_base_dir/meta."""
     if meta_dir:
         return Path(meta_dir).expanduser()
     cfg = load_config()

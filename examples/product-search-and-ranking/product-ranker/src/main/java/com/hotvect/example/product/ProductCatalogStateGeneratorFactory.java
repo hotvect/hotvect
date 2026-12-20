@@ -1,12 +1,12 @@
 package com.hotvect.example.product;
 
 import com.hotvect.api.algodefinition.AlgorithmDefinition;
-import com.hotvect.api.algodefinition.state.StateGenerator;
-import com.hotvect.api.algodefinition.state.StateGeneratorFactory;
+import com.hotvect.api.algodefinition.state.SnapshotGenerator;
+import com.hotvect.api.algodefinition.state.SnapshotGeneratorFactory;
 
-public final class ProductCatalogStateGeneratorFactory implements StateGeneratorFactory {
+public final class ProductCatalogStateGeneratorFactory implements SnapshotGeneratorFactory {
     @Override
-    public StateGenerator getGenerator(AlgorithmDefinition algorithmDefinition, ClassLoader classLoader) {
+    public SnapshotGenerator getGenerator(AlgorithmDefinition algorithmDefinition, ClassLoader classLoader) {
         return new ProductCatalogStateGenerator();
     }
 }

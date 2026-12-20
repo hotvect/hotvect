@@ -7,21 +7,15 @@ without activating a project virtual environment.
 from __future__ import annotations
 
 import re
-import subprocess
 import tomllib
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
 
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
+SDK_PYPROJECT = Path("python/sdk/pyproject.toml")
 
-
-@dataclass(frozen=True)
-class PomVersionInfo:
-    path: Path
-    version: str
-    source: Literal["project", "parent"]
+POM_NS = {"mvn": "http://maven.apache.org/POM/4.0.0"}
+MAVEN_VERSION = "${revision}${changelist}"
 
 
 def is_semver(version: str) -> bool:
@@ -52,65 +46,33 @@ def get_pyproject_version(pyproject_path: Path) -> str:
     return pyproject["project"]["version"]
 
 
-def get_delivery_yaml_version(delivery_yaml_path: Path) -> str:
-    content = delivery_yaml_path.read_text()
-    match = re.search(r'^\s*HOTVECT_VERSION:\s*"([^"]+)"', content, re.MULTILINE)
-    if not match:
-        raise ValueError(f"HOTVECT_VERSION not found in {delivery_yaml_path}")
-    return match.group(1)
+def check_sdk_dependency(pyproject_path: Path, sdk_version: str) -> None:
+    with pyproject_path.open("rb") as f:
+        dependencies = tomllib.load(f)["project"]["dependencies"]
+    if f"hotvect-sdk=={sdk_version}" not in dependencies:
+        raise ValueError(f"{pyproject_path} must depend on hotvect-sdk=={sdk_version}")
 
 
-def get_pom_version_info(pom_path: Path) -> PomVersionInfo:
-    tree = ET.parse(pom_path)
-    root = tree.getroot()
-    ns = {"mvn": "http://maven.apache.org/POM/4.0.0"}
-
-    version_elem = root.find("mvn:version", ns)
-    if version_elem is not None and version_elem.text is not None:
-        return PomVersionInfo(path=pom_path, version=version_elem.text.strip(), source="project")
-
-    parent_elem = root.find("mvn:parent", ns)
-    if parent_elem is not None:
-        parent_version_elem = parent_elem.find("mvn:version", ns)
-        if parent_version_elem is not None and parent_version_elem.text is not None:
-            return PomVersionInfo(path=pom_path, version=parent_version_elem.text.strip(), source="parent")
-
-    raise ValueError(f"No version found in {pom_path}")
+def _check_module_versions(pom: Path, project: ET.Element) -> None:
+    modules = project.findall("mvn:modules/mvn:module", POM_NS)
+    modules += project.findall("mvn:profiles/mvn:profile/mvn:modules/mvn:module", POM_NS)
+    for module in sorted({entry.text.strip() for entry in modules}):
+        module_pom = pom.parent / module / "pom.xml"
+        child = ET.parse(module_pom).getroot()
+        parent_version = child.findtext("mvn:parent/mvn:version", namespaces=POM_NS)
+        if child.find("mvn:version", POM_NS) is not None or parent_version != MAVEN_VERSION:
+            raise ValueError(f"{module_pom} must inherit its version using {MAVEN_VERSION} in <parent>")
+        _check_module_versions(module_pom, child)
 
 
-def get_pom_version(pom_path: Path) -> str:
-    return get_pom_version_info(pom_path).version
-
-
-def get_git_pom_version(pom_path: Path, rev: str) -> str:
-    try:
-        result = subprocess.run(
-            ["git", "show", f"{rev}:{pom_path.as_posix()}"],  # noqa: E231
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        xml_data = result.stdout
-        root = ET.fromstring(xml_data)
-        ns = {"mvn": "http://maven.apache.org/POM/4.0.0"}
-
-        version_elem = root.find("mvn:version", ns)
-        if version_elem is not None and version_elem.text is not None:
-            return version_elem.text.strip()
-
-        parent_elem = root.find("mvn:parent", ns)
-        if parent_elem is not None:
-            parent_version_elem = parent_elem.find("mvn:version", ns)
-            if parent_version_elem is not None and parent_version_elem.text is not None:
-                return parent_version_elem.text.strip()
-
-        raise ValueError("No version found in git POM")
-    except subprocess.CalledProcessError as e:
-        raise RuntimeError(f"Failed to read {pom_path} at rev {rev}: {e}") from e
-    except Exception as e:
-        raise RuntimeError(f"Failed to parse POM version from git: {e}") from e
-
-
-def find_pom_files(start_dir: Path) -> list[Path]:
-    # Ignore local scratch dirs that may contain cloned algorithm repos, etc.
-    return [p for p in start_dir.rglob("pom.xml") if ".sagemaker" not in p.parts]
+def get_maven_revision(pom: Path) -> str:
+    project = ET.parse(pom).getroot()
+    if project.findtext("mvn:version", namespaces=POM_NS) != MAVEN_VERSION:
+        raise ValueError(f"{pom} must use {MAVEN_VERSION} as its project version")
+    revision = project.findtext("mvn:properties/mvn:revision", default="", namespaces=POM_NS)
+    if not is_semver(revision):
+        raise ValueError(f"{pom} must set <revision> to a release version (X.Y.Z)")
+    if project.findtext("mvn:properties/mvn:changelist", namespaces=POM_NS) != "":
+        raise ValueError(f"{pom} must set an empty <changelist>")
+    _check_module_versions(pom, project)
+    return revision

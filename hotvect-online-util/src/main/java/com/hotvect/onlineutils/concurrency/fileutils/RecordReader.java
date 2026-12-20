@@ -13,6 +13,14 @@ import java.util.Iterator;
  */
 public interface RecordReader<T> extends Iterator<T>, AutoCloseable {
 
+    default <R> RecordReader<R> map(java.util.function.Function<T, R> convert) {
+        return new RecordReader<>() {
+            public boolean hasNext() { return RecordReader.this.hasNext(); }
+            public R next() { return convert.apply(RecordReader.this.next()); }
+            public void close() throws Exception { RecordReader.this.close(); }
+        };
+    }
+
     /**
      * Creates a RecordReader for the given file, auto-detecting the format.
      *

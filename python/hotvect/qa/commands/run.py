@@ -13,7 +13,6 @@ import math
 import os
 import re
 import secrets
-import shlex
 import shutil
 import subprocess
 import sys
@@ -21,6 +20,7 @@ import time
 import traceback
 import zipfile
 from collections import Counter
+from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta, timezone
@@ -37,12 +37,15 @@ from botocore.exceptions import (
     EndpointConnectionError,
     ReadTimeoutError,
 )
+from pandas import Timedelta
 
 from hotvect.algorithm_definition_overrides import (
+    apply_algorithm_definition_override,
     load_algorithm_definition_override_fragment,
     merge_algorithm_definition_override_fragments,
 )
 from hotvect.build_utils import parse_pom_xml
+from hotvect.dto import AlgorithmDefinition
 from hotvect.evaluation_criteria import load_builtin_policy
 from hotvect.experiment_management.hotvect_config import create_client_from_hotvect_config
 from hotvect.extra import config as hv_config
@@ -54,6 +57,7 @@ from hotvect.extra.commands.metrics import (
     _records_from_output_base_dir,
     _select_algorithm_id,
 )
+from hotvect.extra.result_paths import result_run_directory, result_test_time, run_directory_time
 from hotvect.json_utils import find_difference_in_files
 from hotvect.qa.commands.compare_predictions import compare_predict_jsonl
 from hotvect.qa.planning import prod_default_facts_from_slot_active_info
@@ -61,7 +65,7 @@ from hotvect.qa.state import append_jsonl as _append_jsonl
 from hotvect.qa.state import lock_run as _lock_run
 from hotvect.qa.state import read_json as _read_json
 from hotvect.qa.state import write_json as _write_json
-from hotvect.sagemaker_config import validate_job_prefix
+from hotvect.sagemaker.config import validate_job_prefix
 from hotvect.utils import (
     MalformedAlgorithmException,
     as_locally_available_content,
@@ -119,6 +123,8 @@ _SYSTEM_PERFORMANCE_OPTION_KEYS = (
 _DEBUG_LOCAL_PATH_FLAGS = frozenset(
     (
         "--algorithm-jar",
+        "--composition",
+        "--domain-model-jar",
         "--dest-path",
         "--dest-schema-path",
         "--metadata-path",
@@ -175,10 +181,14 @@ _TRACK_DIRS = (
     "performance",
 )
 
-_EXPIRED_AWS_TOKEN_CODES = frozenset(("ExpiredToken", "ExpiredTokenException", "RequestExpired"))
 _RetryResult = TypeVar("_RetryResult")
 
-_TRANSIENT_AWS_ERRORS = (ConnectTimeoutError, ConnectionClosedError, EndpointConnectionError, ReadTimeoutError)
+_TRANSIENT_AWS_ERRORS = (
+    ConnectTimeoutError,
+    ConnectionClosedError,
+    EndpointConnectionError,
+    ReadTimeoutError,
+)
 
 _EXECUTABLE_QA_RUN_STAGES = frozenset(
     (
@@ -201,7 +211,11 @@ _STAGE_TRACKS = {
 _STAGE_REQUIREMENTS = {
     "audit_parity": ("algo_repo_url", "encode_algorithm_name", "encode_source_path"),
     "encode_parity": ("algo_repo_url", "encode_algorithm_name", "encode_source_path"),
-    "system_performance": ("algo_repo_url", "algorithm_name", "performance_source_path"),
+    "system_performance": (
+        "algo_repo_url",
+        "algorithm_name",
+        "performance_source_path",
+    ),
     "predict_parity": ("algo_repo_url", "algorithm_name", "predict_source_path"),
     "realistic_single_day": ("algo_repo_url", "data_base_dir"),
     "multi_day_backtest": ("algo_repo_url", "data_base_dir"),
@@ -346,6 +360,8 @@ class _SystemPerformanceOptions:
 class _BacktestOptions:
     runner: str = "auto"
     algorithm_overrides: list[str] = field(default_factory=list)
+    domain_model_jars: list[str] = field(default_factory=list)
+    retrain: bool = False
     no_performance_test: bool = False
     performance_test_samples: int | None = None
     performance_test_sample_pool_size: int | None = None
@@ -365,9 +381,14 @@ class _BacktestOptions:
     @classmethod
     def from_mapping(cls, mapping: dict[str, Any] | None) -> "_BacktestOptions":
         payload = dict(mapping or {})
+        domain_model_jars = payload.get("domain_model_jars", [])
+        if not isinstance(domain_model_jars, list) or not all(isinstance(path, str) for path in domain_model_jars):
+            raise ValueError("qa.run.backtest.domain_model_jars must be a list of JAR paths")
         return cls(
             runner=_normalize_backtest_runner(payload.get("runner")),
             algorithm_overrides=_normalize_algorithm_overrides(payload.get("algorithm_overrides")),
+            domain_model_jars=domain_model_jars,
+            retrain=bool(payload.get("retrain", False)),
             no_performance_test=bool(payload.get("no_performance_test")),
             performance_test_samples=_normalize_optional_int(
                 payload.get("performance_test_samples"),
@@ -429,6 +450,10 @@ class _BacktestOptions:
 
     def to_hv_backtest_args(self, *, include_remote_options: bool) -> list[str]:
         args: list[str] = []
+        for path in self.domain_model_jars:
+            args.extend(["--domain-model-jar", path])
+        if self.retrain:
+            args.append("--retrain")
         if self.no_performance_test:
             args.append("--no-performance-test")
         if self.performance_test_samples is not None:
@@ -879,8 +904,15 @@ def _normalize_backtest_days(backtest_days: Any) -> int:
     return days
 
 
-def _resolve_offline_context(*, last_test_date: str | None, backtest_days: Any) -> dict[str, Any]:
-    resolved_last_test_date = _normalize_last_test_date(last_test_date)
+def _resolve_offline_context(
+    *, last_test_date: str | None, backtest_days: Any, training_cutoff_time: str | None = None
+) -> dict[str, Any]:
+    from hotvect.input_revisions import parse_time
+
+    if training_cutoff_time and last_test_date:
+        raise ValueError("Use either --training-cutoff-time or --last-test-date")
+    cutoff = parse_time(training_cutoff_time) if training_cutoff_time else None
+    resolved_last_test_date = cutoff.date().isoformat() if cutoff else _normalize_last_test_date(last_test_date)
     resolved_backtest_days = _normalize_backtest_days(backtest_days)
     if resolved_last_test_date is None:
         return {
@@ -891,6 +923,7 @@ def _resolve_offline_context(*, last_test_date: str | None, backtest_days: Any) 
     end_date = date.fromisoformat(resolved_last_test_date)
     start_date = end_date - timedelta(days=resolved_backtest_days - 1)
     return {
+        **({"training_cutoff_time": cutoff.isoformat()} if cutoff else {}),
         "last_test_date": resolved_last_test_date,
         "backtest_days": resolved_backtest_days,
         "backtest_date_window": {
@@ -898,6 +931,12 @@ def _resolve_offline_context(*, last_test_date: str | None, backtest_days: Any) 
             "end_date": resolved_last_test_date,
         },
     }
+
+
+def _offline_cutoff_for_date(offline_context: dict[str, Any], day: str) -> datetime:
+    """Daily QA sweeps retain the requested UTC time of day."""
+    anchor = result_test_time(offline_context.get("training_cutoff_time") or day)
+    return anchor + timedelta(days=(date.fromisoformat(day) - anchor.date()).days)
 
 
 def _resolve_prod_default_slot_control(slot_name: str) -> dict[str, Any]:
@@ -926,7 +965,9 @@ def _resolve_prod_default_date_matched_parameters(
     end_date = date.fromisoformat(str(requested_window["end_date"]))
     client = create_client_from_hotvect_config()
     matching_parameters: list[dict[str, str | datetime]] = []
-    for parameter in client.get_algorithm_parameters():
+    for parameter in client.get_algorithm_parameters_by_algorithm(
+        str(control_resolution["algorithm"]), str(control_resolution["algorithm_version"])
+    ):
         algorithm_name = str(parameter.algorithm.algorithm_name).strip()
         algorithm_version = str(parameter.algorithm.algorithm_version).strip()
         if algorithm_name != str(control_resolution["algorithm"]) or algorithm_version != str(
@@ -946,9 +987,12 @@ def _resolve_prod_default_date_matched_parameters(
                 "algorithm_parameter_id": parameter_id,
                 "source": source,
                 "created_at": created_at_value,
+                "training_cutoff_time": parameter.training_cutoff_time,
             }
         )
-    matching_parameters.sort(key=lambda item: (item["created_at"], str(item["algorithm_parameter_id"])))
+    matching_parameters.sort(
+        key=lambda item: (item["training_cutoff_time"], str(item["algorithm_parameter_id"]).encode("utf-8"))
+    )
 
     requested_dates: list[date] = []
     cursor = start_date
@@ -961,21 +1005,21 @@ def _resolve_prod_default_date_matched_parameters(
     for dt in requested_dates:
         day_start = datetime.combine(dt, datetime.min.time(), tzinfo=timezone.utc)
         day_end = day_start + timedelta(days=1)
-        parameter_at_start = [parameter for parameter in matching_parameters if parameter["created_at"] < day_start]
-        parameters_registered_on_date = [
-            parameter for parameter in matching_parameters if day_start <= parameter["created_at"] < day_end
-        ]
-        if parameters_registered_on_date:
-            selected = parameters_registered_on_date[-1]
-        elif parameter_at_start:
-            selected = parameter_at_start[-1]
+        if offline_context.get("training_cutoff_time"):
+            cutoff = _offline_cutoff_for_date(offline_context, dt.isoformat())
+            available = [parameter for parameter in matching_parameters if parameter["created_at"] <= cutoff]
+            if not available:
+                raise ValueError(f"No production parameter registered by QA cutoff {cutoff.isoformat()}")
         else:
-            raise ValueError(
-                "Cannot resolve a production parameter "
-                f"for slot {control_resolution['slot_name']!r} on {dt.isoformat()}: "
-                f"experiment-management has no parameter for {control_resolution['algorithm']}@"
-                f"{control_resolution['algorithm_version']} registered by the end of that UTC date."
-            )
+            available = [parameter for parameter in matching_parameters if parameter["created_at"] < day_end]
+            if not available:
+                raise ValueError(
+                    "Cannot resolve a production parameter "
+                    f"for slot {control_resolution['slot_name']!r} on {dt.isoformat()}: "
+                    f"experiment-management has no parameter for {control_resolution['algorithm']}@"
+                    f"{control_resolution['algorithm_version']} registered by the end of that UTC date."
+                )
+        selected = available[-1]
 
         created_at = selected["created_at"]
         assert isinstance(created_at, datetime)
@@ -997,7 +1041,11 @@ def _resolve_prod_default_date_matched_parameters(
         "algorithm_name": str(control_resolution["algorithm"]),
         "algorithm_version": str(control_resolution["algorithm_version"]),
         "timezone": "UTC",
-        "parameter_policy": "last_registered_on_date_else_latest_earlier",
+        "parameter_policy": (
+            "logical_latest_registered_by_cutoff"
+            if offline_context.get("training_cutoff_time")
+            else "logical_latest_registered_by_end_of_date"
+        ),
         "dates": resolution_by_date,
     }
     return resolved_offline_context, parameters_by_date
@@ -1043,18 +1091,6 @@ def _qa_run_criteria_id(criteria: dict[str, Any] | None) -> str | None:
 
 def _criteria_requires_shared_parameter_source(criteria: dict[str, Any] | None) -> bool:
     return _qa_run_criteria_id(criteria) in _SHARED_PARAMETER_REQUIRED_CRITERIA_IDS
-
-
-def _validate_parameter_source_inputs_for_criteria(
-    *,
-    criteria: dict[str, Any] | None,
-    parameter_source: str | None,
-    parameter_sources: dict[str, Any] | None,
-) -> None:
-    if _qa_run_criteria_id(criteria) != "exact":
-        return
-    if parameter_source or parameter_sources:
-        raise ValueError("Evaluation criteria 'exact' does not accept manual parameter source flags.")
 
 
 def _explicit_version_ref(git_ref: str) -> str | None:
@@ -1179,10 +1215,6 @@ def _python_dir() -> Path:
     return Path(__file__).resolve().parents[3]
 
 
-def _hv_bin_path(command_name: str) -> Path:
-    return _python_dir() / "bin" / command_name
-
-
 def _normalize_context_value(value: str | None, *, allow_remote: bool) -> str | None:
     normalized = (value or "").strip()
     if not normalized:
@@ -1245,7 +1277,9 @@ class _PerformanceTestSpec:
     workload_mode: str
 
     @classmethod
-    def from_algorithm_definition(cls, algorithm_definition: dict[str, Any], *, git_ref: str) -> "_PerformanceTestSpec":
+    def from_algorithm_definition(
+        cls, algorithm_definition: Mapping[str, Any], *, git_ref: str
+    ) -> "_PerformanceTestSpec":
         execution_parameters = algorithm_definition.get("hotvect_execution_parameters")
         performance_test = (
             execution_parameters.get("performance-test") if isinstance(execution_parameters, dict) else None
@@ -1256,7 +1290,9 @@ class _PerformanceTestSpec:
             raise ValueError(f"Committed performance-test spec is disabled for {git_ref}.")
 
         samples = _normalize_optional_int(
-            performance_test.get("samples"), flag_name=f"{git_ref} performance-test.samples", min_value=1
+            performance_test.get("samples"),
+            flag_name=f"{git_ref} performance-test.samples",
+            min_value=1,
         )
         sample_pool_size = _normalize_optional_int(
             performance_test.get("sample_pool_size"),
@@ -1264,7 +1300,8 @@ class _PerformanceTestSpec:
             min_value=1,
         )
         target_rps = _normalize_optional_float(
-            performance_test.get("target_rps"), flag_name=f"{git_ref} performance-test.target_rps"
+            performance_test.get("target_rps"),
+            flag_name=f"{git_ref} performance-test.target_rps",
         )
         target_throughput_fraction = _normalize_optional_float(
             performance_test.get("target_throughput_fraction"),
@@ -1296,16 +1333,13 @@ class _PerformanceTestSpec:
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
-    def sha256(self) -> str:
-        return hashlib.sha256(json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-
 
 def _resolve_matched_performance_spec(
     *,
     control_ref: str,
-    control_definition: dict[str, Any],
+    control_definition: Mapping[str, Any],
     treatment_ref: str,
-    treatment_definition: dict[str, Any],
+    treatment_definition: Mapping[str, Any],
 ) -> _PerformanceTestSpec:
     control_spec = _PerformanceTestSpec.from_algorithm_definition(control_definition, git_ref=control_ref)
     treatment_spec = _PerformanceTestSpec.from_algorithm_definition(treatment_definition, git_ref=treatment_ref)
@@ -1333,6 +1367,22 @@ def _resolve_system_performance_options_from_spec(
             )
         configured[field_name] = specification_value
     return _SystemPerformanceOptions.from_mapping(configured)
+
+
+def _comparison_execution_override(control_definition: dict[str, Any], tasks: tuple[str, ...]) -> dict[str, Any]:
+    """Pin run mechanics to the control without changing model or training configuration."""
+    execution = control_definition.get("hotvect_execution_parameters") or {}
+    overrides = {}
+    for task in tasks:
+        settings = execution.get(task) or {}
+        keys = ("max_threads", "batch_size", "queue_length", "read_queue_length", "write_queue_length")
+        # Explicit -1 retains the tool default instead of inheriting the treatment's root-level setting.
+        resolved = {key: settings.get(key, execution.get(key, -1)) for key in keys}
+        if task == "predict":
+            resolved.update({key: settings.get(key, -1) for key in ("samples", "reader_threads", "writer_num_shards")})
+            resolved["ordered"] = settings.get("ordered", False)
+        overrides[task] = resolved
+    return {"hotvect_execution_parameters": overrides}
 
 
 def _normalize_algorithm_overrides(values: Any) -> list[str]:
@@ -1369,61 +1419,10 @@ def _client_error_code(exc: ClientError) -> str | None:
     return str(code) if code else None
 
 
-def _is_expired_aws_credentials_error(exc: ClientError) -> bool:
-    return _client_error_code(exc) in _EXPIRED_AWS_TOKEN_CODES
-
-
-def _credential_helper_command() -> list[str] | None:
-    cfg = hv_config.try_load_config() or {}
-    aws_cfg = cfg.get("aws")
-    if not isinstance(aws_cfg, dict):
-        return None
-    helper = aws_cfg.get("credential_helper")
-    if not isinstance(helper, str) or not helper.strip():
-        return None
-    return shlex.split(helper)
-
-
-def _refresh_aws_credentials(*, reason: str) -> None:
-    helper_cmd = _credential_helper_command()
-    if not helper_cmd:
-        raise ValueError(
-            f"AWS credentials expired while {reason}, and no aws.credential_helper is configured in ~/.hotvect/config.json."
-        )
-    print(
-        f"Refreshing AWS credentials via configured helper while {reason}: {' '.join(helper_cmd)}",
-        file=sys.stderr,
-        flush=True,
-    )
-    completed = subprocess.run(
-        helper_cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-    if completed.returncode != 0:
-        stderr = (completed.stderr or "").strip()
-        stdout = (completed.stdout or "").strip()
-        details = stderr or stdout or f"exit code {completed.returncode}"
-        raise ValueError(f"AWS credential helper failed while {reason}: {details}")
-    boto3.DEFAULT_SESSION = None
-
-
-def _retry_after_refreshing_expired_aws_credentials(
-    *,
-    reason: str,
-    operation: Callable[[], _RetryResult],
-) -> _RetryResult:
+def _retry_transient_aws_errors(operation: Callable[[], _RetryResult]) -> _RetryResult:
     max_attempts = 4
     for attempt in range(1, max_attempts + 1):
         try:
-            return operation()
-        except ClientError as exc:
-            if not _is_expired_aws_credentials_error(exc):
-                raise
-            _refresh_aws_credentials(reason=reason)
             return operation()
         except _TRANSIENT_AWS_ERRORS:
             if attempt >= max_attempts:
@@ -1540,8 +1539,6 @@ def _resolve_execution_context(
         "data_base_dir": _normalize_context_value(data_base_dir, allow_remote=False),
         "scratch_dir": _normalize_context_value(scratch_dir, allow_remote=False),
     }
-    if not resolved["encode_algorithm_name"] and resolved["algorithm_name"]:
-        resolved["encode_algorithm_name"] = resolved["algorithm_name"]
     if not resolved["predict_source_path"] and resolved["source_path"]:
         resolved["predict_source_path"] = resolved["source_path"]
     if not resolved["performance_source_path"] and resolved["source_path"]:
@@ -1571,8 +1568,6 @@ def _merge_execution_context(
             value = source.get(key)
             if value:
                 merged[key] = str(value)
-    if not merged["encode_algorithm_name"] and merged["algorithm_name"]:
-        merged["encode_algorithm_name"] = merged["algorithm_name"]
     if not merged["predict_source_path"] and merged["source_path"]:
         merged["predict_source_path"] = merged["source_path"]
     if not merged["performance_source_path"] and merged["source_path"]:
@@ -1739,6 +1734,7 @@ def _resolve_backtest_options(
             "algorithm_overrides": (
                 algorithm_overrides if algorithm_overrides else config_options.get("algorithm_overrides")
             ),
+            "domain_model_jars": config_options.get("domain_model_jars", []),
             "no_performance_test": bool(no_performance_test or config_options.get("no_performance_test")),
             "performance_test_samples": _value_or_config_default(
                 performance_test_samples,
@@ -2425,8 +2421,8 @@ def _read_algorithm_definition_from_artifact(
     *,
     artifact: _BuiltRefArtifact,
     algorithm_name: str,
-    cache: dict[tuple[str, str], dict[str, Any]],
-) -> dict[str, Any]:
+    cache: dict[tuple[str, str], AlgorithmDefinition],
+) -> AlgorithmDefinition:
     cache_key = (str(artifact.jar_path), algorithm_name)
     if cache_key not in cache:
         cache[cache_key] = read_algorithm_definition_from_jar(
@@ -2436,13 +2432,13 @@ def _read_algorithm_definition_from_artifact(
     return cache[cache_key]
 
 
-def _encode_default_output_ordering(algorithm_definition: dict[str, Any]) -> str:
+def _encode_default_output_ordering(algorithm_definition: Mapping[str, Any]) -> str:
     train_decoder_parameters = algorithm_definition.get("train_decoder_parameters", {})
     ordering = str(train_decoder_parameters.get("ordering", ""))
     return "ordered" if ordering.lower() == "ordered" else "unordered"
 
 
-def _algorithm_dependency_names(algorithm_definition: dict[str, Any]) -> list[str]:
+def _algorithm_dependency_names(algorithm_definition: Mapping[str, Any]) -> list[str]:
     dependencies = algorithm_definition.get("dependencies")
     if dependencies is None:
         return []
@@ -2453,8 +2449,9 @@ def _algorithm_dependency_names(algorithm_definition: dict[str, Any]) -> list[st
     raise ValueError(f"Unsupported dependencies type in algorithm definition: {type(dependencies).__name__}")
 
 
-def _looks_like_trainable_algorithm_definition(algorithm_definition: dict[str, Any]) -> bool:
+def _looks_like_trainable_algorithm_definition(algorithm_definition: Mapping[str, Any]) -> bool:
     training_markers = (
+        "training",
         "training_command",
         "train_data_spec",
         "number_of_training_days",
@@ -2464,17 +2461,23 @@ def _looks_like_trainable_algorithm_definition(algorithm_definition: dict[str, A
     return any(algorithm_definition.get(marker) is not None for marker in training_markers)
 
 
-def _test_data_s3_base_uri_from_algorithm_definition(algorithm_definition: dict[str, Any]) -> str | None:
+def _test_data_s3_base_uri_from_algorithm_definition(algorithm_definition: Mapping[str, Any]) -> str | None:
     test_data_spec = algorithm_definition.get("test_data_spec")
     if isinstance(test_data_spec, dict):
-        s3_uri = test_data_spec.get("s3_uri")
-        if isinstance(s3_uri, str) and s3_uri.strip():
-            return s3_uri.strip()
-        if isinstance(s3_uri, dict):
-            for key in ("production", "prod", "default", "test"):
-                value = s3_uri.get(key)
-                if isinstance(value, str) and value.strip():
-                    return value.strip()
+        from hotvect.source_uri import reject_legacy_input_uri, resolved_source_uri, sagemaker_input_uri
+
+        if "uri" in test_data_spec:
+            locations = test_data_spec["uri"]
+            environment = next(
+                (
+                    key
+                    for key in ("production", "prod", "default", "test")
+                    if isinstance(locations, dict) and key in locations
+                ),
+                "production",
+            )
+            return sagemaker_input_uri(resolved_source_uri(test_data_spec, environment, "test"), "test")
+        reject_legacy_input_uri(test_data_spec, "test_data_spec")
 
     test_data_prefix = algorithm_definition.get("test_data_prefix")
     if not isinstance(test_data_prefix, str) or not test_data_prefix.strip():
@@ -2491,28 +2494,46 @@ def _test_data_s3_base_uri_from_algorithm_definition(algorithm_definition: dict[
     return _s3_uri_join(default_s3_data_base_dir.strip().rstrip("/"), normalized_prefix.lstrip("/"))
 
 
-def _discover_latest_contiguous_test_data_date(*, data_base_uri: str, days: int) -> str:
+def _test_data_partition_format(algorithm_definition: dict[str, Any]) -> str:
+    spec = algorithm_definition.get("test_data_spec", {})
+    if "partition_duration" in spec and Timedelta(spec["partition_duration"]) != timedelta(days=1):
+        raise ValueError("Daily QA input inference requires partition_duration P1D; set source paths explicitly")
+    return spec.get("partition") or "dt=%Y-%m-%d"
+
+
+def _test_data_partition_date(path: str, partition: str) -> date | None:
+    suffix = "/".join(path.rstrip("/").split("/")[-len(partition.split("/")) :])
+    try:
+        return datetime.strptime(suffix, partition).date()
+    except ValueError:
+        return None
+
+
+def _discover_latest_contiguous_test_data_date(*, data_base_uri: str, days: int, partition: str = "dt=%Y-%m-%d") -> str:
     parsed = urlparse(data_base_uri)
     if parsed.scheme != "s3" or not parsed.netloc:
         raise ValueError(f"Control test-data source must be an S3 URI, got {data_base_uri!r}.")
 
     base_prefix = parsed.path.lstrip("/").rstrip("/")
-    dated_source_match = re.search(r"(?:^|/)dt=(\d{4}-\d{2}-\d{2})$", base_prefix)
-    if dated_source_match:
-        available_dates = {date.fromisoformat(dated_source_match.group(1))}
+    dated_source = _test_data_partition_date(base_prefix, partition)
+    if dated_source is not None:
+        available_dates = {dated_source}
     else:
         prefix = f"{base_prefix}/" if base_prefix else ""
         paginator = boto3.client("s3").get_paginator("list_objects_v2")
-        available_dates: set[date] = set()
-        for page in paginator.paginate(Bucket=parsed.netloc, Prefix=prefix, Delimiter="/"):
-            for item in page.get("CommonPrefixes", []) or []:
-                child_prefix = str(item.get("Prefix") or "")
-                if not child_prefix.startswith(prefix):
-                    continue
-                relative_prefix = child_prefix[len(prefix) :].strip("/")
-                partition_match = re.fullmatch(r"dt=(\d{4}-\d{2}-\d{2})", relative_prefix)
-                if partition_match:
-                    available_dates.add(date.fromisoformat(partition_match.group(1)))
+        prefixes = [prefix]
+        for _ in partition.split("/"):
+            prefixes = [
+                item["Prefix"]
+                for parent in prefixes
+                for page in paginator.paginate(Bucket=parsed.netloc, Prefix=parent, Delimiter="/")
+                for item in page.get("CommonPrefixes", [])
+            ]
+        available_dates = {
+            value
+            for child in prefixes
+            if (value := _test_data_partition_date(child[len(prefix) :], partition)) is not None
+        }
 
     for end_date in sorted(available_dates, reverse=True):
         window = {end_date - timedelta(days=offset) for offset in range(days)}
@@ -2534,17 +2555,19 @@ def _discover_latest_contiguous_test_data_date(*, data_base_uri: str, days: int)
 
     available = ", ".join(dt.isoformat() for dt in sorted(available_dates)) or "none"
     raise ValueError(
-        f"Could not determine --last-test-date from {data_base_uri}: no contiguous {days}-day dt=YYYY-MM-DD "
+        f"Could not determine --last-test-date from {data_base_uri}: no contiguous {days}-day {partition} "
         f"window exists (available dates: {available}). Pass --last-test-date explicitly."
     )
 
 
 def _resolve_automatic_offline_context(
-    *, root_definition: dict[str, Any], encode_definition: dict[str, Any], backtest_days: int
+    *, root_definition: Mapping[str, Any], encode_definition: Mapping[str, Any], backtest_days: int
 ) -> dict[str, Any]:
-    data_base_uri = _test_data_s3_base_uri_from_algorithm_definition(
-        root_definition
-    ) or _test_data_s3_base_uri_from_algorithm_definition(encode_definition)
+    source_definition = root_definition
+    data_base_uri = _test_data_s3_base_uri_from_algorithm_definition(source_definition)
+    if not data_base_uri:
+        source_definition = encode_definition
+        data_base_uri = _test_data_s3_base_uri_from_algorithm_definition(source_definition)
     if not data_base_uri:
         raise ValueError(
             "Cannot determine --last-test-date because the control algorithm does not define an S3 test-data source. "
@@ -2554,13 +2577,14 @@ def _resolve_automatic_offline_context(
         last_test_date=_discover_latest_contiguous_test_data_date(
             data_base_uri=data_base_uri,
             days=backtest_days,
+            partition=_test_data_partition_format(source_definition),
         ),
         backtest_days=backtest_days,
     )
 
 
 def _dated_test_data_s3_uri_from_algorithm_definition(
-    algorithm_definition: dict[str, Any],
+    algorithm_definition: Mapping[str, Any],
     *,
     last_test_date: str,
 ) -> str | None:
@@ -2572,16 +2596,17 @@ def _dated_test_data_s3_uri_from_algorithm_definition(
         return None
 
     normalized = base_uri.rstrip("/")
-    if re.search(r"/dt=\d{4}-\d{2}-\d{2}$", normalized):
+    partition = _test_data_partition_format(algorithm_definition)
+    if _test_data_partition_date(normalized, partition) is not None:
         return normalized + "/"
-    return _s3_uri_join(normalized, f"dt={last_test_date}") + "/"
+    return _s3_uri_join(normalized, date.fromisoformat(last_test_date).strftime(partition)) + "/"
 
 
 def _infer_encode_algorithm_name(
     *,
     control_artifact: _BuiltRefArtifact,
-    root_definition: dict[str, Any],
-    definition_cache: dict[tuple[str, str], dict[str, Any]],
+    root_definition: Mapping[str, Any],
+    definition_cache: dict[tuple[str, str], AlgorithmDefinition],
 ) -> str:
     root_algorithm_name = str(root_definition.get("algorithm_name") or control_artifact.artifact_name)
     dependency_names = _algorithm_dependency_names(root_definition)
@@ -2631,17 +2656,8 @@ def _validate_built_artifact_version_uniqueness(
     return collisions
 
 
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as source:
-        for chunk in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def _validate_distinct_built_artifacts(artifacts: list[_BuiltRefArtifact]) -> None:
     seen_commits: dict[str, _BuiltRefArtifact] = {}
-    seen_digests: dict[str, _BuiltRefArtifact] = {}
     for artifact in artifacts:
         matching_commit = seen_commits.get(artifact.git_commit)
         if matching_commit is not None:
@@ -2651,21 +2667,13 @@ def _validate_distinct_built_artifacts(artifacts: list[_BuiltRefArtifact]) -> No
             )
         seen_commits[artifact.git_commit] = artifact
 
-        jar_digest = _sha256_file(artifact.jar_path)
-        matching_artifact = seen_digests.get(jar_digest)
-        if matching_artifact is not None:
-            raise ValueError(
-                "QA control and treatment must contain different artifacts: "
-                f"{matching_artifact.git_ref!r} and {artifact.git_ref!r} have JAR SHA-256 {jar_digest}."
-            )
-        seen_digests[jar_digest] = artifact
-
 
 def _derive_qa_run_execution_context(
     *,
     run_dir: Path,
     scenario: dict[str, Any],
     artifact_cache: dict[str, _BuiltRefArtifact],
+    requested_stages: list[str],
 ) -> bool:
     execution_context = dict(scenario.get("execution_context") or {})
     initial_execution_context = dict(execution_context)
@@ -2703,7 +2711,7 @@ def _derive_qa_run_execution_context(
     if version_collisions:
         updates["backtest_output_mode"] = "isolated_ref_outputs"
 
-    definition_cache: dict[tuple[str, str], dict[str, Any]] = {}
+    definition_cache: dict[tuple[str, str], AlgorithmDefinition] = {}
     root_definition = _read_algorithm_definition_from_artifact(
         artifact=control_artifact,
         algorithm_name=control_artifact.artifact_name,
@@ -2714,8 +2722,32 @@ def _derive_qa_run_execution_context(
     if not execution_context.get("algorithm_name"):
         updates["algorithm_name"] = root_algorithm_name
 
+    required_fields = {key for stage in requested_stages for key in _STAGE_REQUIREMENTS[stage]}
+    performance_source_paths = _normalize_performance_source_paths(scenario.get("performance_source_paths"))
+    if performance_source_paths:
+        required_fields.discard("performance_source_path")
+    missing_sources = sorted(
+        key for key in required_fields if key.endswith("_source_path") and not execution_context.get(key)
+    )
+    needs_backtest = bool(set(requested_stages).intersection(_BASE_QA_RUN_STAGE_SEQUENCE))
+    needs_production_parameters = scenario.get("control_resolution") is not None and (
+        needs_backtest
+        or (
+            bool(set(requested_stages).intersection(_PARAMETER_REQUIRED_STAGES))
+            and not _has_stage_parameter_sources(scenario)
+        )
+    )
+    needs_date = needs_backtest or bool(missing_sources) or needs_production_parameters
+    needs_data_discovery = bool(missing_sources) or (
+        needs_date and not scenario["offline_context"].get("last_test_date")
+    )
+    needs_encode_definition = "encode_algorithm_name" in required_fields or (
+        needs_data_discovery and not _test_data_s3_base_uri_from_algorithm_definition(root_definition)
+    )
     encode_algorithm_name = execution_context.get("encode_algorithm_name")
-    if not encode_algorithm_name:
+    if needs_encode_definition and scenario.get("encode_algorithm_names"):
+        encode_algorithm_name = _encode_algorithm_name_for_ref(scenario=scenario, git_ref=control_ref, role="control")
+    if needs_encode_definition and not encode_algorithm_name:
         encode_algorithm_name = _infer_encode_algorithm_name(
             control_artifact=control_artifact,
             root_definition=root_definition,
@@ -2724,7 +2756,7 @@ def _derive_qa_run_execution_context(
         updates["encode_algorithm_name"] = encode_algorithm_name
 
     encode_definition = root_definition
-    if encode_algorithm_name and encode_algorithm_name != root_algorithm_name:
+    if needs_encode_definition and encode_algorithm_name and encode_algorithm_name != root_algorithm_name:
         encode_definition = _read_algorithm_definition_from_artifact(
             artifact=control_artifact,
             algorithm_name=encode_algorithm_name,
@@ -2732,14 +2764,14 @@ def _derive_qa_run_execution_context(
         )
 
     offline_context = dict(scenario["offline_context"])
-    if not offline_context.get("last_test_date"):
+    if needs_date and not offline_context.get("last_test_date"):
         scenario["offline_context"] = _resolve_automatic_offline_context(
             root_definition=root_definition,
             encode_definition=encode_definition,
             backtest_days=int(offline_context["backtest_days"]),
         )
         offline_context_changed = True
-    if scenario.get("control_resolution") is not None and scenario.get("prod_default_parameters_by_date") is None:
+    if needs_production_parameters and scenario.get("prod_default_parameters_by_date") is None:
         (
             scenario["offline_context"],
             scenario["prod_default_parameters_by_date"],
@@ -2748,21 +2780,16 @@ def _derive_qa_run_execution_context(
             control_resolution=dict(scenario["control_resolution"]),
         )
         offline_context_changed = True
-    last_test_date = str(scenario["offline_context"]["last_test_date"])
-
-    if not execution_context.get("predict_source_path"):
-        updates["predict_source_path"] = _dated_test_data_s3_uri_from_algorithm_definition(
-            root_definition, last_test_date=last_test_date
-        ) or _dated_test_data_s3_uri_from_algorithm_definition(encode_definition, last_test_date=last_test_date)
-    performance_source_paths = _normalize_performance_source_paths(scenario.get("performance_source_paths"))
-    if not performance_source_paths and not execution_context.get("performance_source_path"):
-        updates["performance_source_path"] = _dated_test_data_s3_uri_from_algorithm_definition(
-            root_definition, last_test_date=last_test_date
-        ) or _dated_test_data_s3_uri_from_algorithm_definition(encode_definition, last_test_date=last_test_date)
-    if not execution_context.get("encode_source_path"):
-        updates["encode_source_path"] = _dated_test_data_s3_uri_from_algorithm_definition(
-            encode_definition, last_test_date=last_test_date
-        ) or _dated_test_data_s3_uri_from_algorithm_definition(root_definition, last_test_date=last_test_date)
+    for source_key in missing_sources:
+        last_test_date = str(scenario["offline_context"]["last_test_date"])
+        first, second = (
+            (encode_definition, root_definition)
+            if source_key == "encode_source_path"
+            else (root_definition, encode_definition)
+        )
+        updates[source_key] = _dated_test_data_s3_uri_from_algorithm_definition(
+            first, last_test_date=last_test_date
+        ) or _dated_test_data_s3_uri_from_algorithm_definition(second, last_test_date=last_test_date)
 
     merged_execution_context = _merge_execution_context(execution_context, updates)
     if performance_source_paths:
@@ -2770,46 +2797,23 @@ def _derive_qa_run_execution_context(
     changed = merged_execution_context != initial_execution_context
     scenario["execution_context"] = merged_execution_context
 
-    if not scenario["execution_context"].get("source_path"):
-        source_options = [
-            scenario["execution_context"].get("predict_source_path"),
-            scenario["execution_context"].get("encode_source_path"),
-        ]
-        if not performance_source_paths:
-            source_options.append(scenario["execution_context"].get("performance_source_path"))
-        resolved_sources = [source for source in source_options if source]
-        if resolved_sources and len(set(resolved_sources)) == 1:
-            scenario["execution_context"]["source_path"] = resolved_sources[0]
-            changed = True
-
     refs_changed = False
-    if scenario["refs"]["control"].get("resolved_git_ref") != control_artifact.resolved_git_ref:
-        scenario["refs"]["control"]["resolved_git_ref"] = control_artifact.resolved_git_ref
-        refs_changed = True
-    if scenario["refs"]["control"].get("resolved_algorithm_version") != control_artifact.artifact_version:
-        scenario["refs"]["control"]["resolved_algorithm_version"] = control_artifact.artifact_version
-        refs_changed = True
-    if scenario["refs"]["control"].get("resolved_git_commit") != control_artifact.git_commit:
-        scenario["refs"]["control"]["resolved_git_commit"] = control_artifact.git_commit
-        refs_changed = True
-    control_jar_sha256 = _sha256_file(control_artifact.jar_path)
-    if scenario["refs"]["control"].get("jar_sha256") != control_jar_sha256:
-        scenario["refs"]["control"]["jar_sha256"] = control_jar_sha256
-        refs_changed = True
-    for treatment_payload, treatment_artifact in zip(scenario["refs"]["treatments"], treatment_artifacts):
-        if treatment_payload.get("resolved_git_ref") != treatment_artifact.resolved_git_ref:
-            treatment_payload["resolved_git_ref"] = treatment_artifact.resolved_git_ref
-            refs_changed = True
-        if treatment_payload.get("resolved_algorithm_version") != treatment_artifact.artifact_version:
-            treatment_payload["resolved_algorithm_version"] = treatment_artifact.artifact_version
-            refs_changed = True
-        if treatment_payload.get("resolved_git_commit") != treatment_artifact.git_commit:
-            treatment_payload["resolved_git_commit"] = treatment_artifact.git_commit
-            refs_changed = True
-        treatment_jar_sha256 = _sha256_file(treatment_artifact.jar_path)
-        if treatment_payload.get("jar_sha256") != treatment_jar_sha256:
-            treatment_payload["jar_sha256"] = treatment_jar_sha256
-            refs_changed = True
+    for ref_payload, artifact in zip(
+        [scenario["refs"]["control"], *scenario["refs"]["treatments"]],
+        [control_artifact, *treatment_artifacts],
+    ):
+        resolved_identity = {
+            "resolved_git_ref": artifact.resolved_git_ref,
+            "resolved_algorithm_version": artifact.artifact_version,
+            "resolved_git_commit": artifact.git_commit,
+        }
+        for key, value in resolved_identity.items():
+            if key in ref_payload:
+                if ref_payload[key] != value:
+                    raise ValueError(f"Resolved artifact for {artifact.git_ref!r} changed {key}. Start a new QA run.")
+            else:
+                ref_payload[key] = value
+                refs_changed = True
 
     return changed or refs_changed or offline_context_changed
 
@@ -2878,9 +2882,8 @@ def _derive_shared_parameter_source(
 def _localize_optional_content(source: str | None, *, cache_dir: Path) -> str | None:
     if not source:
         return None
-    local_path = _retry_after_refreshing_expired_aws_credentials(
-        reason=f"localizing QA run content {source}",
-        operation=lambda: as_locally_available_content(source, str(cache_dir)),
+    local_path = _retry_transient_aws_errors(
+        lambda: as_locally_available_content(source, str(cache_dir)),
     )
     if not local_path:
         raise FileNotFoundError(f"Could not resolve content locally from: {source}")
@@ -3019,9 +3022,8 @@ def _localize_sampled_input_content(source: str | None, *, cache_dir: Path, samp
         return None
     if not _is_s3_uri(source):
         return _localize_optional_content(source, cache_dir=cache_dir)
-    local_path = _retry_after_refreshing_expired_aws_credentials(
-        reason=f"sampling QA run parity input {source}",
-        operation=lambda: _sample_s3_jsonl_source(source, cache_dir=cache_dir, sample_count=sample_count),
+    local_path = _retry_transient_aws_errors(
+        lambda: _sample_s3_jsonl_source(source, cache_dir=cache_dir, sample_count=sample_count),
     )
     if not local_path:
         raise FileNotFoundError(f"Could not resolve sampled parity input locally from: {source}")
@@ -3320,9 +3322,8 @@ def _resolve_system_performance_s3_output_base(system_performance_options: dict[
 
 def _stage_local_file_to_s3(*, local_path: Path, s3_uri: str, s3_client) -> None:
     bucket, key = _split_s3_uri(s3_uri)
-    _retry_after_refreshing_expired_aws_credentials(
-        reason=f"uploading {local_path} to {s3_uri}",
-        operation=lambda: s3_client.upload_file(Filename=str(local_path), Bucket=bucket, Key=key),
+    _retry_transient_aws_errors(
+        lambda: s3_client.upload_file(Filename=str(local_path), Bucket=bucket, Key=key),
     )
 
 
@@ -3333,9 +3334,8 @@ def _remote_s3_object_matches_local_file(*, local_path: Path, s3_uri: str, s3_cl
 
     bucket, key = _split_s3_uri(s3_uri)
     try:
-        response = _retry_after_refreshing_expired_aws_credentials(
-            reason=f"checking staged object {s3_uri}",
-            operation=lambda: head_object(Bucket=bucket, Key=key),
+        response = _retry_transient_aws_errors(
+            lambda: head_object(Bucket=bucket, Key=key),
         )
     except ClientError as exc:
         if _client_error_code(exc) in {"404", "NoSuchKey", "NotFound"}:
@@ -3356,9 +3356,8 @@ def _remote_s3_object_matches_local_file(*, local_path: Path, s3_uri: str, s3_cl
 def _download_s3_uri_to_path(*, s3_uri: str, dest_path: Path, s3_client) -> Path:
     bucket, key = _split_s3_uri(s3_uri)
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-    _retry_after_refreshing_expired_aws_credentials(
-        reason=f"downloading {s3_uri} to {dest_path}",
-        operation=lambda: s3_client.download_file(Bucket=bucket, Key=key, Filename=str(dest_path)),
+    _retry_transient_aws_errors(
+        lambda: s3_client.download_file(Bucket=bucket, Key=key, Filename=str(dest_path)),
     )
     return dest_path
 
@@ -3402,21 +3401,14 @@ def _wait_for_sagemaker_training_job(
     training_job_name: str,
     sagemaker_client,
     poll_seconds: int,
-    refresh_sagemaker_client: Callable[[], Any] | None = None,
 ) -> dict[str, Any]:
-    client = sagemaker_client
     transient_attempt = 0
     while True:
         try:
-            description = client.describe_training_job(TrainingJobName=training_job_name)
+            description = sagemaker_client.describe_training_job(TrainingJobName=training_job_name)
             transient_attempt = 0
         except ClientError as exc:
             error_code = exc.response.get("Error", {}).get("Code")
-            if _is_expired_aws_credentials_error(exc):
-                _refresh_aws_credentials(reason=f"polling SageMaker training job {training_job_name}")
-                if refresh_sagemaker_client is not None:
-                    client = refresh_sagemaker_client()
-                continue
             if error_code in {"ResourceNotFound", "ValidationException"}:
                 time.sleep(2)
                 continue
@@ -3480,6 +3472,7 @@ def _ensure_remote_parameter_source(
 
 def _run_remote_system_performance_job(
     *,
+    scenario: dict[str, Any],
     git_ref: str,
     artifact: _BuiltRefArtifact,
     algorithm_name: str,
@@ -3487,6 +3480,7 @@ def _run_remote_system_performance_job(
     parameter_s3_uri: str,
     stage_dir: Path,
     system_performance_options: dict[str, Any],
+    execution_override_path: Path,
 ) -> dict[str, Any]:
     options = _SystemPerformanceOptions.from_mapping(system_performance_options)
     if not options.sagemaker_job_prefix:
@@ -3504,14 +3498,17 @@ def _run_remote_system_performance_job(
         "--sagemaker",
         "--sagemaker-job-prefix",
         options.sagemaker_job_prefix,
-        "--algorithm-jar",
-        str(artifact.jar_path),
-        "--algorithm-name",
-        algorithm_name,
+        *_qa_algorithm_source_args(
+            scenario=scenario,
+            artifact=artifact,
+            algorithm_name=algorithm_name,
+            parameter_source=parameter_s3_uri,
+            output_dir=stage_dir,
+            execution_override_path=execution_override_path,
+            remote=True,
+        ),
         "--source-s3-uri",
         source_s3_uri,
-        "--parameter-s3-uri",
-        parameter_s3_uri,
     ]
     hv_args.extend(options.to_hv_performance_test_args(include_remote_options=True, include_samples=True))
 
@@ -3552,9 +3549,6 @@ def _run_remote_system_performance_job(
         training_job_name=training_job_name,
         sagemaker_client=sagemaker_client,
         poll_seconds=options.poll_seconds,
-        refresh_sagemaker_client=lambda: _qa_run_boto_session(assume_role_arn=options.assume_role_arn).client(
-            "sagemaker"
-        ),
     )
     s3_client = _qa_run_boto_session(assume_role_arn=options.assume_role_arn).client("s3")
     hyperparameters = description.get("HyperParameters") or {}
@@ -3998,11 +3992,14 @@ def _materialize_existing_backtest_results(
             raise ValueError(f"Saved backtest result '{result_source}' is missing algorithm_id.")
         if not test_data_time:
             raise ValueError(f"Saved backtest result '{result_source}' is missing test_data_time.")
-        date.fromisoformat(test_data_time)
-        if test_data_time in seen_dates:
+        test_time = result_test_time(test_data_time)
+        test_date = test_time.date().isoformat()
+        if test_time != _offline_cutoff_for_date(offline_context, test_date):
+            raise ValueError(f"Saved result does not match the requested QA cutoff: {test_data_time}")
+        if test_date in seen_dates:
             raise ValueError(f"Duplicate saved {role} backtest result date '{test_data_time}' for reuse.")
-        seen_dates.add(test_data_time)
-        destination = meta_dir / algorithm_id / f"last_test_date_{test_data_time}" / "result.json"
+        seen_dates.add(test_date)
+        destination = meta_dir / algorithm_id / result_run_directory(test_data_time) / "result.json"
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(local_result_path, destination)
         materialized.append(
@@ -4063,9 +4060,7 @@ def _materialize_remote_backtest_result(
         raise ValueError(f"Remote backtest result {s3_uri_result_file} is missing algorithm_id.")
     if not test_data_time:
         raise ValueError(f"Remote backtest result {s3_uri_result_file} is missing test_data_time.")
-    date.fromisoformat(test_data_time)
-
-    destination = output_base_dir / "meta" / algorithm_id / f"last_test_date_{test_data_time}" / "result.json"
+    destination = output_base_dir / "meta" / algorithm_id / result_run_directory(test_data_time) / "result.json"
     destination.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(download_path, destination)
     return {
@@ -4111,9 +4106,6 @@ def _wait_for_remote_backtest_submission(
             training_job_name=training_job_name,
             sagemaker_client=sagemaker_client,
             poll_seconds=options.poll_seconds,
-            refresh_sagemaker_client=lambda: _qa_run_boto_session(assume_role_arn=options.assume_role_arn).client(
-                "sagemaker"
-            ),
         )
         status = description.get("TrainingJobStatus")
         if status != "Completed":
@@ -4191,16 +4183,16 @@ def _missing_execution_context(stage: str, scenario: dict[str, Any]) -> list[str
 def _missing_context_message(stage: str, missing_keys: list[str]) -> str:
     field_help = {
         "algo_repo_url": "algorithm repo (--repo, --control-repo/--treatment-repo, or qa.run.execution.algo_repo_url)",
-        "algorithm_name": "predict/performance algorithm name (usually derived from the control artifact)",
-        "encode_algorithm_name": "encode algorithm name (usually derived from the control artifact dependency graph)",
+        "algorithm_name": "predict/performance algorithm name (qa.run.execution.algorithm_name)",
+        "encode_algorithm_name": "encode algorithm name (--encode-algorithm-name)",
         "source_path": "generic source path",
-        "predict_source_path": "predict source path (usually derived from test_data_spec)",
-        "performance_source_path": "system-performance source path (usually derived from test_data_spec)",
+        "predict_source_path": "predict source path (--source-path or qa.run.execution.predict_source_path)",
+        "performance_source_path": "system-performance source path (--performance-source-path or --source-path)",
         "performance_source_paths": "per-ref system-performance source paths",
         "encode_algorithm_names": "per-ref encode algorithm names",
-        "encode_source_path": "encode source path (usually derived from test_data_spec)",
-        "data_base_dir": "data base dir (--data-base-dir or directories.data_base_dir)",
-        "scratch_dir": "scratch dir (--scratch-dir or directories.scratch_dir)",
+        "encode_source_path": "encode source path (--source-path or qa.run.execution.encode_source_path)",
+        "data_base_dir": "data base dir (qa.run.execution.data_base_dir or directories.data_base_dir)",
+        "scratch_dir": "scratch dir (qa.run.execution.scratch_dir or directories.scratch_dir)",
         "parameter_source": "fixed-parameter QA setup",
     }
     rendered = ", ".join(field_help.get(key, key) for key in missing_keys)
@@ -4243,20 +4235,6 @@ def _append_decision_event(paths: dict[str, Path], payload: dict[str, Any]) -> N
     _append_jsonl(paths["decisions"], payload)
 
 
-def _plan_sha256(scenario: dict[str, Any]) -> str:
-    return hashlib.sha256(json.dumps(scenario, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
-
-
-def _validate_frozen_plan(scenario: dict[str, Any], status: dict[str, Any]) -> None:
-    recorded_sha256 = str(status["plan_sha256"])
-    actual_sha256 = _plan_sha256(scenario)
-    if actual_sha256 != recorded_sha256:
-        raise ValueError(
-            f"QA run plan was modified after start: recorded SHA-256 {recorded_sha256}, "
-            f"current SHA-256 {actual_sha256}. Start a new QA run."
-        )
-
-
 def _stage_status_from_judgment(stage_judgment: str) -> str:
     if stage_judgment == "pass":
         return "passed"
@@ -4274,13 +4252,11 @@ def _persist_qa_run_state(
     paths = _scenario_paths(run_dir)
     _write_json(paths["scenario"], scenario)
     _write_json(paths["status"], status)
-    plan_sha256 = _plan_sha256(scenario)
     _write_json(
         paths["evidence"],
         {
             "schema_version": 1,
             "run_id": scenario["run_id"],
-            "plan_sha256": plan_sha256,
             "criteria": scenario["criteria"],
             "refs": scenario["refs"],
             "offline_context": scenario["offline_context"],
@@ -4377,6 +4353,7 @@ def _prepare_qa_run_execution(
             run_dir=run_dir,
             scenario=scenario,
             artifact_cache=artifact_cache,
+            requested_stages=stages_to_execute,
         )
     except Exception as exc:
         message = f"Stage '{first_stage}' failed while deriving execution context: {exc}"
@@ -4397,7 +4374,7 @@ def _prepare_qa_run_execution(
         )
         return artifact_cache
 
-    needs_parameter_source = any(stage in _PARAMETER_REQUIRED_STAGES for stage in scenario["stage_sequence"])
+    needs_parameter_source = any(stage in _PARAMETER_REQUIRED_STAGES for stage in stages_to_execute)
     try:
         derived_parameter_source = (
             _derive_shared_parameter_source(run_dir=run_dir, scenario=scenario, artifact_cache=artifact_cache)
@@ -4433,6 +4410,7 @@ def _prepare_qa_run_execution(
                 "event": "execution_context_derived",
                 "stage": first_stage,
                 "execution_context": scenario.get("execution_context"),
+                "offline_context": scenario["offline_context"],
                 "parameter_source_resolution": scenario.get("parameter_source_resolution"),
                 "refs": scenario.get("refs"),
             },
@@ -4479,13 +4457,64 @@ def _ensure_ref_artifact(
     return cache[cache_key]
 
 
+def _qa_algorithm_source_args(
+    *,
+    scenario: dict[str, Any],
+    artifact: _BuiltRefArtifact,
+    algorithm_name: str,
+    parameter_source: str | None,
+    output_dir: Path,
+    execution_override_path: Path | None = None,
+    remote: bool = False,
+) -> list[str]:
+    composition = scenario.get("composition")
+    if composition is None:
+        args = ["--algorithm-jar", str(artifact.jar_path), "--algorithm-name", algorithm_name]
+        if parameter_source:
+            args.extend(["--parameter-s3-uri" if remote else "--parameter-path", parameter_source])
+        if execution_override_path is not None:
+            args.extend(["--algorithm-override", str(execution_override_path)])
+    else:
+        # Change only the compared root; every arm uses the same frozen shared bindings.
+        composition = copy.deepcopy(composition)
+        definition = read_algorithm_definition_from_jar(
+            algorithm_name=algorithm_name, algorithm_jar_path=artifact.jar_path
+        )
+        if execution_override_path is not None:
+            definition = apply_algorithm_definition_override(
+                definition, _read_json(execution_override_path), offline=True
+            )
+        root = f"{algorithm_name}@{definition['algorithm_version']}"
+        selected = {"jar_uri": artifact.jar_path.resolve().as_uri()}
+        if parameter_source:
+            selected["parameter"] = {"uri": parameter_source if remote else Path(parameter_source).resolve().as_uri()}
+        del composition["algorithms"][composition["root"]]
+        composition["root"] = root
+        composition["algorithms"][root] = selected
+        composition["root_definition"] = definition
+        path = output_dir / "composition.json"
+        _write_json(path, composition)
+        args = ["--composition", str(path)]
+    for jar in scenario.get("domain_model_jars", []):
+        args.extend(["--domain-model-jar", jar])
+    return args
+
+
+def _validate_composition_stages(composition: dict[str, Any] | None, stages: list[str]) -> None:
+    if composition is not None and any(stage not in _PARAMETER_REQUIRED_STAGES for stage in stages):
+        raise ValueError(
+            "--composition supports fixed-parameter audit, encode, predict and system-performance stages. "
+            "Select --stage or --until within those stages; training backtests resolve their own dependencies."
+        )
+
+
 def _run_hv(
     *,
     args: list[str],
     log_path: Path,
     cwd: Path | None = None,
 ) -> dict[str, Any]:
-    cmd = [sys.executable, str(_hv_bin_path("hv")), *args]
+    cmd = [sys.executable, "-m", "hotvect.cli.main", *hv_config.config_cli_args(), *args]
     try:
         return _run_logged_command(cmd, log_path=log_path, cwd=cwd, env=_command_env())
     except subprocess.CalledProcessError as exc:
@@ -4669,6 +4698,19 @@ def _compare_backtest_outputs(
             to_date=end_date,
         )
     )
+    expected_cutoffs = {
+        _offline_cutoff_for_date(offline_context, day) for day in _offline_context_dates(offline_context)
+    }
+    control_all_records = [
+        record
+        for record in control_all_records
+        if result_test_time(record.get("test_data_time") or record["test_date"].isoformat()) in expected_cutoffs
+    ]
+    treatment_all_records = [
+        record
+        for record in treatment_all_records
+        if result_test_time(record.get("test_data_time") or record["test_date"].isoformat()) in expected_cutoffs
+    ]
     if not control_all_records:
         raise ValueError(f"No control backtest result records found under {control_meta_dir}")
     if not treatment_all_records:
@@ -4725,6 +4767,7 @@ def _compare_backtest_outputs(
         "control_algorithm_ids": control_ids,
         "treatment_algorithm_ids": treatment_ids,
         "dates_used": [day.isoformat() for day in expected_dates],
+        "training_cutoff_times": [cutoff.isoformat() for cutoff in sorted(expected_cutoffs)],
         "quality_metrics": quality_metrics,
         "quality_statistical_basis": {
             "pairing_unit": "test_date",
@@ -5026,9 +5069,13 @@ def _execute_audit_parity_stage(
     control_ref = scenario["refs"]["control"]["git_ref"]
     control_algorithm_name = _encode_algorithm_name_for_ref(scenario=scenario, git_ref=control_ref, role="control")
     control_artifact = _ensure_ref_artifact(
-        cache=artifact_cache, run_dir=run_dir, scenario=scenario, git_ref=control_ref, role="control"
+        cache=artifact_cache,
+        run_dir=run_dir,
+        scenario=scenario,
+        git_ref=control_ref,
+        role="control",
     )
-    definition_cache: dict[tuple[str, str], dict[str, Any]] = {}
+    definition_cache: dict[tuple[str, str], AlgorithmDefinition] = {}
     control_definition = _read_algorithm_definition_from_artifact(
         artifact=control_artifact,
         algorithm_name=control_algorithm_name,
@@ -5069,12 +5116,13 @@ def _execute_audit_parity_stage(
         _run_hv(
             args=[
                 "audit",
-                "--algorithm-jar",
-                str(control_artifact.jar_path),
-                "--algorithm-name",
-                control_algorithm_name,
-                "--parameter-path",
-                parameter_path,
+                *_qa_algorithm_source_args(
+                    scenario=scenario,
+                    artifact=control_artifact,
+                    algorithm_name=control_algorithm_name,
+                    parameter_source=parameter_path,
+                    output_dir=control_dir,
+                ),
                 "--source-path",
                 source_path,
                 "--dest-path",
@@ -5096,7 +5144,11 @@ def _execute_audit_parity_stage(
         git_ref = treatment["git_ref"]
         treatment_algorithm_name = _encode_algorithm_name_for_ref(scenario=scenario, git_ref=git_ref, role="treatment")
         treatment_artifact = _ensure_ref_artifact(
-            cache=artifact_cache, run_dir=run_dir, scenario=scenario, git_ref=git_ref, role="treatment"
+            cache=artifact_cache,
+            run_dir=run_dir,
+            scenario=scenario,
+            git_ref=git_ref,
+            role="treatment",
         )
         treatment_root_algorithm_name = treatment_artifact.artifact_name
         treatment_dir = stage_dir / _safe_ref_slug(git_ref)
@@ -5118,12 +5170,13 @@ def _execute_audit_parity_stage(
             _run_hv(
                 args=[
                     "audit",
-                    "--algorithm-jar",
-                    str(treatment_artifact.jar_path),
-                    "--algorithm-name",
-                    treatment_algorithm_name,
-                    "--parameter-path",
-                    parameter_path,
+                    *_qa_algorithm_source_args(
+                        scenario=scenario,
+                        artifact=treatment_artifact,
+                        algorithm_name=treatment_algorithm_name,
+                        parameter_source=parameter_path,
+                        output_dir=treatment_dir,
+                    ),
                     "--source-path",
                     source_path,
                     "--dest-path",
@@ -5153,7 +5206,10 @@ def _execute_audit_parity_stage(
             comparison_dir = stage_dir / "comparison" / _safe_ref_slug(git_ref)
             comparison = _compare_audit_jsonl_artifacts(control_audit_path, treatment_audit_path, comparison_dir)
             comparison_path = comparison_dir / "comparison.json"
-            comparison_path.write_text(json.dumps(comparison, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            comparison_path.write_text(
+                json.dumps(comparison, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
             treatment_payload["status"]["output_equivalent"] = bool(comparison.get("identical"))
             treatment_payload["metrics"] = {
                 "processed_lines": comparison.get("processed_lines"),
@@ -5222,9 +5278,13 @@ def _execute_encode_parity_stage(
     control_ref = scenario["refs"]["control"]["git_ref"]
     control_algorithm_name = _encode_algorithm_name_for_ref(scenario=scenario, git_ref=control_ref, role="control")
     control_artifact = _ensure_ref_artifact(
-        cache=artifact_cache, run_dir=run_dir, scenario=scenario, git_ref=control_ref, role="control"
+        cache=artifact_cache,
+        run_dir=run_dir,
+        scenario=scenario,
+        git_ref=control_ref,
+        role="control",
     )
-    definition_cache: dict[tuple[str, str], dict[str, Any]] = {}
+    definition_cache: dict[tuple[str, str], AlgorithmDefinition] = {}
     control_definition = _read_algorithm_definition_from_artifact(
         artifact=control_artifact,
         algorithm_name=control_algorithm_name,
@@ -5256,10 +5316,13 @@ def _execute_encode_parity_stage(
     control_schema_path = control_dir / "encoded-schema-description.json"
     control_args = [
         "encode",
-        "--algorithm-jar",
-        str(control_artifact.jar_path),
-        "--algorithm-name",
-        control_algorithm_name,
+        *_qa_algorithm_source_args(
+            scenario=scenario,
+            artifact=control_artifact,
+            algorithm_name=control_algorithm_name,
+            parameter_source=parameter_path,
+            output_dir=control_dir,
+        ),
         "--source-path",
         source_path,
         "--dest-path",
@@ -5272,8 +5335,6 @@ def _execute_encode_parity_stage(
         str(_PARITY_STAGE_SAMPLES),
         f"--{control_output_ordering}",
     ]
-    if parameter_path:
-        control_args.extend(["--parameter-path", parameter_path])
     control_payload: dict[str, Any] = {
         "git_ref": control_ref,
         "algorithm_name": control_artifact.artifact_name,
@@ -5301,7 +5362,11 @@ def _execute_encode_parity_stage(
         git_ref = treatment["git_ref"]
         treatment_algorithm_name = _encode_algorithm_name_for_ref(scenario=scenario, git_ref=git_ref, role="treatment")
         treatment_artifact = _ensure_ref_artifact(
-            cache=artifact_cache, run_dir=run_dir, scenario=scenario, git_ref=git_ref, role="treatment"
+            cache=artifact_cache,
+            run_dir=run_dir,
+            scenario=scenario,
+            git_ref=git_ref,
+            role="treatment",
         )
         treatment_definition = _read_algorithm_definition_from_artifact(
             artifact=treatment_artifact,
@@ -5315,10 +5380,13 @@ def _execute_encode_parity_stage(
         treatment_schema_path = treatment_dir / "encoded-schema-description.json"
         treatment_args = [
             "encode",
-            "--algorithm-jar",
-            str(treatment_artifact.jar_path),
-            "--algorithm-name",
-            treatment_algorithm_name,
+            *_qa_algorithm_source_args(
+                scenario=scenario,
+                artifact=treatment_artifact,
+                algorithm_name=treatment_algorithm_name,
+                parameter_source=parameter_path,
+                output_dir=treatment_dir,
+            ),
             "--source-path",
             source_path,
             "--dest-path",
@@ -5331,8 +5399,6 @@ def _execute_encode_parity_stage(
             str(_PARITY_STAGE_SAMPLES),
             f"--{treatment_output_ordering}",
         ]
-        if parameter_path:
-            treatment_args.extend(["--parameter-path", parameter_path])
         treatment_payload: dict[str, Any] = {
             "git_ref": git_ref,
             "algorithm_name": treatment_artifact.artifact_name,
@@ -5411,7 +5477,7 @@ def _execute_encode_parity_stage(
             "sample_count": _PARITY_STAGE_SAMPLES,
             "output_ordering": "explicit_per_ref_algorithm_default",
             "parameter_source": scenario.get("parameter_source"),
-            "parameter_algorithm_version": parameter_inspection.algorithm_version if parameter_inspection else None,
+            "parameter_algorithm_version": (parameter_inspection.algorithm_version if parameter_inspection else None),
         },
         "control": control_payload,
         "treatments": treatments_payload,
@@ -5448,14 +5514,21 @@ def _execute_predict_parity_stage(
     algorithm_name = str(execution_context["algorithm_name"])
     control_ref = scenario["refs"]["control"]["git_ref"]
     control_artifact = _ensure_ref_artifact(
-        cache=artifact_cache, run_dir=run_dir, scenario=scenario, git_ref=control_ref, role="control"
+        cache=artifact_cache,
+        run_dir=run_dir,
+        scenario=scenario,
+        git_ref=control_ref,
+        role="control",
     )
-    definition_cache: dict[tuple[str, str], dict[str, Any]] = {}
+    definition_cache: dict[tuple[str, str], AlgorithmDefinition] = {}
     control_definition = _read_algorithm_definition_from_artifact(
         artifact=control_artifact,
         algorithm_name=algorithm_name,
         cache=definition_cache,
     )
+    execution_override = _comparison_execution_override(control_definition, ("predict",))
+    execution_override_path = stage_dir / "execution-override.json"
+    execution_override_path.write_text(json.dumps(execution_override, indent=2) + "\n", encoding="utf-8")
     expected_parameter_version = str(control_definition.get("algorithm_version") or control_artifact.artifact_version)
     parameter_path, parameter_inspection = _resolve_validated_parameter_source(
         run_dir=run_dir,
@@ -5491,12 +5564,14 @@ def _execute_predict_parity_stage(
         _run_hv(
             args=[
                 "predict",
-                "--algorithm-jar",
-                str(control_artifact.jar_path),
-                "--algorithm-name",
-                algorithm_name,
-                "--parameter-path",
-                parameter_path,
+                *_qa_algorithm_source_args(
+                    scenario=scenario,
+                    artifact=control_artifact,
+                    algorithm_name=algorithm_name,
+                    parameter_source=parameter_path,
+                    output_dir=control_dir,
+                    execution_override_path=execution_override_path,
+                ),
                 "--source-path",
                 source_path,
                 "--dest-path",
@@ -5529,7 +5604,11 @@ def _execute_predict_parity_stage(
     for treatment in scenario["refs"]["treatments"]:
         git_ref = treatment["git_ref"]
         treatment_artifact = _ensure_ref_artifact(
-            cache=artifact_cache, run_dir=run_dir, scenario=scenario, git_ref=git_ref, role="treatment"
+            cache=artifact_cache,
+            run_dir=run_dir,
+            scenario=scenario,
+            git_ref=git_ref,
+            role="treatment",
         )
         treatment_algorithm_name = treatment_artifact.artifact_name
         treatment_dir = stage_dir / _safe_ref_slug(git_ref)
@@ -5550,12 +5629,14 @@ def _execute_predict_parity_stage(
             _run_hv(
                 args=[
                     "predict",
-                    "--algorithm-jar",
-                    str(treatment_artifact.jar_path),
-                    "--algorithm-name",
-                    treatment_algorithm_name,
-                    "--parameter-path",
-                    parameter_path,
+                    *_qa_algorithm_source_args(
+                        scenario=scenario,
+                        artifact=treatment_artifact,
+                        algorithm_name=treatment_algorithm_name,
+                        parameter_source=parameter_path,
+                        output_dir=treatment_dir,
+                        execution_override_path=execution_override_path,
+                    ),
                     "--source-path",
                     source_path,
                     "--dest-path",
@@ -5606,7 +5687,8 @@ def _execute_predict_parity_stage(
             }
             comparison_path = treatment_dir / "comparison.json"
             comparison_path.write_text(
-                json.dumps(comparison_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+                json.dumps(comparison_payload, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
             )
             treatment_payload["status"]["output_equivalent"] = comparison_payload.get("status") == "passed"
             treatment_payload["metrics"] = {
@@ -5634,6 +5716,7 @@ def _execute_predict_parity_stage(
             "run_id": scenario["run_id"],
             "source_path": source_path,
             "sample_count": _PARITY_STAGE_SAMPLES,
+            "execution_override": execution_override,
             "parameter_algorithm_version": parameter_inspection.algorithm_version,
         },
         "control": control_payload,
@@ -5672,9 +5755,13 @@ def _execute_system_performance_stage(
     options = _SystemPerformanceOptions.from_mapping(system_performance_options)
     algorithm_name = str(execution_context["algorithm_name"])
     control_ref = scenario["refs"]["control"]["git_ref"]
-    definition_cache: dict[tuple[str, str], dict[str, Any]] = {}
+    definition_cache: dict[tuple[str, str], AlgorithmDefinition] = {}
     control_artifact = _ensure_ref_artifact(
-        cache=artifact_cache, run_dir=run_dir, scenario=scenario, git_ref=control_ref, role="control"
+        cache=artifact_cache,
+        run_dir=run_dir,
+        scenario=scenario,
+        git_ref=control_ref,
+        role="control",
     )
     control_definition = _read_algorithm_definition_from_artifact(
         artifact=control_artifact,
@@ -5683,12 +5770,16 @@ def _execute_system_performance_stage(
     )
     control_performance_spec = _PerformanceTestSpec.from_algorithm_definition(control_definition, git_ref=control_ref)
     treatment_artifacts: dict[str, _BuiltRefArtifact] = {}
-    treatment_definitions: dict[str, dict[str, Any]] = {}
+    treatment_definitions: dict[str, AlgorithmDefinition] = {}
     treatment_performance_specs: dict[str, _PerformanceTestSpec] = {}
     for treatment in scenario["refs"]["treatments"]:
         git_ref = treatment["git_ref"]
         treatment_artifact = _ensure_ref_artifact(
-            cache=artifact_cache, run_dir=run_dir, scenario=scenario, git_ref=git_ref, role="treatment"
+            cache=artifact_cache,
+            run_dir=run_dir,
+            scenario=scenario,
+            git_ref=git_ref,
+            role="treatment",
         )
         treatment_algorithm_name = treatment_artifact.artifact_name
         treatment_definition = _read_algorithm_definition_from_artifact(
@@ -5708,6 +5799,13 @@ def _execute_system_performance_stage(
         configured_options=options,
         specification=control_performance_spec,
     )
+    execution_override = _comparison_execution_override(control_definition, ("performance-test",))
+    execution_override_path = stage_dir / "execution-override.json"
+    execution_override_path.write_text(json.dumps(execution_override, indent=2) + "\n", encoding="utf-8")
+    control_threads = execution_override["hotvect_execution_parameters"]["performance-test"]["max_threads"]
+    if options.max_threads is None and control_threads >= 0:
+        options = _SystemPerformanceOptions.from_mapping({**options.to_dict(), "max_threads": control_threads})
+    system_performance_options = options.to_dict()
     per_ref_source_paths = _normalize_performance_source_paths(scenario.get("performance_source_paths"))
     runner = _resolve_system_performance_runner(
         source_path=_performance_source_for_ref(
@@ -5749,12 +5847,14 @@ def _execute_system_performance_stage(
 
         control_base_args = [
             "performance-test",
-            "--algorithm-jar",
-            str(control_artifact.jar_path),
-            "--algorithm-name",
-            algorithm_name,
-            "--parameter-path",
-            parameter_path,
+            *_qa_algorithm_source_args(
+                scenario=scenario,
+                artifact=control_artifact,
+                algorithm_name=algorithm_name,
+                parameter_source=parameter_path,
+                output_dir=control_dir,
+                execution_override_path=execution_override_path,
+            ),
             "--source-path",
             control_source_path,
             "--samples",
@@ -5793,7 +5893,7 @@ def _execute_system_performance_stage(
             run_id=str(scenario["run_id"]),
             stage_dir=stage_dir,
             system_performance_options=system_performance_options,
-            staging_subdir=_safe_ref_slug(control_ref) if per_ref_parameter_sources else None,
+            staging_subdir=(_safe_ref_slug(control_ref) if per_ref_parameter_sources else None),
         )
         remote_executor = ThreadPoolExecutor(max_workers=trial_count * (1 + len(scenario["refs"]["treatments"])))
         for trial_index in range(1, trial_count + 1):
@@ -5807,6 +5907,7 @@ def _execute_system_performance_stage(
             control_remote_futures.append(
                 remote_executor.submit(
                     _run_remote_system_performance_job,
+                    scenario=scenario,
                     git_ref=control_ref,
                     artifact=control_artifact,
                     algorithm_name=algorithm_name,
@@ -5814,6 +5915,7 @@ def _execute_system_performance_stage(
                     parameter_s3_uri=parameter_s3_uri,
                     stage_dir=trial_dir,
                     system_performance_options=system_performance_options,
+                    execution_override_path=execution_override_path,
                 )
             )
         control_source_path = str(control_source_spec)
@@ -5880,12 +5982,14 @@ def _execute_system_performance_stage(
                 raise ValueError(f"Missing local performance source path for treatment {git_ref}.")
             treatment_base_args = [
                 "performance-test",
-                "--algorithm-jar",
-                str(treatment_artifact.jar_path),
-                "--algorithm-name",
-                treatment_algorithm_name,
-                "--parameter-path",
-                treatment_parameter_path,
+                *_qa_algorithm_source_args(
+                    scenario=scenario,
+                    artifact=treatment_artifact,
+                    algorithm_name=treatment_algorithm_name,
+                    parameter_source=treatment_parameter_path,
+                    output_dir=treatment_dir,
+                    execution_override_path=execution_override_path,
+                ),
                 "--source-path",
                 treatment_source_path,
                 "--samples",
@@ -5927,6 +6031,7 @@ def _execute_system_performance_stage(
                 treatment_remote_futures.append(
                     remote_executor.submit(
                         _run_remote_system_performance_job,
+                        scenario=scenario,
                         git_ref=git_ref,
                         artifact=treatment_artifact,
                         algorithm_name=treatment_algorithm_name,
@@ -5934,6 +6039,7 @@ def _execute_system_performance_stage(
                         parameter_s3_uri=str(treatment_parameter_s3_uri),
                         stage_dir=trial_dir,
                         system_performance_options=system_performance_options,
+                        execution_override_path=execution_override_path,
                     )
                 )
 
@@ -5987,7 +6093,7 @@ def _execute_system_performance_stage(
         throughput_value = metrics.get("mean_throughput", {}).get("treatment_mean")
         memory_value = metrics.get("max_memory_usage", {}).get("treatment_mean")
         artifact_payload = {
-            "metadata_path": str(treatment_perf_files[0]) if treatment_perf_files else None,
+            "metadata_path": (str(treatment_perf_files[0]) if treatment_perf_files else None),
             "metadata_paths": [str(path) for path in treatment_perf_files],
             "comparison_path": str(comparison_path),
         }
@@ -6005,9 +6111,9 @@ def _execute_system_performance_stage(
                     "performance_spec_compatible": True,
                 },
                 "metrics": {
-                    "p99_ms": p99_value,
+                    "p99_ms": None if p99_value is None else p99_value / 1_000_000,
                     "throughput_rps": throughput_value,
-                    "peak_rss_gib": memory_value,
+                    "peak_heap_gib": (None if memory_value is None else memory_value / (1024**3)),
                     "system": metrics,
                 },
                 "parameter_source": _parameter_source_for_ref(scenario=scenario, git_ref=git_ref, role="treatment"),
@@ -6016,7 +6122,6 @@ def _execute_system_performance_stage(
                     treatment_parameter_inspection.algorithm_version if treatment_parameter_inspection else None
                 ),
                 "performance_test_spec": treatment_performance_specs[git_ref].to_dict(),
-                "performance_test_spec_sha256": treatment_performance_specs[git_ref].sha256(),
                 "artifacts": artifact_payload,
             }
         )
@@ -6032,14 +6137,15 @@ def _execute_system_performance_stage(
         "context": {
             "run_id": scenario["run_id"],
             "runner": runner,
+            "execution_override": execution_override,
+            "execution_override_path": str(execution_override_path),
             "source_path": None if per_ref_source_paths else control_source_path,
             "performance_source_paths": per_ref_source_paths,
             "sample_count": sample_count,
             "sample_pool_size": options.sample_pool_size,
             "performance_test_spec": control_performance_spec.to_dict(),
-            "performance_test_spec_sha256": control_performance_spec.sha256(),
             "trial_count": trial_count,
-            "parameter_algorithm_version": parameter_inspection.algorithm_version if parameter_inspection else None,
+            "parameter_algorithm_version": (parameter_inspection.algorithm_version if parameter_inspection else None),
         },
         "control": {
             "git_ref": control_ref,
@@ -6047,11 +6153,10 @@ def _execute_system_performance_stage(
             "algorithm_version": control_artifact.artifact_version,
             "parameter_source": control_parameter_source,
             "performance_source_path": control_source_spec,
-            "parameter_algorithm_version": parameter_inspection.algorithm_version if parameter_inspection else None,
+            "parameter_algorithm_version": (parameter_inspection.algorithm_version if parameter_inspection else None),
             "performance_test_spec": control_performance_spec.to_dict(),
-            "performance_test_spec_sha256": control_performance_spec.sha256(),
             "artifacts": {
-                "metadata_path": str(control_perf_files[0]) if control_perf_files else None,
+                "metadata_path": (str(control_perf_files[0]) if control_perf_files else None),
                 "metadata_paths": [str(path) for path in control_perf_files],
                 **(
                     {
@@ -6189,7 +6294,12 @@ def _write_prod_default_control_backtest_override(
 def _copy_date_matched_control_result(
     *, source_output_base_dir: Path, aggregate_output_base_dir: Path, dt: str
 ) -> Path:
-    candidates = sorted((source_output_base_dir / "meta").rglob(f"last_test_date_{dt}/result.json"))
+    expected_time = result_test_time(dt)
+    candidates = sorted(
+        path
+        for path in (source_output_base_dir / "meta").glob("*/*/result.json")
+        if run_directory_time(path.parent.name) == expected_time
+    )
     if len(candidates) != 1:
         raise ValueError(
             f"Expected exactly one control result for {dt} under {source_output_base_dir}, found {len(candidates)}."
@@ -6198,9 +6308,9 @@ def _copy_date_matched_control_result(
     payload = _read_json(source_result)
     algorithm_id = str(payload.get("algorithm_id") or "").strip()
     test_data_time = str(payload.get("test_data_time") or "").strip()
-    if not algorithm_id or test_data_time != dt:
+    if not algorithm_id or result_test_time(test_data_time) != expected_time:
         raise ValueError(f"Control backtest result for {dt} is malformed: {source_result}")
-    destination = aggregate_output_base_dir / "meta" / algorithm_id / f"last_test_date_{dt}" / "result.json"
+    destination = aggregate_output_base_dir / "meta" / algorithm_id / source_result.parent.name / "result.json"
     destination.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source_result, destination)
     return destination
@@ -6248,11 +6358,19 @@ def _execute_backtest_stage(
         algorithm_overrides_by_arm = {arm: [algorithm_overrides[index]] for index, arm in enumerate(all_arms)}
 
     control_artifact = _ensure_ref_artifact(
-        cache=artifact_cache, run_dir=run_dir, scenario=scenario, git_ref=control_ref, role="control"
+        cache=artifact_cache,
+        run_dir=run_dir,
+        scenario=scenario,
+        git_ref=control_ref,
+        role="control",
     )
     treatment_artifacts_by_ref = {
         git_ref: _ensure_ref_artifact(
-            cache=artifact_cache, run_dir=run_dir, scenario=scenario, git_ref=git_ref, role="treatment"
+            cache=artifact_cache,
+            run_dir=run_dir,
+            scenario=scenario,
+            git_ref=git_ref,
+            role="treatment",
         )
         for git_ref in treatment_refs
     }
@@ -6262,7 +6380,7 @@ def _execute_backtest_stage(
     treatment_performance_specs: dict[str, _PerformanceTestSpec] = {}
     control_algorithm_name = str(execution_context.get("algorithm_name") or control_artifact.artifact_name)
     if performance_spec_validation_required:
-        definition_cache: dict[tuple[str, str], dict[str, Any]] = {}
+        definition_cache: dict[tuple[str, str], AlgorithmDefinition] = {}
         control_definition = _read_algorithm_definition_from_artifact(
             artifact=control_artifact,
             algorithm_name=control_algorithm_name,
@@ -6341,8 +6459,8 @@ def _execute_backtest_stage(
                 str(ref_output_base_dir),
                 "--scratch-dir",
                 str(ref_scratch_dir),
-                "--last-test-time",
-                last_test_date,
+                "--training-cutoff-time",
+                _offline_cutoff_for_date(scenario["offline_context"], last_test_date).isoformat(),
                 "--number-of-runs",
                 str(runs),
             ]
@@ -6372,6 +6490,34 @@ def _execute_backtest_stage(
                         f"Backtest returned unexpected git ref {git_ref!r}; expected {sorted(arms_by_ref)}."
                     )
                 backtest_artifacts_by_arm.setdefault(arms_by_ref[git_ref], []).append(job)
+
+    control_definition = _read_algorithm_definition_from_artifact(
+        artifact=control_artifact, algorithm_name=control_algorithm_name, cache={}
+    )
+    control_override = load_algorithm_definition_override_fragment(
+        control_algorithm_name, next(iter(algorithm_overrides_by_arm.get(control_arm, [])), None)
+    )
+    execution_override = _comparison_execution_override(
+        apply_algorithm_definition_override(control_definition, control_override, offline=True),
+        ("predict", "performance-test"),
+    )
+    override_dir = stage_dir / "execution-overrides"
+    override_dir.mkdir(exist_ok=True)
+    for index, arm in enumerate(all_arms):
+        artifact = control_artifact if arm == control_arm else treatment_artifacts_by_ref[arm[1]]
+        original = load_algorithm_definition_override_fragment(
+            artifact.artifact_name, next(iter(algorithm_overrides_by_arm.get(arm, [])), None)
+        )
+        override_path = override_dir / f"{index}.json"
+        override_path.write_text(
+            json.dumps(
+                merge_algorithm_definition_override_fragments(original, execution_override, offline=True), indent=2
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        algorithm_overrides_by_arm[arm] = [str(override_path)]
+    algorithm_overrides = [algorithm_overrides_by_arm[arm][0] for arm in all_arms]
 
     output_base_dirs_by_arm: dict[tuple[str, str], Path] = {}
     prod_default_parameters = _prod_default_parameters_by_date(scenario)
@@ -6413,7 +6559,7 @@ def _execute_backtest_stage(
             _copy_date_matched_control_result(
                 source_output_base_dir=date_output_base_dir,
                 aggregate_output_base_dir=control_aggregate_output_base_dir,
-                dt=dt,
+                dt=_offline_cutoff_for_date(scenario["offline_context"], dt).isoformat(),
             )
         output_base_dirs_by_arm[control_arm] = control_aggregate_output_base_dir
 
@@ -6539,7 +6685,6 @@ def _execute_backtest_stage(
             **(
                 {
                     "performance_test_spec": treatment_performance_specs[git_ref].to_dict(),
-                    "performance_test_spec_sha256": treatment_performance_specs[git_ref].sha256(),
                 }
                 if performance_spec_validation_required
                 else {}
@@ -6586,13 +6731,11 @@ def _execute_backtest_stage(
             "backtest_output_mode": (
                 "date_matched_prod_parameter_outputs"
                 if prod_default_parameters
-                else "isolated_ref_outputs"
-                if requires_isolated_ref_outputs
-                else "combined_output"
+                else ("isolated_ref_outputs" if requires_isolated_ref_outputs else "combined_output")
             ),
             "algorithm_override_count": len(algorithm_overrides),
             "backtest_runner": "sagemaker" if remote_backtest else "local",
-            "control_parameter_policy": "prod_parameters_by_date" if prod_default_parameters else "backtest_trained",
+            "control_parameter_policy": ("prod_parameters_by_date" if prod_default_parameters else "backtest_trained"),
         },
         "control": {
             "git_ref": control_ref,
@@ -6857,6 +7000,8 @@ def _non_empty_string(value: Any) -> str:
 
 
 _QA_RUN_PARSER_DEFAULTS: dict[str, Any] = {
+    "composition": "",
+    "domain_model_jar": [],
     "resume": "",
     "control": "",
     "prod_default_of_slot_as_control": "",
@@ -6866,6 +7011,7 @@ _QA_RUN_PARSER_DEFAULTS: dict[str, Any] = {
     "control_parameter_source": "",
     "treatment_parameter_sources": [],
     "last_test_date": "",
+    "training_cutoff_time": "",
     "backtest_days": "",
     "evaluation_criteria": "",
     "algo_repo_url": "",
@@ -6971,6 +7117,8 @@ Examples:
       --treatment candidate-ref \\
       --criteria noninferiority \\
       --stage multi_day_backtest
+
+Set HOTVECT_CONFIG=/absolute/path/to/qa-config.json to use task-local settings.
             """,
         )
         _set_qa_run_parser_defaults(parser, resume="")
@@ -7012,6 +7160,21 @@ Examples:
             default="",
             help="Shared fixed parameter archive for parameter-backed QA stages",
         )
+        parser.add_argument("--encode-algorithm-name", default="", help="Algorithm to audit or encode")
+        parser.add_argument(
+            "--composition",
+            default="",
+            help="Fixed-composition JSON supplying identical shared dependencies and slot bindings to every QA arm",
+        )
+        parser.add_argument(
+            "--domain-model-jar",
+            action="append",
+            default=[],
+            help="JAR containing shared domain-model classes (repeatable)",
+        )
+        parser.add_argument(
+            "--source-path", default="", help="Shared input for audit, encode, predict, and performance"
+        )
         parser.add_argument(
             "--control-parameter-source",
             default="",
@@ -7041,7 +7204,13 @@ Examples:
             default=[],
             help="Treatment system-performance source path; repeat in --treatment order",
         )
-        parser.add_argument(
+        cutoff = parser.add_mutually_exclusive_group()
+        cutoff.add_argument(
+            "--training-cutoff-time",
+            default="",
+            help="ISO date or aware timestamp; daily comparisons retain this UTC time of day",
+        )
+        cutoff.add_argument(
             "--last-test-date",
             default="",
             help="Offline anchor date in YYYY-MM-DD format; defaults to the latest complete control test-data window",
@@ -7058,8 +7227,10 @@ Examples:
             default="",
             help="Criteria id: exact, noninferiority, or superiority",
         )
-        parser.add_argument("--until", default="", help="Run until this stage, inclusive")
-        parser.add_argument("--stage", dest="only", default="", help="Run exactly one stage")
+        parser.add_argument("--until", default="", choices=_ALL_QA_RUN_STAGES, help="Run until this stage, inclusive")
+        parser.add_argument(
+            "--stage", dest="only", default="", choices=_ALL_QA_RUN_STAGES, help="Run exactly one stage"
+        )
         parser.add_argument("--work-dir", dest="meta_dir", default="", help="Base directory for hv-qa run state")
         return parser
 
@@ -7074,6 +7245,7 @@ Examples:
                 or args.treatments
                 or args.evaluation_criteria
                 or args.last_test_date
+                or args.training_cutoff_time
                 or args.backtest_days
             ):
                 raise ValueError(
@@ -7085,7 +7257,6 @@ Examples:
             paths = _scenario_paths(run_dir)
             scenario = _read_json(paths["scenario"])
             status = _read_json(paths["status"])
-            _validate_frozen_plan(scenario, status)
             _validate_frozen_criteria(dict(scenario["criteria"]))
             parameter_source = _normalize_parameter_source(scenario.get("parameter_source"))
             parameter_sources = _normalize_parameter_sources(scenario.get("parameter_sources"))
@@ -7101,6 +7272,8 @@ Examples:
                 require_resume_for_only=True,
                 resume=True,
             )
+
+            _validate_composition_stages(scenario.get("composition"), requested_stages)
 
             now = _now_iso()
             status.update(
@@ -7143,6 +7316,7 @@ Examples:
                 },
             )
             artifact_cache = _prepare_qa_run_execution(run_dir=run_dir, scenario=scenario, status=status)
+            _persist_qa_run_state(run_dir=run_dir, scenario=scenario, status=status)
             if _should_execute_requested_stages(status):
                 _execute_requested_stages(
                     action="resumed",
@@ -7181,6 +7355,10 @@ Examples:
         parameter_source = _normalize_parameter_source(
             _value_or_config_default(args.parameter_source, execution_defaults.get("parameter_source"))
         )
+        composition = _read_json(Path(args.composition).expanduser()) if args.composition else None
+        domain_model_jars = [str(Path(path).expanduser().resolve()) for path in args.domain_model_jar]
+        if domain_model_jars:
+            backtest_defaults["domain_model_jars"] = domain_model_jars
 
         if control_ref and prod_default_slot_name:
             raise ValueError("Specify exactly one control source: --control or --prod-default-of-slot-as-control.")
@@ -7230,6 +7408,7 @@ Examples:
         _validate_same_version_policy(control_ref, treatment_refs)
         offline_context = _resolve_offline_context(
             last_test_date=args.last_test_date,
+            training_cutoff_time=args.training_cutoff_time,
             backtest_days=_value_or_config_default(args.backtest_days, qa_run_defaults.get("backtest_days")),
         )
         prod_default_parameters_by_date: dict[str, dict[str, str]] | None = None
@@ -7250,11 +7429,13 @@ Examples:
                 args.predict_source_path,
                 execution_defaults.get("predict_source_path"),
             ),
-            performance_source_path=None
-            if performance_source_paths
-            else _value_or_config_default(
-                args.performance_source_path,
-                execution_defaults.get("performance_source_path"),
+            performance_source_path=(
+                None
+                if performance_source_paths
+                else _value_or_config_default(
+                    args.performance_source_path,
+                    execution_defaults.get("performance_source_path"),
+                )
             ),
             encode_source_path=_value_or_config_default(
                 args.encode_source_path,
@@ -7329,11 +7510,6 @@ Examples:
         criteria = _resolve_qa_run_criteria(
             _value_or_config_default(args.evaluation_criteria, qa_run_defaults.get("evaluation_criteria"))
         )
-        _validate_parameter_source_inputs_for_criteria(
-            criteria=criteria,
-            parameter_source=parameter_source,
-            parameter_sources=parameter_sources,
-        )
         stage_sequence = _resolve_qa_run_stage_sequence(
             parameter_source,
             parameter_sources,
@@ -7353,6 +7529,8 @@ Examples:
             resume=False,
         )
 
+        _validate_composition_stages(composition, requested_stages)
+
         run_id = _generate_run_id(control_ref=control_ref, treatment_refs=treatment_refs)
         run_dir = _resolve_runs_dir(meta_dir) / run_id
         _create_run_layout(run_dir)
@@ -7370,6 +7548,8 @@ Examples:
             "parameter_source": parameter_source,
             "parameter_sources": parameter_sources,
             "parameter_source_resolution": None,
+            "composition": composition,
+            "domain_model_jars": domain_model_jars,
             "encode_algorithm_names": encode_algorithm_names,
             "performance_source_paths": performance_source_paths,
             "execution_context": execution_context,
@@ -7421,7 +7601,6 @@ Examples:
             },
         )
         artifact_cache = _prepare_qa_run_execution(run_dir=run_dir, scenario=scenario, status=status)
-        status["plan_sha256"] = _plan_sha256(scenario)
         _persist_qa_run_state(run_dir=run_dir, scenario=scenario, status=status)
         if _should_execute_requested_stages(status):
             _execute_requested_stages(
@@ -7455,8 +7634,10 @@ Examples:
         )
         _set_qa_run_parser_defaults(parser)
         parser.add_argument("run_id", help="Run id")
-        parser.add_argument("--until", default="", help="Run until this stage, inclusive")
-        parser.add_argument("--stage", dest="only", default="", help="Run exactly one stage")
+        parser.add_argument("--until", default="", choices=_ALL_QA_RUN_STAGES, help="Run until this stage, inclusive")
+        parser.add_argument(
+            "--stage", dest="only", default="", choices=_ALL_QA_RUN_STAGES, help="Run exactly one stage"
+        )
         parser.add_argument("--work-dir", dest="meta_dir", default="", help="Base directory for hv-qa run state")
         return parser
 
@@ -7467,6 +7648,7 @@ Examples:
         args.treatments = []
         args.slot_name = ""
         args.last_test_date = ""
+        args.training_cutoff_time = ""
         args.backtest_days = ""
         args.evaluation_criteria = ""
         run_dir = _resolve_run_dir((args.meta_dir or "").strip() or None, args.resume)

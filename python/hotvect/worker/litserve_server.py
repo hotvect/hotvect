@@ -11,29 +11,19 @@ from fastapi.responses import JSONResponse
 
 from hotvect.serve import HotvectLitAPI, run_server
 from hotvect.worker.tensorflow_backend import TensorFlowWorkerBackend
-from hotvect.worker.torch_zmclip_backend import TorchZmClipWorkerBackend
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s:%(levelname)s:%(name)s:%(message)s")
 log = logging.getLogger(__name__)
 
 
-def build_arg_parser(default_backend: str | None = None) -> argparse.ArgumentParser:
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
-    if default_backend is None:
-        parser.add_argument("--backend", required=True, choices=["tensorflow", "torch"])
-    else:
-        parser.set_defaults(backend=default_backend)
     parser.add_argument("--model-path", required=True)
     parser.add_argument("--schema-path", required=True)
     parser.add_argument("--model-name", default="model")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", required=True, type=int)
     parser.add_argument("--debug-include-tf-inputs", action="store_true")
-    parser.add_argument("--torch-model-name", default="xlm-roberta-base-ViT-B-32")
-    parser.add_argument("--use-torch-compile", action="store_true")
-    parser.add_argument("--torch-num-threads", type=int, default=0)
-    parser.add_argument("--torch-num-interop-threads", type=int, default=0)
-    parser.add_argument("--warmup-iterations", type=int, default=1)
     parser.add_argument("--accelerator", default="auto", choices=["cpu", "cuda", "mps", "auto"])
     parser.add_argument("--devices", default="auto")
     parser.add_argument("--workers-per-device", type=int, default=1)
@@ -53,22 +43,6 @@ def _parse_devices_arg(value: Any) -> int | str:
     raise ValueError(f"--devices must be an integer or 'auto', got: {value!r}")
 
 
-def build_runtime(args: argparse.Namespace):
-    if args.backend == "tensorflow":
-        return TensorFlowWorkerBackend(args.model_path, args.schema_path)
-    if args.backend == "torch":
-        return TorchZmClipWorkerBackend(
-            args.model_path,
-            args.schema_path,
-            model_name=args.torch_model_name,
-            use_torch_compile=bool(args.use_torch_compile),
-            torch_num_threads=int(args.torch_num_threads),
-            torch_num_interop_threads=int(args.torch_num_interop_threads),
-            warmup_iterations=int(args.warmup_iterations),
-        )
-    raise ValueError(f"Unsupported backend: {args.backend}")
-
-
 class HotvectWorkerLitAPI(HotvectLitAPI):
     def __init__(self, *, args: argparse.Namespace):
         self.args = args
@@ -77,7 +51,7 @@ class HotvectWorkerLitAPI(HotvectLitAPI):
         super().__init__(model_path=args.model_path)
 
     def load_model(self, device: str):
-        return build_runtime(self.args)
+        return TensorFlowWorkerBackend(self.args.model_path, self.args.schema_path)
 
     def decode_request(self, request) -> dict[str, Any]:
         if not isinstance(request, dict):
@@ -184,15 +158,12 @@ def _attach_v2_routes(
             )
 
 
-def main(argv: list[str] | None = None, *, default_backend: str | None = None) -> None:
-    parser = build_arg_parser(default_backend=default_backend)
+def main(argv: list[str] | None = None) -> None:
+    parser = build_arg_parser()
     args = parser.parse_args(argv)
 
-    if args.backend != "tensorflow" and args.debug_include_tf_inputs:
-        raise ValueError("--debug-include-tf-inputs is only supported for tensorflow worker backends")
-
     api = HotvectWorkerLitAPI(args=args)
-    log.info("LitServe worker backend loading (backend=%s, model=%s)", args.backend, args.model_name)
+    log.info("Loading TensorFlow worker model %s", args.model_name)
     print(f"Worker server listening on http://{args.host}:{args.port}/predict")
     print("Compatibility endpoints:")
     print("  GET  /health")

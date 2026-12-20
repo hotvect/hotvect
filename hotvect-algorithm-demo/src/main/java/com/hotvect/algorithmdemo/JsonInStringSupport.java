@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.hotvect.utils.JsonUtils;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -140,6 +141,7 @@ public final class JsonInStringSupport {
                 }
                 if (v.isTextual()) {
                     maybeInjectOne(obj, key, v.asText(), budget);
+                    injectVirtualJsonFieldsRec(obj.get(key + VIRTUAL_SUFFIX), budget, depth + 1);
                 }
                 injectVirtualJsonFieldsRec(v, budget, depth + 1);
             }
@@ -213,6 +215,7 @@ public final class JsonInStringSupport {
                 }
                 if (key.endsWith(VIRTUAL_SUFFIX) && (child.isObject() || child.isArray())) {
                     String baseKey = key.substring(0, key.length() - VIRTUAL_SUFFIX.length());
+                    collapseVirtualJsonFieldsRec(child, depth + 1);
                     try {
                         obj.put(baseKey, OM.writeValueAsString(child));
                     } catch (Exception ignored) {
@@ -273,6 +276,40 @@ public final class JsonInStringSupport {
             return Optional.empty();
         }
         return Optional.of(new ResolvedField(parent, keyToken.key));
+    }
+
+    /**
+     * Reads a machine-form path such as {@code .debug__json.slots}, parsing a JSON string when a key
+     * names its {@code __json} view. Returns empty when the path is absent.
+     */
+    static void requireValidPath(String pathText) {
+        parsePath(pathText);
+    }
+
+    static Optional<JsonNode> readPath(JsonNode root, String pathText) throws IOException {
+        JsonNode cur = root;
+        for (Token t : parsePath(pathText)) {
+            if (t instanceof KeyToken kt) {
+                if (!cur.isObject()) {
+                    return Optional.empty();
+                }
+                JsonNode next = cur.get(kt.key);
+                if (next == null && kt.key.endsWith(VIRTUAL_SUFFIX)) {
+                    JsonNode raw = cur.get(kt.key.substring(0, kt.key.length() - VIRTUAL_SUFFIX.length()));
+                    if (raw != null && raw.isTextual()) {
+                        next = OM.readTree(raw.asText());
+                    }
+                }
+                cur = next;
+            } else {
+                int index = ((IndexToken) t).index;
+                cur = cur.isArray() && index < cur.size() ? cur.get(index) : null;
+            }
+            if (cur == null) {
+                return Optional.empty();
+            }
+        }
+        return Optional.of(cur);
     }
 
     private interface Token {

@@ -16,7 +16,7 @@ class CliHelpTest {
 
         assertFalse(cmd.getUsageMessage().contains("--include-feature-store-responses"));
         assertEquals(
-                Set.of("encode", "predict", "audit", "generate-state", "performance-test", "ems-snapshot-export"),
+                Set.of("encode", "predict", "audit", "generate-outcome", "apply-reward", "generate-state", "generate-snapshot", "generate-patch", "performance-test", "ems-snapshot-export"),
                 cmd.getSubcommands().keySet());
 
         assertTrue(cmd.getSubcommands().get("predict").getUsageMessage().contains("--include-feature-store-responses"));
@@ -25,6 +25,17 @@ class CliHelpTest {
         assertFalse(cmd.getSubcommands().get("encode").getUsageMessage().contains("--include-feature-store-responses"));
         assertFalse(cmd.getSubcommands().get("generate-state").getUsageMessage().contains("--include-feature-store-responses"));
         assertFalse(cmd.getSubcommands().get("performance-test").getUsageMessage().contains("--include-feature-store-responses"));
+    }
+
+    @Test
+    void onlyTheRewardJoinAcceptsARewardFactoryAndScoredDestination() {
+        var commands = new CommandLine(new Main.RootCommand()).getSubcommands();
+        var generate = commands.get("generate-outcome").getCommandSpec();
+        var apply = commands.get("apply-reward").getCommandSpec();
+        assertFalse(generate.optionsMap().containsKey("--reward-function"));
+        assertFalse(generate.optionsMap().containsKey("--dest"));
+        assertTrue(apply.optionsMap().get("--reward-function").required());
+        assertTrue(apply.optionsMap().get("--dest").required());
     }
 
     @Test

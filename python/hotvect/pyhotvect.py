@@ -5,44 +5,66 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 import time
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, timezone, tzinfo
+from dataclasses import dataclass, field, replace
+from datetime import date, datetime, timedelta, timezone
 from functools import reduce
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, cast
 
 import boto3
 import psutil
 from botocore.exceptions import ClientError
-from jinja2 import Template
+from jinja2 import Environment, StrictUndefined
 
 import hotvect.hotvectjar
 from hotvect.algorithm_definition_overrides import (
     apply_algorithm_definition_override,
     build_algorithm_override_metadata,
     merge_algorithm_definition_override_fragments,
+    normalize_training_definition,
     validate_algorithm_override_metadata,
 )
 from hotvect.benchmark_contract import BENCHMARK_CONTRACT_KEY, build_benchmark_contract
+from hotvect.dto import AlgorithmDefinition, PredictionDataSpec, StateAlgorithmDefinition, TrainableAlgorithmDefinition
+from hotvect.evaluation import runner as evaluation_runner
 from hotvect.jvm_args import normalize_runtime_jvm_args
+from hotvect.offline.task import (
+    EmsHistorySource,
+    EmsSnapshotSource,
+    FixedCompositionSource,
+    OfflineTaskSpec,
+    OutcomeEvaluation,
+    build_offline_algorithm_source_args,
+    build_offline_task_main_args,
+)
+from hotvect.parameter_store import make_parameter_id
 from hotvect.s3_utils import download_s3_file, require_s3_uri
+from hotvect.source_uri import file_path, resolved_source_uri, sagemaker_input_uri, table_name
 from hotvect.utils import (
+    ALGORITHM_DEFINITION_FILENAME,
+    ALGORITHM_DEPENDENCIES_FILENAME,
+    AlgorithmDefinitionProvider,
     as_locally_available_content,
     assert_s3_directory_uri_empty,
     clean_dir,
     copy_or_link,
+    dt_directory_date,
+    generate_runid,
     read_algorithm_definition_from_jar,
     read_json,
     resolve_path_within_base,
+    select_algorithm_definition_provider,
     store_file,
     stream_output,
     to_local_paths,
     to_zip_archive,
     trydelete,
+    validate_generation_entry_points,
     verify_algorithm_hyperparameter_version,
     verify_algorithm_name,
     verify_algorithm_version,
@@ -58,24 +80,11 @@ _HV_LOG_HANDLER_KIND_PIPELINE = "pipeline"
 _HV_LOG_HANDLER_KIND_COMBINED = "combined"
 _ALGORITHM_DEPENDENCY_REFERENCE = re.compile(r"^([\w-]+)(?:@([\w.-]+))?$")
 _EMS_SLOT_NAME = re.compile(r"^[a-z0-9-]+$")
+GENERATE_STATE_METADATA_FILENAME = "generate-state-metadata.json"
+_TEMPLATES = Environment(undefined=StrictUndefined)
 
 
-def _standard_evaluation(*args, **kwargs):
-    from hotvect.evaluation import evaluation
-
-    return evaluation.standard_evaluation(*args, **kwargs)
-
-
-def _real_numbers_reward_evaluation(*args, **kwargs):
-    from hotvect.evaluation import evaluation
-
-    return evaluation.real_numbers_reward_evaluation(*args, **kwargs)
-
-
-EVALUATION_FUNCTIONS = {
-    "standard_evaluation": _standard_evaluation,
-    "real_numbers_reward_evaluation": _real_numbers_reward_evaluation,
-}
+EVALUATION_FUNCTIONS = evaluation_runner.EVALUATION_FUNCTIONS
 
 VALID_RUN_TARGETS = ("parameters", "predict", "evaluate", "encode-cache")
 
@@ -95,14 +104,14 @@ def _training_container_hotvect_major(training_container: Any) -> int | None:
     return _parse_major_version(training_container.rsplit(":", 1)[1])
 
 
-def _algorithm_hotvect_major(algorithm_definition: dict[str, Any]) -> int | None:
+def _algorithm_hotvect_major(algorithm_definition: Mapping[str, Any]) -> int | None:
     hotvect_major = _parse_major_version(algorithm_definition.get("hotvect_version"))
     if hotvect_major is not None:
         return hotvect_major
     return _training_container_hotvect_major(algorithm_definition.get("training_container"))
 
 
-def _uses_legacy_model_parameter_path(algorithm_definition: dict[str, Any]) -> bool:
+def _uses_legacy_model_parameter_path(algorithm_definition: Mapping[str, Any]) -> bool:
     major = _algorithm_hotvect_major(algorithm_definition)
     return major is not None and major <= 9
 
@@ -113,23 +122,13 @@ def _normalize_run_target(target: str) -> str:
     return target
 
 
-# Courtesy of https://stackoverflow.com/a/23705687/234901
-# Under CC BY-SA 3.0
-class SimpleUTC(tzinfo):
-    def tzname(self, **kwargs):
-        return "UTC"
-
-    def utcoffset(self, dt):
-        return timedelta(0)
-
-
 ENCODE_PARTITION_STARTED_MARKER = "_STARTED"
 ENCODE_PARTITION_SUCCESS_MARKER = "_SUCCESS"
 
 
 class AlgorithmPipelineContext(NamedTuple):
-    # Algorithm jar
-    algorithm_jar_path: Path
+    # Algorithm jar; None when only its published definitions are inspected (algorithm_definitions)
+    algorithm_jar_path: Path | None
 
     # Output locations
     data_base_path: Path
@@ -150,6 +149,17 @@ class AlgorithmPipelineContext(NamedTuple):
     additional_jar_files: list[Path] | None = None
     benchmark_contract: dict[str, Any] | None = None
     partition_cache_base_paths: dict[str, Path] | None = None
+    training_execution: Any | None = None
+    shared_algorithm_jars: dict[str, Path] | None = None
+    # Inspection without JARs: the definitions published for this algorithm (its own and its private dependencies'),
+    # and for each shared dependency those published for it, keyed by algorithm name.
+    algorithm_definitions: Mapping[str, AlgorithmDefinition] | None = None
+    shared_algorithm_definitions: dict[str, Mapping[str, AlgorithmDefinition]] | None = None
+    python_project_sources: dict[str, str] | None = None
+    input_data_channels: dict[str, Path] | None = None
+    # Existing offline source; each scoring invocation binds its current pipeline root.
+    algorithm_source: FixedCompositionSource | EmsSnapshotSource | EmsHistorySource | None = None
+    outcome_evaluation: OutcomeEvaluation | None = None
 
 
 @dataclass(frozen=True)
@@ -157,17 +167,18 @@ class DataDependency:
     algorithm_name: str
     algorithm_version: str
     data_prefix: str
-    data_dates: set[date]
+    data_dates: set[date | datetime]
     data_type: str  # e.g., 'train', 'test', or 'state'
     additional_properties: dict[str, Any] = field(default_factory=dict)
+    partition: str = "dt=%Y-%m-%d"
 
 
 class AlgorithmPipeline:
     def __init__(
         self,
         algorithm_pipeline_context: AlgorithmPipelineContext,
-        algorithm_definition: str | dict[str, Any] | tuple[str, dict[str, Any]],
-        last_test_time: date,
+        algorithm_definition: str | dict[str, Any] | AlgorithmDefinition | tuple[str, dict[str, Any]],
+        training_cutoff_time: date | datetime,
         evaluation_func: Callable[[str], dict[str, Any]] | None,
         hyperparameter_version: str | None = None,
         parameter_version: str | None = None,
@@ -199,21 +210,16 @@ class AlgorithmPipeline:
 
         # Context
         self.algorithm_pipeline_context = algorithm_pipeline_context
+        self._prepared_offline_sources = {}
 
         # Algorithm definition
         self.algorithm_definition_override: dict[str, Any] | None = None
-        self.committed_algorithm_definition: dict[str, Any] | None = None
+        self.committed_algorithm_definition: AlgorithmDefinition | None = None
+        self.algorithm_definition: AlgorithmDefinition
+        self.hyper_parameter_version: str | None
         if isinstance(algorithm_definition, str):
             self.algorithm_name = verify_algorithm_name(algorithm_definition)
-            self.algorithm_definition: dict[str, Any] = read_algorithm_definition_from_jar(
-                algorithm_name=self.algorithm_name,
-                algorithm_jar_path=self.algorithm_jar_path(),
-                additional_jars=(
-                    self.algorithm_pipeline_context.additional_jar_files
-                    if self.algorithm_pipeline_context.additional_jar_files
-                    else []
-                ),
-            )
+            self.algorithm_definition = self._published_definition()
             if self.algorithm_definition["algorithm_name"] != self.algorithm_name:
                 raise ValueError(
                     f"Algorithm name {self.algorithm_name} does not match the name in the algorithm definition {algorithm_definition}"
@@ -225,7 +231,7 @@ class AlgorithmPipeline:
             )
         elif isinstance(algorithm_definition, dict):
             self.algorithm_name = verify_algorithm_name(algorithm_definition["algorithm_name"])
-            self.algorithm_definition = copy.deepcopy(algorithm_definition)
+            self.algorithm_definition = cast(AlgorithmDefinition, copy.deepcopy(algorithm_definition))
             self.committed_algorithm_definition = copy.deepcopy(self.algorithm_definition)
             self.algorithm_version = verify_algorithm_version(self.algorithm_definition["algorithm_version"])
             if hyperparameter_version and "hyperparameter_version" in self.algorithm_definition.keys():
@@ -243,15 +249,7 @@ class AlgorithmPipeline:
                 copy.deepcopy(algorithm_definition_override) if algorithm_definition_override is not None else None
             )
             self.algorithm_name = verify_algorithm_name(algorithm_name)
-            algo_def = read_algorithm_definition_from_jar(
-                algorithm_name=self.algorithm_name,
-                algorithm_jar_path=self.algorithm_jar_path(),
-                additional_jars=(
-                    self.algorithm_pipeline_context.additional_jar_files
-                    if self.algorithm_pipeline_context.additional_jar_files
-                    else []
-                ),
-            )
+            algo_def = self._published_definition()
             self.algorithm_definition = algo_def
             if self.algorithm_definition["algorithm_name"] != self.algorithm_name:
                 raise ValueError(
@@ -279,11 +277,19 @@ class AlgorithmPipeline:
             else list(self.encode_partition_dates_by_algorithm.get(self.algorithm_name, []))
         )
 
-        self.algorithm_is_state = self.algorithm_definition.get("generator_factory_classname", False)
-        if not self.algorithm_definition.get("algorithm_factory_classname") and not self.algorithm_is_state:
-            raise ValueError(
-                f"Algorithm {self.algorithm_name} must declare algorithm_factory_classname or generator_factory_classname."
-            )
+        self.algorithm_definition = normalize_training_definition(self.algorithm_definition)
+        definition: Mapping[str, Any] = self.algorithm_definition
+        try:
+            validate_generation_entry_points(self.algorithm_definition)
+        except ValueError as failure:
+            raise ValueError(f"Algorithm {self.algorithm_name} {failure}") from failure
+        self.algorithm_is_state = bool(self.algorithm_definition.get("snapshot_generator_factory_classname"))
+        preserve_partitions = self.algorithm_definition.get("preserve_training_data_partitions", False)
+        if not isinstance(preserve_partitions, bool):
+            raise ValueError("preserve_training_data_partitions must be a boolean")
+        if preserve_partitions and "window" not in self.algorithm_definition.get("train_data_spec", {}):
+            raise ValueError("preserve_training_data_partitions requires a windowed train_data_spec")
+
         self._validate_runtime_target(self.run_target)
         if self.algorithm_is_state:
             # If an algorithm is a state, it cannot have any of these
@@ -298,67 +304,66 @@ class AlgorithmPipeline:
                 "test_data_spec",
                 "number_of_training_days",
                 "training_lag_days",
-                "training_command",
+                "training",
             }
             if any(x in self.algorithm_definition for x in prohibited):
                 raise ValueError(
-                    f'Algorithm {self.algorithm_name} has a "generator_factory_classname" defined, and is thus a simple state. It cannot have cannot have {prohibited} in the algorithm definition because they have no effect.'
+                    f"Algorithm {self.algorithm_name} is a state and cannot declare {prohibited} "
+                    "because those fields have no effect."
                 )
 
+        if "training" in definition:
+            from hotvect.python_project_sources import validate_project_source
+
+            training = definition["training"]
+            if not isinstance(training, dict) or set(training) - {"command", "project"}:
+                raise ValueError("training accepts command and project")
+            if "command" in training and (not isinstance(training["command"], str) or not training["command"].strip()):
+                raise ValueError("training.command must be a nonempty command template")
+            if "project" in training:
+                if "command" not in training:
+                    raise ValueError("training.project requires training.command")
+                validate_project_source(training["project"])
+
         # Execution parameters
-        self.last_test_time = last_test_time
-        self.training_lag_days = self.algorithm_definition.get("training_lag_days", 1)
+        if isinstance(training_cutoff_time, datetime):
+            if training_cutoff_time.tzinfo is None:
+                raise ValueError("training_cutoff_time must be a date or a timezone-aware timestamp")
+            self.training_cutoff_time = training_cutoff_time.astimezone(timezone.utc)
+        else:
+            self.training_cutoff_time = datetime.combine(training_cutoff_time, datetime.min.time(), tzinfo=timezone.utc)
+        self.input_generation = None
+        self._inputs_prepared = False
+        self.training_lag_days = definition.get("training_lag_days", 1)
         if not isinstance(self.training_lag_days, int):
             raise ValueError("training_lag_days must be an integer")
         self.training_lag = timedelta(days=self.training_lag_days)
 
         # Parameter version and runtime
-        nowtime = datetime.utcnow().replace(tzinfo=SimpleUTC())
+        nowtime = datetime.now(timezone.utc)
         self.ran_at: str = ran_at or nowtime.isoformat()
         # Default parameter identity follows the run's logical data date.
         if parameter_version:
             self.parameter_version = parameter_version
         else:
-            self.parameter_version = f"last_test_date_{self.last_test_time}"
+            self.parameter_version = make_parameter_id(self.training_cutoff_time, generate_runid())
 
-        # Retrieve the evaluation function, if none found -> use default standard_evaluation
-        # Supports both:
-        # - "evaluation_function": "standard_evaluation"
-        # - "evaluation_function": {"name": "standard_evaluation", "arguments": {...}}
-        maybe_evaluation_function = _recursive_get(
-            self.algorithm_definition, ["hotvect_execution_parameters", "evaluation_function"]
+        self.evaluation_function, self._evaluation_arguments = evaluation_runner.resolve_legacy_evaluation(
+            self.algorithm_definition, evaluation_func
         )
-        if isinstance(maybe_evaluation_function, dict):
-            algo_def_evaluation_function = maybe_evaluation_function.get("name")
-            if not algo_def_evaluation_function:
-                raise ValueError(
-                    "Algorithm definition evaluation_function is a dict but has no 'name'. "
-                    "Expected {'name': <string>, 'arguments': <dict>}."
-                )
-        elif maybe_evaluation_function is None:
-            algo_def_evaluation_function = None
-        elif isinstance(maybe_evaluation_function, str):
-            algo_def_evaluation_function = maybe_evaluation_function
-        else:
-            raise ValueError(
-                "Algorithm definition evaluation_function must be a string, a dict, or omitted. "
-                f"Got: {type(maybe_evaluation_function)}"
-            )
-        if algo_def_evaluation_function:
-            # Fetch the callable from the dictionary based on the string key
-            if algo_def_evaluation_function in EVALUATION_FUNCTIONS:
-                self.evaluation_function = EVALUATION_FUNCTIONS[algo_def_evaluation_function]
-            else:
-                raise ValueError(
-                    f"Evaluation function '{algo_def_evaluation_function}' is not defined in the EVALUATION_FUNCTIONS dictionary. Available keys are {EVALUATION_FUNCTIONS.keys()}"
-                )
-        else:
-            # Fallback to the provided evaluation function
-            self.evaluation_function = evaluation_func
+        dependency_evaluation_function = self.evaluation_function
+        if "evaluation" in self.algorithm_definition:
+            from hotvect.evaluation.configuration import resolve_evaluation
+
+            resolve_evaluation(self.algorithm_definition["evaluation"])
+            self.evaluation_function = self._evaluate_declared_metrics
 
         # Prepare dependency pipelines
         cache_inherited_parameters: dict[str, Any] = {}
-        cache_base_dir = _recursive_get(self.algorithm_definition, ["hotvect_execution_parameters", "cache_base_dir"])
+        cache_base_dir = _recursive_get(
+            self.algorithm_definition,
+            ["hotvect_execution_parameters", "cache_base_dir"],
+        )
         if cache_base_dir:
             cache_inherited_parameters["cache_base_dir"] = cache_base_dir
         cache_override = _recursive_get(self.algorithm_definition, ["hotvect_execution_parameters", "cache"])
@@ -376,6 +381,7 @@ class AlgorithmPipeline:
             cache_inherited_parameters.setdefault("encode", {})["cache"] = encode_parameters["cache"]
 
         self.dependency_pipelines: dict[str, AlgorithmPipeline] = {}
+        self.shared_dependencies: set[str] = set()
 
         def dependency_pipeline(
             algorithm_name: str, algorithm_definition_override: dict[str, Any]
@@ -387,19 +393,30 @@ class AlgorithmPipeline:
                     algorithm_definition_override,
                     offline=True,
                 )
-            return AlgorithmPipeline(
-                algorithm_pipeline_context=self.algorithm_pipeline_context,
+            child = AlgorithmPipeline(
+                algorithm_pipeline_context=self.algorithm_pipeline_context._replace(outcome_evaluation=None),
                 algorithm_definition=(algorithm_name, algorithm_definition_override),
-                last_test_time=self.last_test_time,
+                training_cutoff_time=self.training_cutoff_time,
                 hyperparameter_version=self.hyper_parameter_version,
                 parameter_version=self.parameter_version,
-                evaluation_func=self.evaluation_function,
+                evaluation_func=dependency_evaluation_function,
+                execute_performance_test=self.execute_performance_test,
                 encode_test_data=encode_test_data,
                 execute_audit=execute_audit,
                 run_target="parameters",
                 data_environment=self.data_environment,
                 encode_partition_dates_by_algorithm=self.encode_partition_dates_by_algorithm,
             )
+
+            definition = child.algorithm_definition
+            if "patch_generator_factory_classname" in definition or "patch_interval" in definition.get(
+                "parameter_updates", {}
+            ):
+                raise ValueError(
+                    f"Private dependency {self.algorithm_name}/{algorithm_name} requires complete snapshots; "
+                    "patch generation and patch_interval require shared scope"
+                )
+            return child
 
         dependencies = self.algorithm_definition.get("dependencies")
         if dependencies is not None:
@@ -463,10 +480,20 @@ class AlgorithmPipeline:
                         )
                     dependency_references_by_name[algorithm_name] = algorithm_reference
                     parsed_dependencies.append(
-                        (algorithm_reference, algo_def_override, algorithm_name, algorithm_version)
+                        (
+                            algorithm_reference,
+                            algo_def_override,
+                            algorithm_name,
+                            algorithm_version,
+                        )
                     )
 
-                for algorithm_reference, algo_def_override, algorithm_name, algorithm_version in parsed_dependencies:
+                for (
+                    algorithm_reference,
+                    algo_def_override,
+                    algorithm_name,
+                    algorithm_version,
+                ) in parsed_dependencies:
                     if "scope" not in algo_def_override:
                         self.dependency_pipelines[algorithm_name] = dependency_pipeline(
                             algorithm_name, algo_def_override
@@ -481,8 +508,13 @@ class AlgorithmPipeline:
                             f"Dependency {algorithm_name} must not declare scope: private; private is the default"
                         )
                     if scope == "slot":
-                        if len(algo_def_override) != 1:
-                            raise ValueError(f"Slot-backed dependency {algorithm_name} must contain only scope: slot")
+                        if set(algo_def_override) - {"scope", "optional"}:
+                            raise ValueError(
+                                f"Slot-backed dependency {algorithm_name} must contain only scope: slot"
+                                " and optionally optional: true|false"
+                            )
+                        if not isinstance(algo_def_override.get("optional", False), bool):
+                            raise ValueError(f"Slot-backed dependency {algorithm_name} optional must be a boolean")
                         if algorithm_version is not None:
                             raise ValueError(
                                 f"Slot-backed dependency {algorithm_name} must not declare an algorithm version"
@@ -496,12 +528,47 @@ class AlgorithmPipeline:
                         raise ValueError(
                             f"Dependency {algorithm_name} scope must be shared or slot with no other fields"
                         )
-                    private_override = copy.deepcopy(algo_def_override)
-                    private_override.pop("scope")
-                    self.dependency_pipelines[algorithm_name] = dependency_pipeline(
-                        algorithm_name,
-                        private_override,
+                    if algorithm_version is None:
+                        raise ValueError(f"Shared dependency requires an exact algorithm version: {algorithm_name}")
+                    if algo_def_override.keys() - {"scope"}:
+                        raise ValueError(
+                            f"Shared dependency cannot override the child definition: {algorithm_reference}"
+                        )
+                    context = self.algorithm_pipeline_context
+                    bindings = (
+                        context.shared_algorithm_jars
+                        if context.algorithm_definitions is None
+                        else context.shared_algorithm_definitions
                     )
+                    if isinstance(context.algorithm_source, (FixedCompositionSource, EmsHistorySource)) and (
+                        bindings is None or algorithm_reference not in bindings
+                    ):
+                        # The explicit composition or historical environment supplies these shared dependencies.
+                        continue
+                    if bindings is None or algorithm_reference not in bindings:
+                        raise ValueError(
+                            f"Shared dependency requires an independent artifact binding: {algorithm_reference}"
+                        )
+                    self.shared_dependencies.add(algorithm_name)
+                    child = AlgorithmPipeline(
+                        algorithm_pipeline_context=context._replace(
+                            outcome_evaluation=None,
+                            **(
+                                {"algorithm_jar_path": bindings[algorithm_reference]}
+                                if context.algorithm_definitions is None
+                                else {"algorithm_definitions": bindings[algorithm_reference]}
+                            ),
+                        ),
+                        algorithm_definition=algorithm_name,
+                        training_cutoff_time=self.training_cutoff_time,
+                        parameter_version=self.parameter_version,
+                        evaluation_func=dependency_evaluation_function,
+                        execute_performance_test=self.execute_performance_test,
+                        data_environment=self.data_environment,
+                    )
+                    if child.algorithm_id_slug() != algorithm_reference:
+                        raise ValueError(f"Shared artifact identity differs from declaration: {algorithm_reference}")
+                    self.dependency_pipelines[algorithm_name] = child
             else:
                 raise ValueError(f"dependencies must be an array or object but found {type(dependencies).__name__}")
         # One pipeline invocation owns one parameter source. Its dependencies write into the
@@ -511,8 +578,56 @@ class AlgorithmPipeline:
         # packages live, so the presence of the file on disk is the invalidation.
         self._materialized_parameter_packages: set[str] = set()
         self._set_parameter_source_root(f"{self.output_path()}.parameters", owns_root=True)
+        self._validate_algorithm_source()
         logger.info(f"Initialized: {self.__dict__}")
         self.available_parameter_cache_path = None
+
+    def _validate_algorithm_source(self) -> None:
+        source = self.algorithm_pipeline_context.algorithm_source
+        if source is None:
+            return
+        if not isinstance(source, (FixedCompositionSource, EmsSnapshotSource, EmsHistorySource)):
+            raise TypeError("algorithm_source must be a fixed composition, EMS snapshot or EMS history")
+        if source.root is not None:
+            raise ValueError("The training pipeline selects its own root; algorithm_source.root must be unset")
+        if self.algorithm_pipeline_context.additional_jar_files:
+            raise ValueError(
+                "Use algorithm_source.domain_model_jars for shared domain classes and declare "
+                "algorithm artifacts in the source document"
+            )
+        if self._reachable_dependencies("slot"):
+            if self.algorithm_is_state:
+                raise ValueError("Composed sources do not support slot-dependent state generation")
+            if isinstance(source, (EmsSnapshotSource, EmsHistorySource)) and (
+                self.should_train() or self.execute_audit
+            ):
+                raise ValueError("EMS sources do not support slot-dependent encoding or audit; use a fixed composition")
+        from hotvect.training.execution import shared_pipeline_roots
+
+        if isinstance(source, EmsHistorySource) and (self.should_train() or self.execute_audit):
+            prepared = {child.algorithm_id_slug() for child in shared_pipeline_roots(self)}
+            if source.composition_path is not None:
+                prepared.update(json.loads(source.composition_path.read_text())["algorithms"])
+            if self._reachable_dependencies("shared") - prepared:
+                raise ValueError(
+                    "Shared-dependent encoding or audit requires parameter-store preparation or a fixed composition; EMS history supplies scoring dependencies"
+                )
+        if isinstance(source, EmsSnapshotSource) and any(shared_pipeline_roots(self)):
+            raise ValueError(
+                "EMS sources select shared parameters from their snapshot; independently prepared "
+                "shared parameters require a fixed composition"
+            )
+
+    def _reachable_dependencies(self, scope: str) -> set[str]:
+        dependencies = self.algorithm_definition.get("dependencies", {})
+        names = (
+            {name for name, declaration in dependencies.items() if declaration.get("scope") == scope}
+            if isinstance(dependencies, dict)
+            else set()
+        )
+        for child in self.dependency_pipelines.values():
+            names.update(child._reachable_dependencies(scope))
+        return names
 
     def hyperparameter_slug(self) -> str:
         ret = self.algorithm_id_slug()
@@ -627,9 +742,14 @@ class AlgorithmPipeline:
         return {"run"}
 
     def _encode_partition_cache_enabled(self) -> bool:
+        if self.algorithm_pipeline_context.training_execution is not None or self._generation() is not None:
+            return False
         return "partition" in self._encode_cache_modes()
 
     def _uses_prebuilt_parameters(self) -> bool:
+        execution = self.algorithm_pipeline_context.training_execution
+        if execution is not None:
+            return execution.reuses(self)
         return bool(
             _recursive_get(
                 self.algorithm_definition,
@@ -642,7 +762,7 @@ class AlgorithmPipeline:
             self._encode_partition_cache_enabled()
             and not self._uses_prebuilt_parameters()
             and self.should_train()
-            and bool(self.algorithm_definition.get("number_of_training_days", 0))
+            and bool(cast(TrainableAlgorithmDefinition, self.algorithm_definition).get("number_of_training_days", 0))
         )
 
     def _should_encode_with_partition_cache(self) -> bool:
@@ -660,20 +780,41 @@ class AlgorithmPipeline:
         return False
 
     def _encode_run_cache_enabled(self) -> bool:
+        if self.algorithm_pipeline_context.training_execution is not None:
+            return False
         return "run" in self._encode_cache_modes()
 
     def algorithm_id_slug(self) -> str:
         return f"{self.algorithm_name}@{self.algorithm_version}"
 
-    def algorithm_jar_path(self) -> Path:
+    def algorithm_jar_path(self) -> Path | None:
         return self.algorithm_pipeline_context.algorithm_jar_path
 
-    def _training_dates_for_last_test_time(self, last_test_time: date) -> list[date]:
-        num_of_training_days = self.algorithm_definition.get("number_of_training_days", 0)
-        return [last_test_time - self.training_lag - timedelta(days=x) for x in range(num_of_training_days)]
+    def _published_definition(self) -> AlgorithmDefinition:
+        context = self.algorithm_pipeline_context
+        if context.algorithm_definitions is None:
+            return read_algorithm_definition_from_jar(
+                algorithm_name=self.algorithm_name,
+                algorithm_jar_path=self.algorithm_jar_path(),
+                additional_jars=context.additional_jar_files or [],
+            )
+        if self.algorithm_name not in context.algorithm_definitions:
+            raise ValueError(f"Published definitions omit {self.algorithm_name}")
+        return normalize_training_definition(context.algorithm_definitions[self.algorithm_name])
+
+    @property
+    def data_date(self) -> date:
+        return self.training_cutoff_time.date()
+
+    def _training_dates_for_training_cutoff_time(self, training_cutoff_time: date) -> list[date]:
+        if isinstance(training_cutoff_time, datetime):
+            training_cutoff_time = training_cutoff_time.date()
+        definition: Mapping[str, Any] = self.algorithm_definition
+        num_of_training_days = definition.get("number_of_training_days", 0)
+        return [training_cutoff_time - self.training_lag - timedelta(days=x) for x in range(num_of_training_days)]
 
     def _training_dates(self):
-        return self._training_dates_for_last_test_time(self.last_test_time)
+        return self._training_dates_for_training_cutoff_time(self.data_date)
 
     def _encode_partition_dates(self) -> list[date]:
         if self.encode_partition_dates is not None:
@@ -681,19 +822,24 @@ class AlgorithmPipeline:
         return sorted(self._training_dates())
 
     def _get_train_data_prefix(self):
-        data_prefix = self.algorithm_definition.get("train_data_spec", {}).get("data_prefix")
+        definition = cast(TrainableAlgorithmDefinition, self.algorithm_definition)
+        spec = definition.get("train_data_spec", {})
+        data_prefix = spec.get("data_prefix") or ("train" if "uri" in spec else None)
         if not data_prefix:
-            data_prefix = self.algorithm_definition.get("train_data_prefix")
+            data_prefix = definition.get("train_data_prefix")
         return data_prefix
 
     def _get_test_data_prefix(self):
-        data_prefix = self.algorithm_definition.get("test_data_spec", {}).get("data_prefix")
+        definition = cast(TrainableAlgorithmDefinition, self.algorithm_definition)
+        spec = definition.get("test_data_spec", {})
+        data_prefix = spec.get("data_prefix") or ("test" if "uri" in spec else None)
         if not data_prefix:
-            data_prefix = self.algorithm_definition.get("test_data_prefix")
+            data_prefix = definition.get("test_data_prefix")
         return data_prefix
 
-    def _get_prediction_spec(self) -> dict[str, Any] | None:
-        prediction_spec = self.algorithm_definition.get("prediction_spec")
+    def _get_prediction_spec(self) -> PredictionDataSpec | None:
+        definition = cast(TrainableAlgorithmDefinition, self.algorithm_definition)
+        prediction_spec = definition.get("prediction_spec")
         if prediction_spec is None:
             return None
         if not isinstance(prediction_spec, dict):
@@ -702,7 +848,7 @@ class AlgorithmPipeline:
             )
         return prediction_spec
 
-    def _require_prediction_spec(self) -> dict[str, Any]:
+    def _require_prediction_spec(self) -> PredictionDataSpec:
         prediction_spec = self._get_prediction_spec()
         if prediction_spec is None:
             raise ValueError(
@@ -714,46 +860,31 @@ class AlgorithmPipeline:
         prediction_spec = self._get_prediction_spec()
         if not prediction_spec:
             return None
-        data_prefix = prediction_spec.get("data_prefix")
+        data_prefix = prediction_spec.get("data_prefix", "prediction" if "uri" in prediction_spec else None)
         if data_prefix is not None and not isinstance(data_prefix, str):
             raise ValueError(
                 f"prediction_spec.data_prefix must be a string, got {type(data_prefix)} for {self.algorithm_name}"
             )
         return data_prefix
 
-    def _prediction_dates(self) -> list[date]:
-        prediction_spec = self._require_prediction_spec()
-        number_of_days = prediction_spec.get("number_of_days")
-        lag_days = prediction_spec.get("lag_days")
-        if not isinstance(number_of_days, int) or number_of_days <= 0:
-            raise ValueError(
-                f"prediction_spec.number_of_days must be a positive integer for {self.algorithm_name}; "
-                f"got {number_of_days!r}"
-            )
-        if not isinstance(lag_days, int) or lag_days < 0:
-            raise ValueError(
-                f"prediction_spec.lag_days must be a non-negative integer for {self.algorithm_name}; "
-                f"got {lag_days!r}"
-            )
-        start_date = self.last_test_time - timedelta(days=lag_days)
-        return [start_date - timedelta(days=x) for x in range(number_of_days)]
+    def _prediction_source(self):
+        from hotvect.training.sources import parse_input_source
+
+        return parse_input_source("prediction", self._require_prediction_spec(), self.data_environment)
+
+    def _prediction_window(self):
+        from hotvect.training.sources import select_source_window
+
+        return select_source_window(self._prediction_source(), self.training_cutoff_time)
 
     def prediction_data_paths(self) -> list[str]:
-        prediction_data_prefix = self._get_prediction_data_prefix()
-        if not prediction_data_prefix:
-            raise ValueError(f"prediction_spec.data_prefix is required for {self.algorithm_name}")
+        from hotvect.training.execution import input_window_paths
 
-        root_dir = os.path.join(self.algorithm_pipeline_context.data_base_path, prediction_data_prefix)
-        if not os.path.isdir(root_dir):
-            raise ValueError(
-                f"The specified directory for prediction data does not exist: {os.path.abspath(root_dir)}. "
-                "Existing prediction data path is required when target=predict"
-            )
-
-        return to_local_paths(
-            root_dir,
-            self._prediction_dates(),
-            fail_if_unavailable=True,
+        return input_window_paths(
+            self._prediction_window(),
+            Path(self.algorithm_pipeline_context.data_base_path)
+            / (self._prediction_source().data_prefix or "prediction"),
+            self.algorithm_pipeline_context.input_data_channels,
         )
 
     def _prediction_output_uri_spec(self) -> Any:
@@ -762,14 +893,13 @@ class AlgorithmPipeline:
             return prediction_spec["output_uri"]
         raise ValueError(f"prediction_spec.output_uri is required for target=predict on {self.algorithm_name}")
 
-    def _prediction_template_context(self) -> dict[str, str]:
+    def _prediction_template_context(self) -> dict[str, Any]:
         return {
             "algorithm_name": self.algorithm_name,
             "algorithm_version": self.algorithm_version,
             "hyperparameter_slug": self.hyperparameter_slug(),
             "parameter_version": self.parameter_version,
-            "last_test_date": self.last_test_time.isoformat(),
-            "last_test_time": self.last_test_time.isoformat(),
+            "training_cutoff_time": self._effective_training_cutoff_time(),
             "data_environment": self.data_environment,
             "ran_at": self.ran_at,
         }
@@ -789,24 +919,51 @@ class AlgorithmPipeline:
         if not isinstance(output_uri_template, str) or not output_uri_template.strip():
             raise ValueError(f"prediction_spec.output_uri must resolve to a non-empty string for {self.algorithm_name}")
 
-        output_uri = Template(output_uri_template).render(self._prediction_template_context()).strip()
+        output_uri = _TEMPLATES.from_string(output_uri_template).render(self._prediction_template_context()).strip()
         if not output_uri:
             raise ValueError(f"prediction_spec.output_uri rendered to an empty string for {self.algorithm_name}")
         return output_uri
 
+    def _daily_data_root(self, input_name: str, data_prefix: str | None) -> str:
+        context = self.algorithm_pipeline_context
+        spec = self.algorithm_definition.get(f"{input_name}_data_spec", {})
+        if "uri" in spec:
+            uri = resolved_source_uri(spec, self.data_environment, input_name)
+            if uri.startswith("table:"):
+                raise ValueError(f"Input {input_name} requires a Spark table reader: {uri}")
+            if context.input_data_channels is not None:
+                sagemaker_input_uri(uri, input_name)
+                mount = context.input_data_channels.get(uri)
+                if mount is None:
+                    raise ValueError(f"SageMaker input {input_name} is not mounted: {uri}")
+                return str(mount)
+            if uri.startswith("file:"):
+                return str(file_path(uri))
+        return os.path.join(context.data_base_path, data_prefix or input_name)
+
     def training_data_paths(self):
+        from hotvect.training.execution import generation_data_paths
+
+        generation = self._generation()
+        if generation is not None:
+            return generation_data_paths(self, generation, "train")
         return to_local_paths(
-            os.path.join(self.algorithm_pipeline_context.data_base_path, self._get_train_data_prefix() or "train"),
+            self._daily_data_root("train", self._get_train_data_prefix()),
             self._training_dates(),
         )
 
     def _test_dates(self):
-        return [self.last_test_time]
+        return [self.data_date]
 
     def test_data_paths(self) -> list[str]:
+        from hotvect.training.execution import generation_data_paths
+
+        generation = self._generation()
+        if generation is not None:
+            return generation_data_paths(self, generation, "test")
         testing_dates = self._test_dates()
         # For convenience, when test data is not available, it returns an empty list rather than failing
-        root_dir = os.path.join(self.algorithm_pipeline_context.data_base_path, self._get_test_data_prefix() or "test")
+        root_dir = self._daily_data_root("test", self._get_test_data_prefix())
         if not os.path.isdir(root_dir):
             # It is legal to specify empty test data
             # However, to avoid this being a mistake, code requires that at least the root dir exists
@@ -818,13 +975,65 @@ class AlgorithmPipeline:
         return to_local_paths(
             root_dir,
             testing_dates,
-            fail_if_unavailable=False,
+            fail_if_unavailable=self.algorithm_pipeline_context.training_execution is not None,
         )
 
-    def data_dependencies(self, *, target: str | None = None) -> list[DataDependency]:
+    def data_dependencies(self, *, target: str | None = None, include_children: bool = True) -> list[DataDependency]:
         ret = []
+        definition: Mapping[str, Any] = self.algorithm_definition
+        execution = self.algorithm_pipeline_context.training_execution
+        if execution is not None and target is None:
+            target = execution.target(self)
         effective_target = self._resolve_run_target(evaluate=True, target=target)
         uses_prebuilt_parameters = self._uses_prebuilt_parameters()
+        generation = self._generation()
+        if generation is not None:
+            from hotvect.training.sources import definition_sources
+
+            sources = definition_sources(self.algorithm_definition, self.data_environment)
+            for name, window in generation.inputs.items():
+                held_out = not self.algorithm_is_state and name == "test"
+                if (
+                    not window.partitions
+                    or (held_out and effective_target != "evaluate")
+                    or (not held_out and uses_prebuilt_parameters)
+                ):
+                    continue
+                source = sources[name]
+                ret.append(
+                    DataDependency(
+                        self.algorithm_name,
+                        self.algorithm_version,
+                        source.data_prefix,
+                        {partition.label for partition in window.partitions},
+                        "state" if self.algorithm_is_state else name,
+                        {"uri": window.source_uri},
+                        partition=source.partition,
+                    )
+                )
+            if not uses_prebuilt_parameters:
+                for name, uri in generation.static_inputs.items():
+                    spec = definition["source_data"][name]
+                    ret.append(
+                        DataDependency(
+                            self.algorithm_name,
+                            self.algorithm_version,
+                            spec.get("data_prefix", name),
+                            set(),
+                            "state",
+                            {"uri": uri},
+                        )
+                    )
+            if include_children and not uses_prebuilt_parameters:
+                for child in self.dependency_pipelines.values():
+                    ret.extend(
+                        child.data_dependencies(
+                            target=self._target_for_dependency(child, parent_target=effective_target)
+                        )
+                    )
+            if effective_target == "predict":
+                ret.append(self._prediction_data_dependency())
+            return ret
         no_encode_cache_assignment = (
             effective_target == "encode-cache"
             and self.encode_partition_dates is not None
@@ -847,9 +1056,7 @@ class AlgorithmPipeline:
                     data_prefix=train_data_prefix,
                     data_dates=set(self._training_dates()),
                     data_type="train",
-                    additional_properties=extract_additional_properties(
-                        self.algorithm_definition.get("train_data_spec")
-                    ),
+                    additional_properties=extract_additional_properties(definition.get("train_data_spec")),
                 )
             )
 
@@ -863,33 +1070,19 @@ class AlgorithmPipeline:
                         data_prefix=test_data_prefix,
                         data_dates=set(self._test_dates()),
                         data_type="test",
-                        additional_properties=extract_additional_properties(
-                            self.algorithm_definition.get("test_data_spec")
-                        ),
+                        additional_properties=extract_additional_properties(definition.get("test_data_spec")),
                     )
                 )
         elif effective_target == "predict":
-            prediction_spec = self._require_prediction_spec()
-            prediction_data_prefix = self._get_prediction_data_prefix()
-            if prediction_data_prefix:
-                ret.append(
-                    DataDependency(
-                        algorithm_name=self.algorithm_name,
-                        algorithm_version=self.algorithm_version,
-                        data_prefix=prediction_data_prefix,
-                        data_dates=set(self._prediction_dates()),
-                        data_type="prediction",
-                        additional_properties=extract_additional_properties(prediction_spec),
-                    )
-                )
+            ret.append(self._prediction_data_dependency())
 
         # When a prebuilt parameter package is pinned, state generation is skipped and raw source_data
         # channels should not be auto-attached for SageMaker submission.
         if not uses_prebuilt_parameters and not no_encode_cache_assignment:
             # Add state data dependencies
-            source_data = self.algorithm_definition.get("source_data", {})
+            source_data = definition.get("source_data", {})
             for source_prefix_name, per_source_config in source_data.items():
-                data_prefix = per_source_config.get("data_prefix")
+                data_prefix = per_source_config.get("data_prefix", source_prefix_name)
                 number_of_days = per_source_config.get("number_of_days", None)
                 lag_days = per_source_config.get("lag_days", None)
 
@@ -905,7 +1098,7 @@ class AlgorithmPipeline:
                 if number_of_days is None and lag_days is None:
                     dates = set()
                 else:
-                    start_date = self.last_test_time - timedelta(days=lag_days)
+                    start_date = self.data_date - timedelta(days=lag_days)
                     dates = {start_date - timedelta(days=n) for n in range(number_of_days)}
 
                 ret.append(
@@ -920,14 +1113,61 @@ class AlgorithmPipeline:
                 )
 
         # Include dependencies from dependency pipelines
-        if not uses_prebuilt_parameters:
+        if include_children and not uses_prebuilt_parameters:
             for dependency in self.dependency_pipelines.values():
                 dependency_target = self._target_for_dependency(dependency, parent_target=effective_target)
                 ret.extend(dependency.data_dependencies(target=dependency_target))
         return ret
 
-    def state_source_path(self, source_config: dict[str, Any]):
-        data_prefix = source_config["data_prefix"]
+    def _prediction_data_dependency(self):
+        source = self._prediction_source()
+        window = self._prediction_window()
+        return DataDependency(
+            self.algorithm_name,
+            self.algorithm_version,
+            source.data_prefix,
+            {partition.label for partition in window.partitions},
+            "prediction",
+            {"uri": source.source_uri},
+            partition=source.partition,
+        )
+
+    def _effective_training_cutoff_time(self):
+        generation = self._generation()
+        return generation.training_cutoff_time if generation is not None else self.training_cutoff_time
+
+    def _generation(self):
+        execution = self.algorithm_pipeline_context.training_execution
+        if execution is not None:
+            return execution.generation(self)
+        if not self._inputs_prepared:
+            from hotvect.training.execution import input_generations, package_training_paths, walk_pipeline
+            from hotvect.training.sources import CommittedInputs
+
+            generations = input_generations(
+                self,
+                self.training_cutoff_time,
+                CommittedInputs(None, data_environment=self.data_environment),
+                training_paths=package_training_paths(self),
+            )
+            for path, node in walk_pipeline(self):
+                node.input_generation = generations.get(path)
+                node._inputs_prepared = True
+        return self.input_generation
+
+    def state_source_data(self, source_name: str) -> dict:
+        """One `sources` entry of the snapshot generation request."""
+        definition = cast(StateAlgorithmDefinition, self.algorithm_definition)
+        source_config = definition["source_data"][source_name]
+        from hotvect.training.execution import generation_source_data
+
+        generation = self._generation()
+        if generation is not None and source_name in generation.inputs:
+            return generation_source_data(self, generation, source_name)
+        uri = self._source_data_uri(source_name)
+        if uri and uri.startswith("table:"):
+            return {"table": table_name(uri)}
+        data_prefix = source_config.get("data_prefix", source_name)
         number_of_days = source_config.get("number_of_days", None)
         lag_days = source_config.get("lag_days", None)
 
@@ -939,36 +1179,71 @@ class AlgorithmPipeline:
                 f"Got number_of_days={number_of_days}, lag_days={lag_days}"
             )
 
-        base_dir = (
-            self.algorithm_pipeline_context.state_source_base_path or self.algorithm_pipeline_context.data_base_path
-        )
-        root_dir = os.path.join(base_dir, data_prefix)
+        root_dir = self._source_data_root(source_name, uri)
 
+        if number_of_days is None and lag_days is None:
+            return {"root": root_dir}
+
+        # A daily dt= directory covers that UTC day, like any start-labelled partition.
+        start_date = self.data_date - timedelta(days=lag_days)
+        dates = [start_date - timedelta(days=n) for n in range(number_of_days)]
+        return {
+            "root": root_dir,
+            "partition_duration": "P1D",
+            "partitions": [
+                {
+                    "path": path,
+                    "start": datetime.combine(
+                        dt_directory_date(path), datetime.min.time(), tzinfo=timezone.utc
+                    ).isoformat(),
+                }
+                for path in to_local_paths(root_dir, dates, fail_if_unavailable=True)
+            ],
+        }
+
+    def _source_data_uri(self, source_name: str) -> str | None:
+        generation = self._generation()
+        if generation is not None:
+            return generation.static_inputs[source_name]
+        source_config = self.algorithm_definition["source_data"][source_name]
+        if "uri" not in source_config:
+            return None
+        return resolved_source_uri(source_config, self.data_environment, source_name)
+
+    def _source_data_root(self, source_name: str, uri: str | None) -> str:
+        """Local directory of a source_data input that is not read through a committed window."""
+        context = self.algorithm_pipeline_context
+        data_prefix = self.algorithm_definition["source_data"][source_name].get("data_prefix", source_name)
+        if uri and uri.startswith("file:"):
+            root_dir = str(file_path(uri))
+        elif uri and context.input_data_channels is not None:
+            root_dir = str(context.input_data_channels[uri])
+        else:
+            base_dir = (
+                context.state_source_base_path or context.data_base_path
+                if self.algorithm_is_state
+                else context.data_base_path
+            )
+            root_dir = os.path.join(base_dir, data_prefix)
         if not os.path.isdir(root_dir):
             raise ValueError(
-                f"State source data {data_prefix} does not exist: {os.path.abspath(root_dir)}. "
-                "State source data cannot be absent"
+                f"Source data {data_prefix} does not exist: {os.path.abspath(root_dir)}. Source data cannot be absent"
             )
+        return root_dir
 
-        # If both are None, treat as non-partitioned static data
-        if number_of_days is None and lag_days is None:
-            # Return directory path for non-partitioned data
-            # Java will scan the directory itself
-            return [root_dir]
-
-        # Date-partitioned data
-        start_date = self.last_test_time - timedelta(days=lag_days)
-        dates = [start_date - timedelta(days=n) for n in range(number_of_days)]
-
-        # Fail if asked dates are not available
-        return to_local_paths(
-            root_dir,
-            dates,
-            fail_if_unavailable=True,
-        )
+    def _source_data_paths(self) -> dict[str, str]:
+        """Local directories of a trainable algorithm's source_data, keyed by input name."""
+        paths = {}
+        for name in self.algorithm_definition.get("source_data", {}):
+            uri = self._source_data_uri(name)
+            if uri and uri.startswith("table:"):
+                raise ValueError(f"Input {name} requires a Spark table reader: {uri}")
+            paths[name] = self._source_data_root(name, uri)
+        return paths
 
     def state_output_path(self) -> str:
-        state_output_filename = self.algorithm_definition.get("state_output_filename", None)
+        definition = cast(StateAlgorithmDefinition, self.algorithm_definition)
+        state_output_filename = definition.get("state_output_filename", None)
         if state_output_filename is None:
             return self._algorithm_parameter_source_path()
         if not isinstance(state_output_filename, str):
@@ -1018,10 +1293,13 @@ class AlgorithmPipeline:
         return os.path.join(self.output_path(), "audit")
 
     def predict_parameter_file_path(self) -> str:
-        return os.path.join(
-            self.output_path(),
-            f"{self.hyperparameter_slug()}@{self.parameter_version}.parameters.zip",
+        generation = self._generation()
+        filename = (
+            f"{self.parameter_version}-{generation.artifact_type}.zip"
+            if generation is not None
+            else f"{self.hyperparameter_slug()}@{self.parameter_version}.parameters.zip"
         )
+        return os.path.join(self.output_path(), filename)
 
     def parameter_source_path(self) -> str:
         return self._parameter_source_root
@@ -1035,8 +1313,13 @@ class AlgorithmPipeline:
     def _set_parameter_source_root(self, parameter_source_root: str, *, owns_root: bool) -> None:
         self._parameter_source_root = parameter_source_root
         self._owns_parameter_source_root = owns_root
-        for dependency_pipeline in self.dependency_pipelines.values():
-            dependency_pipeline._set_parameter_source_root(parameter_source_root, owns_root=False)
+        for name, dependency_pipeline in self.dependency_pipelines.items():
+            if name in self.shared_dependencies:
+                dependency_pipeline._set_parameter_source_root(
+                    f"{dependency_pipeline.output_path()}.parameters", owns_root=True
+                )
+            else:
+                dependency_pipeline._set_parameter_source_root(parameter_source_root, owns_root=False)
 
     def _algorithm_parameter_source_path(self) -> str:
         return os.path.join(self.parameter_source_path(), self.algorithm_name)
@@ -1045,17 +1328,35 @@ class AlgorithmPipeline:
         return os.path.join(self._algorithm_parameter_source_path(), "algorithm-parameters.json")
 
     def _algorithm_parameter_definition_path(self) -> str:
-        return os.path.join(self._algorithm_parameter_source_path(), "algorithm_definition.json")
+        return os.path.join(self._algorithm_parameter_source_path(), ALGORITHM_DEFINITION_FILENAME)
+
+    def _generate_state_metadata_parameter_path(self) -> str:
+        return os.path.join(self._algorithm_parameter_source_path(), GENERATE_STATE_METADATA_FILENAME)
 
     def _write_algorithm_definition(self) -> str:
         """Write algorithm definition so that Java can read it"""
-        algorithm_definition_path = os.path.join(self.metadata_path(), "algorithm_definition.json")
+        algorithm_definition_path = os.path.join(self.metadata_path(), ALGORITHM_DEFINITION_FILENAME)
         trydelete(algorithm_definition_path)
         with open(algorithm_definition_path, "w") as fp:
             json.dump(self.algorithm_definition, fp)
+        # Dependencies carry their own versions, so record which directories they actually use.
+        algorithm_dependencies_path = os.path.join(self.metadata_path(), ALGORITHM_DEPENDENCIES_FILENAME)
+        trydelete(algorithm_dependencies_path)
+        with open(algorithm_dependencies_path, "w") as fp:
+            json.dump(
+                {
+                    name: {
+                        "artifact_slug": pipeline.hyperparameter_slug(),
+                        "parameter_id": pipeline.parameter_version,
+                        "is_state": pipeline.algorithm_is_state,
+                    }
+                    for name, pipeline in self.dependency_pipelines.items()
+                },
+                fp,
+            )
         return algorithm_definition_path
 
-    def _write_data(self, data: dict, dest_file_name: str) -> str:
+    def _write_data(self, data: dict[str, Any] | AlgorithmDefinition, dest_file_name: str) -> str:
         """Write algorithm definition so that Java can read it"""
         dest = dest_file_name  # Use path as-is (callers provide full path)
         os.makedirs(os.path.dirname(dest), exist_ok=True)  # Ensure parent dirs exist
@@ -1157,7 +1458,14 @@ class AlgorithmPipeline:
                 finally:
                     combined_handler.close()
 
-    def _stream_output_to_stage_log(self, *, stage: str, cmd: list[str]) -> None:
+    def _stream_output_to_stage_log(
+        self,
+        *,
+        stage: str,
+        cmd: list[str],
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+    ) -> None:
         metadata_dir = self._stage_metadata_dir(stage)
         stdout_stderr_log_path = os.path.join(metadata_dir, "stdout-stderr.log")
         with open(stdout_stderr_log_path, "a", encoding="utf-8") as fp:
@@ -1168,9 +1476,9 @@ class AlgorithmPipeline:
                 fp.write(chunk)
                 fp.flush()
 
-            env = os.environ.copy()
+            env = os.environ.copy() if env is None else env
             env.setdefault("HOTVECT_PYTHON_EXECUTABLE", sys.executable)
-            stream_output(cmd, _display, env=env)
+            stream_output(cmd, _display, env=env, cwd=cwd)
 
     def run_all(
         self,
@@ -1180,17 +1488,35 @@ class AlgorithmPipeline:
         materialize_parameter_package: bool | None = None,
         _reuse_parameter_source: bool = False,
     ) -> dict[str, Any]:
+        execution = self.algorithm_pipeline_context.training_execution
+        if execution is not None:
+            execution.prepare()
+            _reuse_parameter_source = _reuse_parameter_source or execution.reuse_produced(self)
+        if execution is None:
+            from hotvect.training.execution import walk_pipeline
+
+            for _, node in walk_pipeline(self):
+                if node.shared_dependencies:
+                    raise ValueError(
+                        "Shared dependencies require a parameter store and independent publications; use --parameter-store"
+                    )
+        elif target is None:
+            target = execution.target(self)
+        self._generation()
         start_time = time.time()
         execution_target = self._resolve_run_target(evaluate=evaluate, target=target)
         self._validate_runtime_target(execution_target)
         if materialize_parameter_package is None:
-            materialize_parameter_package = execution_target == "parameters"
+            materialize_parameter_package = execution_target == "parameters" or (
+                execution_target == "evaluate" and bool(self.algorithm_is_state)
+            )
         algorithm_override_metadata = validate_algorithm_override_metadata(self.algorithm_override_metadata)
         self.run_target = execution_target
         result: dict[str, Any] = {
             "algorithm_id": self.hyperparameter_slug(),
             "parameter_version": self.parameter_version,
-            "test_data_time": self.last_test_time.isoformat(),
+            # Keep the historical result key, but use this node's cutoff (a child may lag its parent).
+            "test_data_time": self._effective_training_cutoff_time().isoformat(),
             "ran_at": self.ran_at,
             "run_target": execution_target,
             "algorithm_definition": self.algorithm_definition,
@@ -1203,7 +1529,7 @@ class AlgorithmPipeline:
         if execution_target == "predict":
             prediction_spec = self._require_prediction_spec()
             result["prediction_spec"] = prediction_spec
-            result["prediction_data_dates"] = [x.isoformat() for x in self._prediction_dates()]
+            result["prediction_input_window"] = self._prediction_window().to_dict()
             result["prediction_output_uri"] = self.prediction_output_uri()
         if execution_target == "encode-cache" and self.encode_partition_dates:
             result["encode_partition_dates"] = [x.isoformat() for x in self._encode_partition_dates()]
@@ -1226,12 +1552,15 @@ class AlgorithmPipeline:
             )
             available_predict_parameter_cache_path = (
                 None
-                if no_encode_cache_assignment or _reuse_parameter_source
+                if no_encode_cache_assignment or _reuse_parameter_source or execution is not None
                 else self.available_predict_parameter_cache_path()
             )
             predict_parameters_prepared = _reuse_parameter_source
             encode_parameters_prepared = False
-            if _reuse_parameter_source:
+            if execution is not None and execution.binding(self) is not None:
+                result["package_predict_params"] = execution.import_binding(self)
+                predict_parameters_prepared = True
+            elif _reuse_parameter_source:
                 result["package_predict_params"] = {
                     "source": self.parameter_source_path(),
                     "package": None,
@@ -1256,7 +1585,9 @@ class AlgorithmPipeline:
             with_parameter_cache_path = _recursive_get(
                 self.algorithm_definition, ["hotvect_execution_parameters", "with_parameter"]
             )
-            if with_parameter_cache_path and self.dependency_pipelines:
+            if execution is not None and execution.binding(self) is not None:
+                result["dependencies"] = {"skipped": "The published parameter includes the complete dependency graph"}
+            elif with_parameter_cache_path and self.dependency_pipelines:
                 logger.info(
                     f'"with_parameter" is specified for {self.algorithm_name}; skipping dependency preparation for: '
                     f"{sorted(self.dependency_pipelines.keys())}. "
@@ -1339,6 +1670,7 @@ class AlgorithmPipeline:
             inference_stages = ["predict", "evaluate", "performance_test", "encode_test", "audit"]
             if self.algorithm_is_state:
                 logger.info(f"Algorithm {self.algorithm_name} is a state. There are no evaluation steps")
+                self._restore_generate_state_metadata()
                 self._skip_stages(result, inference_stages, "This algorithm is a state")
             elif execution_target == "parameters":
                 if _recursive_get(self.algorithm_definition, ["hotvect_execution_parameters", "with_parameter"]):
@@ -1383,6 +1715,8 @@ class AlgorithmPipeline:
                         self._step_encode_test_data(result)
                         self._step_execute_audit(result)
                 else:
+                    if execution is not None and self._get_test_data_prefix():
+                        raise ValueError(f"Cannot finalize {self.algorithm_name}: required evaluation data is missing")
                     logger.info(
                         "No %s data available, skipping tasks %s for: %s",
                         "prediction" if execution_target == "predict" else "test",
@@ -1399,12 +1733,17 @@ class AlgorithmPipeline:
                         ),
                     )
 
+            if execution is not None:
+                execution.complete(self, result)
+
             if clean:
                 logger.info(f"Cleaning output dir for {self.algorithm_name}")
                 self.clean_output()
                 logger.info(f"Cleaned output dir for {self.algorithm_name}")
 
             result["timing_info_sec"]["total_time"] = time.time() - start_time
+            if execution is not None and execution.paths[id(self)] == execution.plan.root:
+                result["published_parameters"] = execution.published_results()
             self._write_data(result, os.path.join(self.metadata_path(), "result.json"))
             logger.info(f"Completed {self.algorithm_name}: {self.__dict__}")
             return result
@@ -1428,6 +1767,9 @@ class AlgorithmPipeline:
         *,
         parent_target: str | None = None,
     ) -> str:
+        execution = self.algorithm_pipeline_context.training_execution
+        if execution is not None:
+            return execution.target(dependency)
         if (parent_target or self.run_target) == "encode-cache" and not dependency.algorithm_is_state:
             return "encode-cache"
         training_image_major_version = _training_container_hotvect_major(
@@ -1445,10 +1787,12 @@ class AlgorithmPipeline:
         return _normalize_run_target(self.run_target)
 
     def _validate_runtime_target(self, target: str) -> None:
-        if target != "parameters" and not self.algorithm_definition.get("algorithm_factory_classname"):
+        if target not in {"parameters", "evaluate"} and not self.algorithm_definition.get(
+            "algorithm_factory_classname"
+        ):
             raise ValueError(
                 f"Algorithm {self.algorithm_name} requires algorithm_factory_classname for target {target!r}. "
-                "Use target 'parameters' for a generator-only definition."
+                "Generator-only definitions support 'parameters' and 'evaluate' without inference stages."
             )
 
     @staticmethod
@@ -1577,6 +1921,15 @@ class AlgorithmPipeline:
     def _stage_metadata_file(self, stage: str) -> str:
         return os.path.join(self._stage_metadata_dir(stage), "metadata.json")
 
+    def _restore_generate_state_metadata(self) -> None:
+        """Materialize the generate-state report carried with the state, also when the state was reused."""
+        source = self._generate_state_metadata_parameter_path()
+        # Older parameters and state caches, and state_output_filename state caches, lack the report.
+        # hotvect_state_dependency_metadata rejects such dependencies.
+        if os.path.isfile(source):
+            os.makedirs(self._stage_metadata_dir("generate-state"), exist_ok=True)
+            shutil.copy2(source, self._stage_metadata_file("generate-state"))
+
     @staticmethod
     def _task_name_to_offline_util_subcommand(task_name: str) -> str | None:
         # hotvect-offline-util uses picocli subcommands (encode, predict, audit, generate-state, performance-test, ...).
@@ -1588,19 +1941,50 @@ class AlgorithmPipeline:
             "audit": "audit",
             "performance-test": "performance-test",
             "generate-state": "generate-state",
+            "generate-snapshot": "generate-snapshot",
+            "generate-patch": "generate-patch",
         }.get(task_name)
 
     def _base_command(self, task_name: str, metadata_location: str, max_threads: int = -1) -> list[str]:
+        from hotvect.training.execution import shared_pipeline_roots
+
+        independent = list(shared_pipeline_roots(self))
         ret = [
             "java",
             "-cp",
             f"{hotvect.hotvectjar.HOTVECT_JAR_PATH}",
         ]
         resolved_jvm_args = normalize_runtime_jvm_args(
-            _get_jvm_args(self.algorithm_definition, task_name, self.algorithm_pipeline_context.jvm_options)
+            _get_jvm_args(
+                self.algorithm_definition,
+                "generate-state" if task_name in {"generate-snapshot", "generate-patch"} else task_name,
+                self.algorithm_pipeline_context.jvm_options,
+            )
         )
         ret.extend(resolved_jvm_args)
         subcommand = self._task_name_to_offline_util_subcommand(task_name)
+        source = self.algorithm_pipeline_context.algorithm_source
+        if independent and not (isinstance(source, EmsHistorySource) and subcommand in {"predict", "performance-test"}):
+            if subcommand not in {"encode", "audit", "predict", "performance-test"}:
+                raise ValueError(f"{subcommand} does not support fixed shared dependency compositions")
+            source = FixedCompositionSource(
+                Path(self._write_fixed_composition(subcommand)),
+                source.domain_model_jars
+                if source
+                else tuple(self.algorithm_pipeline_context.additional_jar_files or []),
+            )
+        if (
+            isinstance(source, EmsHistorySource)
+            and source.composition_path is not None
+            and subcommand in {"encode", "audit"}
+        ):
+            source = FixedCompositionSource(
+                source.composition_path, source.domain_model_jars, parameter_store=source.parameter_store
+            )
+        composed = source is not None and (
+            subcommand in {"predict", "performance-test"}
+            or (subcommand in {"encode", "audit"} and isinstance(source, FixedCompositionSource))
+        )
         ret.extend(
             [
                 "com.hotvect.offlineutils.commandline.Main",
@@ -1613,10 +1997,49 @@ class AlgorithmPipeline:
                 metadata_location,
             ]
         )
-        if self.algorithm_pipeline_context.additional_jar_files:
+        if composed:
+            if isinstance(source, (FixedCompositionSource, EmsHistorySource)) and not (
+                independent and isinstance(source, FixedCompositionSource)
+            ):
+                from hotvect.offline.parameter_history import prepare_source
+
+                if isinstance(source, EmsHistorySource) and source.composition_path is not None:
+                    encoding_source = FixedCompositionSource(
+                        source.composition_path, source.domain_model_jars, parameter_store=source.parameter_store
+                    )
+                    if encoding_source in self._prepared_offline_sources:
+                        source = replace(
+                            source,
+                            composition_path=self._prepared_offline_sources[encoding_source].composition_path,
+                            parameter_store=None,
+                        )
+                if source not in self._prepared_offline_sources:
+                    self._prepared_offline_sources[source] = prepare_source(
+                        source,
+                        destination=Path(self.metadata_path())
+                        / f"prepared-source-{len(self._prepared_offline_sources)}.json",
+                    )
+                source = self._prepared_offline_sources[source]
+            ret.extend(build_offline_algorithm_source_args(source))
             ret.extend(
-                ["--additional-jars", ",".join(str(x) for x in self.algorithm_pipeline_context.additional_jar_files)]
+                [
+                    "--parameters",
+                    (
+                        self.parameter_source_path()
+                        if subcommand in {"encode", "audit"}
+                        else self.materialize_predict_parameter_package()
+                    ),
+                ]
             )
+        elif self.algorithm_pipeline_context.additional_jar_files:
+            ret.extend(
+                [
+                    "--additional-jars",
+                    ",".join(str(x) for x in self.algorithm_pipeline_context.additional_jar_files),
+                ]
+            )
+        if source is not None and not composed and subcommand in {"encode", "audit"}:
+            ret.extend(["--parameters", self.parameter_source_path()])
         # Execution options are subcommand-specific in picocli. (E.g., generate-state does not accept max-threads.)
         supports_execution_options = subcommand in {"encode", "predict", "audit", "performance-test"}
         if supports_execution_options:
@@ -1640,6 +2063,73 @@ class AlgorithmPipeline:
                 ret.extend(["--batch-size", str(self.algorithm_pipeline_context.batch_size)])
         return ret
 
+    def _write_fixed_composition(self, task: str) -> str:
+        from hotvect.training.execution import shared_pipeline_roots
+
+        self.validate_shared_composition()
+        algorithms = {}
+        workload = _recursive_get(
+            self.algorithm_definition, ["hotvect_execution_parameters", "performance-test", "workload_mode"]
+        )
+        use_history = task != "performance-test" or str(workload).strip().lower() == "batch"
+
+        def include(node):
+            identity = node.algorithm_id_slug()
+            parameter_path = Path(node.parameter_source_path())
+            if node is not self and "patch_interval" in node.algorithm_definition.get("parameter_updates", {}):
+                execution = self.algorithm_pipeline_context.training_execution
+                if execution is None:
+                    raise ValueError("Historical shared dependencies require a parameter store")
+                parameter_path = (
+                    execution.replay_snapshot(node, self) if use_history else execution.selected_parameter(node, self)
+                )
+            selected = {
+                "jar_uri": Path(node.algorithm_jar_path()).resolve().as_uri(),
+                # Keep the conventional store layout of a FastFile-backed view;
+                # resolving its symlinks would discard algorithm/version parents.
+                "parameter": {"uri": parameter_path.absolute().as_uri()},
+            }
+            if identity in algorithms:
+                if algorithms[identity] != selected:
+                    raise ValueError(f"Conflicting fixed shared artifact for {identity}")
+                return
+            algorithms[identity] = selected
+            for child in shared_pipeline_roots(node):
+                include(child)
+
+        include(self)
+        source = self.algorithm_pipeline_context.algorithm_source
+        document = (
+            json.loads(source.composition_path.read_text())
+            if isinstance(source, FixedCompositionSource)
+            else {"algorithms": {}, "slot_bindings": {}}
+        )
+        # Explicit slot selections stay pinned; prepared shared children use this invocation's parameters.
+        document["algorithms"].update(algorithms)
+        document["root"] = self.algorithm_id_slug()
+        document["root_definition"] = self.algorithm_definition
+        return self._write_data(
+            document,
+            os.path.join(self.metadata_path(), "composition.json"),
+        )
+
+    def validate_shared_composition(self) -> None:
+        from hotvect.training.execution import shared_pipeline_roots
+
+        if not any(shared_pipeline_roots(self)):
+            return
+        if self.algorithm_is_state:
+            raise ValueError("Fixed shared compositions do not support state generation")
+
+    def _parameter_arguments(self) -> list[str]:
+        from hotvect.training.execution import shared_pipeline_roots
+
+        return (
+            []
+            if self.algorithm_pipeline_context.algorithm_source is not None or any(shared_pipeline_roots(self))
+            else ["--parameters", self.parameter_source_path()]
+        )
+
     def _resolve_cache_path(self, task_paths: list[str], cache_file_name=None) -> str | None:
         """
         Resolve the cache path for a given task.
@@ -1655,6 +2145,10 @@ class AlgorithmPipeline:
         - The resolved cache path as a string if caching is enabled,
           or None if caching is disabled for the task.
         """
+        # Existing cache keys do not prove exact child-artifact lineage. Planned
+        # production must not consume or publish entries in those cache namespaces.
+        if self.algorithm_pipeline_context.training_execution is not None or self._generation() is not None:
+            return None
         # Retrieve the stage cache override, falling back to the root cache policy.
         cache_override, is_task_override = self._task_cache_override(task_paths)
         cache_base_dir = self._effective_cache_base_dir()
@@ -1694,7 +2188,7 @@ class AlgorithmPipeline:
             return None
 
         # Render the cache path template
-        cache_path = Template(template).render(
+        cache_path = _TEMPLATES.from_string(template).render(
             hyperparameter_slug=self.hyperparameter_slug(),
             parameter_version=self.parameter_version,
         )
@@ -1714,9 +2208,16 @@ class AlgorithmPipeline:
 
     def generate_states(self) -> dict:
         """Generate state files with directory-based caching"""
+        definition = cast(StateAlgorithmDefinition, self.algorithm_definition)
         output_path = self.state_output_path()
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
-        state_output_filename = self.algorithm_definition.get("state_output_filename")
+        state_output_filename = definition.get("state_output_filename")
+        if state_output_filename is not None:
+            logger.warning(
+                "state_output_filename is deprecated and will be removed: %s writes its state to the "
+                "algorithm's parameter-source directory unless it is set. Remove it from the definition.",
+                self.algorithm_name,
+            )
         state_dir_name = os.path.basename(
             state_output_filename if state_output_filename is not None else self.output_path()
         )
@@ -1753,27 +2254,26 @@ class AlgorithmPipeline:
                     "skipped": f"Used cache at: {state_cache_path}",
                 }
 
-        # Cache miss - generate state
+        # Resolve the inputs and runner before replacing any previous local output.
+        generation_request = self.state_generation_request(output_path)
+        for name, source in generation_request["sources"].items():
+            if "table" in source:
+                raise ValueError(f"Input {name} requires the hotvect-spark JAR task to read table {source['table']}")
         stage = "generate-state"
         metadata_dir = self._stage_metadata_dir(stage)
         clean_dir(metadata_dir)
         trydelete(output_path)
         logger.info(f"Generating state for {self.algorithm_name} at {output_path}")
-        cmd = self._base_command("generate-state", metadata_dir)
-
-        # Handle multiple source data and format as JSON
-        source_data_dict = self.algorithm_definition["source_data"]
-        source_json = {}
-        for prefix_name, per_source_config in source_data_dict.items():
-            source_paths = self.state_source_path(per_source_config)  # Returns List[str]
-            source_json[prefix_name] = source_paths
-
-        cmd.extend(["--source", json.dumps(source_json)])
-        cmd.extend(["--dest", output_path])
-
+        request_path = Path(metadata_dir) / "generation-request.json"
+        self._write_data(generation_request, request_path)
+        kind = "patch" if "base_training_cutoff_time" in generation_request else "snapshot"
+        cmd = self._base_command(f"generate-{kind}", metadata_dir)
+        cmd.extend(["--request", str(request_path)])
         self._stream_output_to_stage_log(stage=stage, cmd=cmd)
-        logger.info(f"Generated state for {self.algorithm_name} at {output_path}")
         metadata = read_json(self._stage_metadata_file(stage))
+        logger.info(f"Generated state for {self.algorithm_name} at {output_path}")
+        # Carry the report with the state so cached and reused parameters can restore it.
+        shutil.copy2(self._stage_metadata_file(stage), self._generate_state_metadata_parameter_path())
 
         if state_cache_path and "skipped" not in metadata.keys():
             # Store generated directory tree in cache
@@ -1781,6 +2281,29 @@ class AlgorithmPipeline:
             store_file(output_path, state_cache_path)
 
         return metadata
+
+    def state_generation_request(self, destination: str) -> dict:
+        """Build the request consumed by both the file runner and the Spark JAR task."""
+        generation = self._generation()
+        kind = generation.artifact_type if generation else "snapshot"
+        sources = {
+            name: self.state_source_data(name)
+            for name, spec in self.algorithm_definition["source_data"].items()
+            if spec.get("read_by") in (None, kind)
+        }
+        return self._state_generation_request(sources, destination)
+
+    def _state_generation_request(self, sources: dict[str, dict], destination: str) -> dict:
+        """Explicit JVM generation inputs. Input provenance is recorded in the parameter metadata, not sent."""
+        generation = self._generation()
+        request = {
+            "training_cutoff_time": self._effective_training_cutoff_time().isoformat(),
+            "sources": sources,
+            "destination_dir": destination,
+        }
+        if generation is not None and generation.artifact_type == "patch":
+            request["base_training_cutoff_time"] = generation.base_training_cutoff_time.isoformat()
+        return request
 
     def available_encode_parameter_cache_path(self) -> str | None:
         encoding_parameter_cache_path = self._resolve_cache_path(["generate-state"], "encoding-parameters.zip")
@@ -1826,8 +2349,9 @@ class AlgorithmPipeline:
         self._validate_parameter_source_artifacts(is_encode=is_encode)
         self._write_data(self.algorithm_definition, self._algorithm_parameter_definition_path())
         self._parameter_source_algorithms.add(self.algorithm_name)
-        for dependency in self.dependency_pipelines.values():
-            self._parameter_source_algorithms.update(dependency._parameter_source_algorithms)
+        for name, dependency in self.dependency_pipelines.items():
+            if name not in self.shared_dependencies:
+                self._parameter_source_algorithms.update(dependency._parameter_source_algorithms)
 
         parameter_metadata_path = self._algorithm_parameter_metadata_path()
         parameter_metadata_name = os.path.join(self.algorithm_name, "algorithm-parameters.json")
@@ -1837,19 +2361,40 @@ class AlgorithmPipeline:
             if package_name != parameter_metadata_name
         ]
 
+        generation = self._generation()
         algorithm_parameters = {
             "algorithm_name": self.algorithm_name,
             "algorithm_version": self.algorithm_version,
             "hyperparameter_version": self.hyper_parameter_version,
             "parameter_id": self.parameter_version,
             "ran_at": self.ran_at,
-            "last_test_time": self.last_test_time.isoformat(),
+            "training_cutoff_time": (
+                generation.training_cutoff_time.isoformat()
+                if generation is not None
+                else self.training_cutoff_time.isoformat()
+            ),
             "algorithm_definition": self.algorithm_definition,
             "sources": sources,
             "source": parameter_source_path,
             "package": package_path,
             "type": "encode" if is_encode else "predict",
         }
+        from hotvect.training.execution import shared_pipeline_roots, walk_pipeline
+        from hotvect.training.policy import json_values_match
+
+        shared_parameters = {}
+        for shared in shared_pipeline_roots(self):
+            for _, node in walk_pipeline(shared):
+                metadata = read_json(node._algorithm_parameter_metadata_path())
+                if node.algorithm_name in shared_parameters and not json_values_match(
+                    shared_parameters[node.algorithm_name], metadata
+                ):
+                    raise ValueError(f"Conflicting shared parameter binding: {node.algorithm_name}")
+                shared_parameters[node.algorithm_name] = metadata
+        if shared_parameters:
+            algorithm_parameters["shared_parameters"] = shared_parameters
+        if generation is not None:
+            algorithm_parameters.update(generation.to_dict())
         self._write_data(algorithm_parameters, parameter_metadata_path)
 
         return algorithm_parameters
@@ -1863,18 +2408,20 @@ class AlgorithmPipeline:
                 metadata_paths = {
                     Path(self._algorithm_parameter_metadata_path()).resolve(),
                     Path(self._algorithm_parameter_definition_path()).resolve(),
+                    Path(self._generate_state_metadata_parameter_path()).resolve(),
                 }
                 if any(path.resolve() not in metadata_paths for path in state_output_path.rglob("*") if path.is_file()):
                     return
 
-            if self.algorithm_definition.get("state_output_filename") is not None:
+            definition = cast(StateAlgorithmDefinition, self.algorithm_definition)
+            if definition.get("state_output_filename") is not None:
                 raise FileNotFoundError(
                     f"No state files found for {self.algorithm_name}. "
                     f"Expected configured state output path at {state_output_path} to be a file or directory."
                 )
             raise FileNotFoundError(f"No files found in state directory for {self.algorithm_name}: {state_output_path}")
 
-        if "training_command" not in self.algorithm_definition or is_encode:
+        if "command" not in self.algorithm_definition.get("training", {}) or is_encode:
             return
 
         parameter_path = Path(self.parameter_file_path())
@@ -1890,16 +2437,23 @@ class AlgorithmPipeline:
         *,
         is_encode: bool,
         parameter_archive_path: str,
+        namespaces: set[str] | None = None,
     ) -> dict[str, Any]:
         parameter_source_path = self.parameter_source_path()
         with zipfile.ZipFile(parameter_archive_path, "r") as archive:
             source_algorithms = self._validate_parameter_archive(archive)
+            if namespaces is not None:
+                if namespaces - source_algorithms:
+                    raise ValueError("Parameter archive does not contain all planned namespaces")
+                source_algorithms = namespaces
             if self._owns_parameter_source_root:
                 clean_dir(parameter_source_path)
             else:
                 Path(parameter_source_path).mkdir(parents=True, exist_ok=True)
 
             for archive_member in archive.infolist():
+                if namespaces is not None and archive_member.filename.split("/", 1)[0] not in namespaces:
+                    continue
                 target_path = resolve_path_within_base(parameter_source_path, archive_member.filename)
                 if archive_member.is_dir():
                     if target_path.exists() and not target_path.is_dir():
@@ -2150,7 +2704,7 @@ class AlgorithmPipeline:
         schema_description_location: str | None = None,
         stage: str | None = None,
     ) -> dict[str, Any]:
-        if "training_command" not in self.algorithm_definition:
+        if "command" not in self.algorithm_definition.get("training", {}):
             logger.info(
                 f"Skipping {'test' if is_test else 'train'} encoding for {self.algorithm_name} because no training command exists"
             )
@@ -2173,7 +2727,7 @@ class AlgorithmPipeline:
         cmd.extend(["--source", ",".join(source_paths)])
         cmd.extend(["--dest-schema-description", schema_description_location])
         cmd.extend(["--dest", encoded_data_location])
-        cmd.extend(["--parameters", self.parameter_source_path()])
+        cmd.extend(self._parameter_arguments())
         logger.info(
             f"Encoding {'test' if is_test else 'train'} data for {self.algorithm_name} to {encoded_data_location}"
         )
@@ -2199,10 +2753,27 @@ class AlgorithmPipeline:
         cmd = self._base_command("encode", metadata_dir)
         cmd.extend(["--source-dest-mappings", mappings_path])
         cmd.extend(["--dest-schema-description", schema_description_location])
-        cmd.extend(["--parameters", self.parameter_source_path()])
+        cmd.extend(self._parameter_arguments())
         logger.info("Encoding %s training-data partition(s) in one process", len(mappings))
         self._stream_output_to_stage_log(stage=stage, cmd=cmd)
         return read_json(self._stage_metadata_file(stage))
+
+    def _encode_preserving_training_partitions(self) -> dict[str, Any]:
+        window = self._generation().inputs["train"]
+        source_paths = self.training_data_paths()
+        destination = Path(self.encoded_data_file_path())
+        trydelete(str(destination))
+        # Derive output names from the source layout, independent of local/SageMaker mount names.
+        mappings = [
+            {
+                "sources": [source],
+                "dest": str(destination / partition.data_uri[len(window.source_uri) :]),
+            }
+            for source, partition in zip(source_paths, window.partitions, strict=True)
+        ]
+        return self._do_encode_source_dest_mappings(
+            mappings, self.encoded_schema_description_file_path(), stage="encode"
+        )
 
     def _load_or_create_encode_partition(
         self,
@@ -2408,8 +2979,7 @@ class AlgorithmPipeline:
                 }
             raise ValueError("Encode partition cache requires at least one training date")
 
-        train_data_prefix = self._get_train_data_prefix() or "train"
-        root_dir = os.path.join(self.algorithm_pipeline_context.data_base_path, train_data_prefix)
+        root_dir = self._daily_data_root("train", self._get_train_data_prefix())
         if not os.path.isdir(root_dir):
             raise ValueError(f"The specified directory for training data does not exist: {os.path.abspath(root_dir)}")
 
@@ -2444,7 +3014,7 @@ class AlgorithmPipeline:
         }
 
     def should_train(self) -> bool:
-        return "training_command" in self.algorithm_definition
+        return "command" in self.algorithm_definition.get("training", {})
 
     def encode(self) -> dict[str, Any]:
         encode_cache_target = self.run_target == "encode-cache"
@@ -2477,6 +3047,8 @@ class AlgorithmPipeline:
 
         if self._should_encode_with_partition_cache():
             metadata = self._encode_with_partition_cache()
+        elif self.should_train() and self.algorithm_definition.get("preserve_training_data_partitions", False):
+            metadata = self._encode_preserving_training_partitions()
         else:
             metadata = self._do_encode(is_test=False)
         if (
@@ -2495,7 +3067,7 @@ class AlgorithmPipeline:
         return self._do_encode(is_test=True)
 
     def train(self) -> dict:
-        if "training_command" not in self.algorithm_definition:
+        if "command" not in self.algorithm_definition.get("training", {}):
             logger.info(f"Skipping training for {self.algorithm_name} because no training command exists")
             return {"skipped": "Because no training command exists for this algorithm"}
         parameter_cache_path = self._resolve_cache_path(["train"], "predict-parameters.zip")
@@ -2524,24 +3096,42 @@ class AlgorithmPipeline:
             raise ValueError(
                 f"Encoded directory does not exist! Expected directory here: {os.path.abspath(self.encoded_data_file_path())}"
             )
-        train_command_template = Template(self.algorithm_definition["training_command"])
-        python_executable = sys.executable
+        definition = cast(TrainableAlgorithmDefinition, self.algorithm_definition)
+        train_command_template = _TEMPLATES.from_string(definition["training"]["command"])
+        project = self._prepare_python_project(stage)
+        python_executable = str(project.python) if project else sys.executable
+
+        def training_path(path):
+            return os.path.abspath(path) if project else path
+
         train_command = train_command_template.render(
-            algorithm_definition_path=os.path.join(self.metadata_path(), "algorithm_definition.json"),
-            algorithm_jar_path=self.algorithm_jar_path(),
-            encoded_data_file_path=self.encoded_data_file_path(),
-            encoded_schema_description_file_path=self.encoded_schema_description_file_path(),
-            parameter_output_path=parameter_location,
-            scratch_dir=scratch_dir,
+            algorithm_definition_path=training_path(os.path.join(self.metadata_path(), ALGORITHM_DEFINITION_FILENAME)),
+            algorithm_jar_path=training_path(self.algorithm_jar_path()),
+            encoded_data_file_path=training_path(self.encoded_data_file_path()),
+            encoded_schema_description_file_path=training_path(self.encoded_schema_description_file_path()),
+            parameter_output_path=training_path(parameter_location),
+            scratch_dir=training_path(scratch_dir),
             python_executable=python_executable,
-            encode_parameter_path=self.parameter_source_path(),
-            last_test_time=datetime.combine(self.last_test_time, datetime.min.time(), tzinfo=timezone.utc),
+            python_project_path=str(project.path) if project else None,
+            encode_parameter_path=training_path(self.parameter_source_path()),
+            training_cutoff_time=self._effective_training_cutoff_time(),
+            source_data_paths={name: training_path(path) for name, path in self._source_data_paths().items()},
         )
         # Note: Training uses shell=True to support complex command strings with pipes, redirects, etc.
         # We convert to list form for stream_output which requires list format
-        self._stream_output_to_stage_log(stage=stage, cmd=["/bin/bash", "-c", train_command])
+        if project:
+            self._stream_output_to_stage_log(
+                stage=stage,
+                cmd=["/bin/bash", "-c", train_command],
+                cwd=str(project.path),
+                env=project.environment(),
+            )
+        else:
+            self._stream_output_to_stage_log(stage=stage, cmd=["/bin/bash", "-c", train_command])
         logger.info(f"Training completed for {self.algorithm_name}")
         metadata = {"training_command": train_command}
+        if project:
+            metadata["python_project"] = project.metadata()
         with open(self._stage_metadata_file(stage), "w") as f:
             json.dump(metadata, f)
         return metadata
@@ -2624,7 +3214,7 @@ class AlgorithmPipeline:
         cmd = self._base_command("predict", metadata_dir)
         cmd.extend(["--source", ",".join(source_paths)])
         cmd.extend(["--dest", score_location])
-        cmd.extend(["--parameters", self.parameter_source_path()])
+        cmd.extend(self._parameter_arguments())
         self._stream_output_to_stage_log(stage=stage, cmd=cmd)
         if output_uri:
             if not (
@@ -2651,6 +3241,80 @@ class AlgorithmPipeline:
         )
         return evaluate_enabled
 
+    def algorithm_definition_provider(self) -> AlgorithmDefinitionProvider:
+        jars = [self.algorithm_jar_path(), *(self.algorithm_pipeline_context.additional_jar_files or [])]
+        return select_algorithm_definition_provider(self.algorithm_name, jars)
+
+    def _prepare_python_project(self, stage: str):
+        from functools import partial
+
+        from hotvect.python_project import prepare_external_python_project, prepare_python_project
+
+        cache = Path(self.algorithm_pipeline_context.output_base_path) / ".python-projects"
+        run = partial(self._stream_output_to_stage_log, stage=stage)
+        if stage == "train" and "project" in self.algorithm_definition.get("training", {}):
+            source = self.algorithm_definition["training"]["project"]
+            bindings = self.algorithm_pipeline_context.python_project_sources
+            return prepare_external_python_project(source if bindings is None else bindings[source], cache, run)
+
+        return prepare_python_project(self.algorithm_definition_provider().path, cache, run)
+
+    def _evaluate_declared_metrics(self, prediction_path: str) -> dict:
+        from functools import partial
+
+        from hotvect.evaluation.execution import evaluate_predictions
+
+        return evaluate_predictions(
+            prediction_path,
+            config=self.algorithm_definition["evaluation"],
+            metadata_dir=Path(self._stage_metadata_dir("evaluate")).resolve(),
+            cache=Path(self.algorithm_pipeline_context.output_base_path) / ".python-projects",
+            prepare_algorithm_project=partial(self._prepare_python_project, "evaluate"),
+            run=partial(self._stream_output_to_stage_log, stage="evaluate"),
+            project_sources=self.algorithm_pipeline_context.python_project_sources,
+        )
+
+    def _score_with_generated_outcomes(self, selection: OutcomeEvaluation, prediction: str) -> tuple[str, dict]:
+        from hotvect.offline.parameter_history import prepare_source
+
+        # The pipeline cleans its normal output directory at the start of each run.
+        parent = selection.output_directory or (
+            self.algorithm_pipeline_context.output_base_path
+            / "outcome-evaluation"
+            / self.hyperparameter_slug()
+            / self.parameter_version
+        )
+        parent.mkdir(parents=True, exist_ok=True)
+        run = Path(tempfile.mkdtemp(dir=parent.resolve(), prefix="run-"))
+        source = prepare_source(selection.generator, destination=run / "generator-composition.json")
+        generation = OfflineTaskSpec(
+            task="generate-outcome",
+            metadata_path=run / "generation",
+            algorithm_source=source,
+            source_path=json.dumps(self.test_data_paths()),
+            predictions_path=Path(prediction),
+            outcomes_path=run / f"outcomes.{selection.format}",
+        )
+        prediction_jar = self.algorithm_definition_provider().path
+        factory_entry = selection.reward_function.replace(".", "/") + ".class"
+        with zipfile.ZipFile(prediction_jar) as jar:
+            reward_jar = prediction_jar if factory_entry in jar.namelist() else None
+        scoring = OfflineTaskSpec(
+            task="apply-reward",
+            metadata_path=run / "scoring",
+            algorithm_source=source,
+            predictions_path=generation.predictions_path,
+            outcomes_path=generation.outcomes_path,
+            dest_path=run / "predictions",
+            reward_function=selection.reward_function,
+            reward_jar=reward_jar,
+        )
+        jvm_args = normalize_runtime_jvm_args(self.algorithm_pipeline_context.jvm_options)
+        java = ["java", *jvm_args, "-cp", str(hotvect.hotvectjar.HOTVECT_JAR_PATH)]
+        for task in (generation, scoring):
+            self._stream_output_to_stage_log(stage="evaluate", cmd=[*java, *build_offline_task_main_args(task)])
+        return str(scoring.dest_path), read_json(str(scoring.metadata_path / "metadata.json"))
+
     def evaluate(self, evaluate: bool) -> dict:
         # Check if prediction will run (evaluation requires prediction)
         if not self._should_predict(evaluate):
@@ -2666,18 +3330,18 @@ class AlgorithmPipeline:
         logger.info(
             f"Evaluating {self.algorithm_name} with {self.evaluation_function.__name__} using {self.test_result_file_path()}"
         )
-        kwargs = (
-            _recursive_get(
-                self.algorithm_definition, ["hotvect_execution_parameters", "evaluation_function", "arguments"]
-            )
-            or {}
-        )
-        if not isinstance(kwargs, dict):
-            raise ValueError(
-                "Algorithm definition evaluation_function.arguments must be a dict when provided. "
-                f"Got: {type(kwargs)}"
-            )
-        meta_data = self.evaluation_function(self.test_result_file_path(), **kwargs)
+        prediction = self.test_result_file_path()
+        selection = self.algorithm_pipeline_context.outcome_evaluation
+        provenance = None
+        if selection is not None:
+            prediction, provenance = self._score_with_generated_outcomes(selection, prediction)
+        meta_data = self.evaluation_function(prediction, **self._evaluation_arguments)
+        if provenance is not None:
+            meta_data.setdefault("evaluation_policy", {})["outcome_generation"] = {
+                "generator": provenance["generator"],
+                "reward_function": provenance["reward_function"],
+            }
+            meta_data["outcome_artifacts"] = {"outcomes": provenance["outcomes"], "predictions": prediction}
         logger.info(
             f"Evaluated {self.algorithm_name} with {self.evaluation_function.__name__}, results at {self._stage_metadata_file(stage)}"
         )
@@ -2725,7 +3389,7 @@ class AlgorithmPipeline:
             "performance-test", metadata_dir, max_threads=appropriate_thread_num_for_performance_test
         )
         cmd.extend(["--source", ",".join(self.test_data_paths())])
-        cmd.extend(["--parameters", self.parameter_source_path()])
+        cmd.extend(self._parameter_arguments())
         if samples is not None:
             cmd.extend(["--samples", str(int(samples))])
         if sample_pool_size is not None:
@@ -2766,7 +3430,7 @@ class AlgorithmPipeline:
     def audit(self) -> dict[str, Any]:
         if not self._should_predict(False):
             return {"skipped": "Because prediction is disabled"}
-        if "training_command" not in self.algorithm_definition:
+        if "command" not in self.algorithm_definition.get("training", {}):
             return {"skipped": "Because you cannot audit algorithms that do not encode (train)"}
         stage = "audit"
         metadata_dir = self._stage_metadata_dir(stage)
@@ -2774,7 +3438,7 @@ class AlgorithmPipeline:
         audit_data_location = self.audit_data_file_path()
         trydelete(audit_data_location)
         cmd = self._base_command("audit", metadata_dir)
-        cmd.extend(["--parameters", self.parameter_source_path()])
+        cmd.extend(self._parameter_arguments())
         cmd.extend(["--source", ",".join(self.test_data_paths())])
         cmd.extend(["--dest", audit_data_location])
         self._stream_output_to_stage_log(stage=stage, cmd=cmd)
@@ -2811,7 +3475,9 @@ class AlgorithmPipeline:
         return available_parameter_cache_path
 
 
-def _get_jvm_args(algorithm_definition: dict[str, Any], task_name: str, jvm_args: list[str] | None) -> list[str] | None:
+def _get_jvm_args(
+    algorithm_definition: Mapping[str, Any], task_name: str, jvm_args: list[str] | None
+) -> list[str] | None:
     execution_parameters = algorithm_definition.get("hotvect_execution_parameters", {})
 
     # See if there is a task specific override
@@ -2834,7 +3500,7 @@ def _get_jvm_args(algorithm_definition: dict[str, Any], task_name: str, jvm_args
             return arg_set
 
 
-def _recursive_get(dx: dict[Any, Any], keys: list[str], default: Any = None):
+def _recursive_get(dx: Mapping[str, Any], keys: list[str], default: Any = None):
     def get_with_default(d, key):
         return d.get(key, default) if isinstance(d, dict) else default
 

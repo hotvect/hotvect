@@ -24,7 +24,7 @@ public class AlgorithmDefinitionReader {
     private static final Pattern EMS_SLOT_NAME = Pattern.compile("^[a-z0-9-]+$");
     private final DependencyResolution dependencyResolution;
 
-    /** Controls whether static shared dependencies retain serving semantics or become private. */
+    /** Selects execution input semantics; shared identity is fixed in both modes. */
     public enum DependencyResolution {
         ONLINE,
         OFFLINE;
@@ -82,6 +82,9 @@ public class AlgorithmDefinitionReader {
      *
      * <p>Offline-only effective syntax belongs in an explicit override. It must not make an invalid
      * packaged definition appear valid.</p>
+     *
+     * <p>Online serving ignores retired generation metadata in retained packages; generation still
+     * requires the current snapshot factory field.</p>
      */
     public AlgorithmDefinition parseCommitted(String json) throws IOException {
         return parseCommitted(OBJECT_MAPPER.readTree(json));
@@ -89,6 +92,12 @@ public class AlgorithmDefinitionReader {
 
     /** See {@link #parseCommitted(String)}. */
     public AlgorithmDefinition parseCommitted(JsonNode json) throws IOException {
+        if (dependencyResolution == DependencyResolution.ONLINE && json.has("generator_factory_classname")) {
+            // Serving loads retained parameter bytes and never invokes a generation factory.
+            ObjectNode servingDefinition = json.deepCopy();
+            servingDefinition.remove("generator_factory_classname");
+            json = servingDefinition;
+        }
         AlgorithmDefinition committed = dependencyResolution == DependencyResolution.ONLINE
                 ? parse(json)
                 : new AlgorithmDefinitionReader(DependencyResolution.ONLINE).parse(json);
@@ -100,12 +109,30 @@ public class AlgorithmDefinitionReader {
     }
 
     public AlgorithmDefinition parse(JsonNode json) throws IOException {
-        String generateStateFactoryName = optionalExtract(json, "generator_factory_classname").map(JsonNode::asText).orElse(null);
+        if (json.has("generator_factory_classname")) {
+            throw new IllegalArgumentException("generator_factory_classname was renamed to "
+                    + "snapshot_generator_factory_classname in Hotvect v12; update the algorithm definition");
+        }
+        String generateStateFactoryName = optionalExtract(json, "snapshot_generator_factory_classname").map(JsonNode::asText).orElse(null);
         String algorithmFactoryName = optionalExtract(json, "algorithm_factory_classname").map(JsonNode::asText).orElse(null);
+        String outcomeGeneratorFactoryName = optionalExtract(json, "outcome_generator_factory_classname")
+                .map(node -> {
+                    if (!node.isTextual() || node.asText().isBlank()) {
+                        throw new IllegalArgumentException("outcome_generator_factory_classname must be a non-blank string");
+                    }
+                    return node.asText();
+                })
+                .orElse(null);
 
-        // Validate: algorithm_factory_classname is required unless this is a state algorithm
-        if (algorithmFactoryName == null && generateStateFactoryName == null) {
-            throw new IllegalArgumentException("You must specify:algorithm_factory_classname. Full input:" + json);
+        if (algorithmFactoryName != null && outcomeGeneratorFactoryName != null) {
+            throw new IllegalArgumentException(
+                    "Cannot specify both algorithm_factory_classname and outcome_generator_factory_classname. Full input:" + json);
+        }
+
+        // Validate: at least one entry-point factory must be declared
+        if (algorithmFactoryName == null && generateStateFactoryName == null && outcomeGeneratorFactoryName == null) {
+            throw new IllegalArgumentException("You must specify algorithm_factory_classname, "
+                    + "outcome_generator_factory_classname, or snapshot_generator_factory_classname. Full input:" + json);
         }
 
         AlgorithmDefinition definition = new AlgorithmDefinition(
@@ -184,9 +211,15 @@ public class AlgorithmDefinitionReader {
                         "Dependency " + name + " must not declare scope: private; private is the default");
             }
             if ("slot".equals(scope.asText())) {
-                if (declaration.size() != 1) {
+                JsonNode optional = declaration.get("optional");
+                if (declaration.size() != (optional == null ? 1 : 2)) {
                     throw new IllegalArgumentException(
-                            "Slot-backed dependency " + name + " must contain only scope: slot");
+                            "Slot-backed dependency " + name
+                                    + " must contain only scope: slot and optionally optional: true|false");
+                }
+                if (optional != null && !optional.isBoolean()) {
+                    throw new IllegalArgumentException(
+                            "Slot-backed dependency " + name + " optional must be a boolean");
                 }
                 if (reference.version().isPresent()) {
                     throw new IllegalArgumentException(
@@ -196,18 +229,11 @@ public class AlgorithmDefinitionReader {
                     throw new IllegalArgumentException(
                             "Slot-backed dependency " + name + " must match " + EMS_SLOT_NAME.pattern());
                 }
-                return new AlgorithmDependencyDeclaration.Slot(name);
+                return new AlgorithmDependencyDeclaration.Slot(name, optional != null && optional.asBoolean());
             }
             if (!"shared".equals(scope.asText())) {
                 throw new IllegalArgumentException(
                         "Dependency " + name + " scope must be shared or slot with no other fields");
-            }
-            if (dependencyResolution == DependencyResolution.OFFLINE) {
-                ObjectNode privateOverride = ((ObjectNode) declaration).deepCopy();
-                privateOverride.remove("scope");
-                return new AlgorithmDependencyDeclaration.Private(
-                        name,
-                        privateOverride.isEmpty() ? Optional.empty() : Optional.of(privateOverride));
             }
             if (declaration.size() != 1) {
                 throw new IllegalArgumentException(

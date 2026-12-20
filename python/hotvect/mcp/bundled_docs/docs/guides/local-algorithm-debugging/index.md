@@ -37,7 +37,7 @@ schema from the public algorithm interface.
 
 ## 1. Add one recorded example
 
-The source path must be a directory. It is scanned recursively for `.json`, `.jsonl`, and their gzip variants.
+The source path is a directory. The indexer recursively reads `.json`, `.jsonl`, `.ndjson` and their gzip variants.
 
 ```bash
 mkdir -p runtime/examples
@@ -72,17 +72,19 @@ Examples loaded: 1
 Open `http://127.0.0.1:12004/`. The page should show:
 
 - `example-001` in the example list;
-- runtime identity `example-document-ranker@1.0.0@NA`;
+- runtime identity `example-document-ranker@1.0.0@tutorial`;
 - `doc-a` at rank 0 with score `2.0`;
 - `doc-b` at rank 1 with score `1.0`.
 
-The `NA` parameter ID is expected here: the ZIP satisfies the local-server artifact input, while this tutorial's
-factory is parameterless.
+The final component, `tutorial`, comes from the ZIP's `algorithm-parameters.json`. The example factory needs no
+trained weights.
 
 ## 3. Edit and rerun the example
 
-Select a JSON path, change a value, and choose **Run**. The server sends the edited object through the same decoder and
-algorithm runtime; **Reset example** restores the source record.
+Open **More** in the pane, select a path in the input editor, change a value, and choose **Run**. The server
+decodes and executes the edited object. **Reset** restores the source input in that pane. Choose **Run** again
+to refresh its results. For a record that embeds JSON in a string, the editor exposes its parsed fields.
+The equivalent CLI path uses a virtual `__json` suffix on the string member, such as `.payload__json.query`.
 
 The UI also exposes the raw input and structured output. Use those views to answer a specific question—such as which
 action ID moved or which score changed—rather than treating a visually plausible ordering as a correctness test.
@@ -130,14 +132,63 @@ hv algorithm serve \
   --port 12004
 ```
 
-Each entry still needs a JAR, algorithm name, and parameter ZIP. An optional `algorithm_override` path applies the same
+Each entry needs a JAR, an algorithm name and a parameter source (directory or ZIP). An optional `algorithm_override` path applies the same
 definition-patch semantics used by the offline lifecycle.
+
+## Compare fixed compositions
+
+To compare a root with different shared artifacts or slot bindings, prepare two fixed-composition documents
+in the [prediction CLI format](../../reference/cli/index.md#4-predict). Repeat `--composition` on the same server.
+
+```bash
+hv algorithm serve --ui --port 12004 \
+  --composition runtime/baseline.json \
+  --composition runtime/candidate.json \
+  --source-path runtime/examples
+```
+
+Choose one composition in each pane and use the same example in both. **Details** shows each composition's
+bindings, child identities, algorithm definition and parameter metadata. To check what actually served a
+recorded request, supply `--slot-assignments-json-path` with the path used by the log, such as
+`.debug__json.slot_assignments`. In a recorded view, **Served by (recorded)** shows those original assignments.
+The local composition identifies the algorithm used to execute the replay.
+
+## Reproduce a comparison
+
+Each pane has its own example picker, runtime selector, controls, **Run**, and **Reset**. Keep the example
+and inputs identical to isolate a runtime change, or keep the runtime identical and vary the query or example.
+Rank movement compares the right pane with the left. Clicking a card shows the ranks, scores and decision
+JSON, including metadata supplied by the algorithm.
+
+The product Search example declares `query` and `k` as controls. With the server from
+[Run the example product algorithms](../first-run/index.md) on port 12001, these commands list example indices and rerun the first example with two edited controls.
+
+```bash
+hv demo examples --url http://127.0.0.1:12001 --limit 3
+hv demo metadata --url http://127.0.0.1:12001
+hv demo run --url http://127.0.0.1:12001 --example 0 \
+  --control 'query=wooden helicopter' --control k=2 --top 2
+```
+
+`--example` uses the zero-based **index** from the listing. `example_id` identifies the decoded request.
+The compact response includes each selected view's top actions and, for Search, `eligible_count` before
+truncation. A grouped TopK run keeps the top actions per theme. Use `--full` for complete results, or repeat
+`--view` with the desired view IDs. For Search, `--view-controls` accepts a JSON object mapping algorithm view
+IDs to arrays of filter edits, so you can compare different selections on the same request.
+
+Open the returned `share_url` to reproduce an edited run of one or two views. The browser URL also records its two
+example indices, views, and shareable edits separately. It refers to examples and runtimes on that server.
+Edits that require posting the whole example, such as an array-index edit in the JSON editor, stay local.
+To make a comparison the server's opening page, pass the query portion of its URL (without the leading `?`)
+to `--ui-start-query`. For the product example a starting query could be
+`'example=0&compare_example=1&control=query%3Dwooden%20helicopter'`.
 
 ## Add display metadata only when needed
 
 `--action-metadata-path <directory>` can add names, image URLs, and arbitrary JSON fields to result cards. Each record
-must have a non-empty `action_id`, and every action returned by the algorithm must have a matching metadata record.
-These values affect display only; they are not algorithm inputs.
+must have a non-empty `action_id`. In TopK workflows, per-decision `metadata.action_name` and
+`metadata.action_image_url` take precedence over the metadata file. An optional nonblank `metadata.action_label` is
+shown on the card. Missing display metadata still allows inspection by action ID. These fields affect presentation.
 
 The UI stores indexed examples and optional action metadata in a local SQLite cache. By default the cache has a
 deterministic path under the operating system's temporary directory. Use `--demo-sqlite-path <file>` when you need to

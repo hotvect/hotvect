@@ -6,6 +6,7 @@ import com.google.common.collect.ImmutableMap;
 import com.hotvect.api.algodefinition.AlgorithmDefinition;
 import com.hotvect.api.algodefinition.AlgorithmDependencies;
 import com.hotvect.api.algodefinition.AlgorithmId;
+import com.hotvect.api.algodefinition.AlgorithmParameterMetadata;
 import com.hotvect.api.algodefinition.common.CompositeVectorizerFactory;
 import com.hotvect.api.algodefinition.common.NonCompositeAlgorithmFactory;
 import com.hotvect.api.algodefinition.ranking.RankingTransformer;
@@ -13,6 +14,7 @@ import com.hotvect.api.algodefinition.ranking.RankingTransformerFactory;
 import com.hotvect.api.algodefinition.ranking.RankingVectorizer;
 import com.hotvect.api.algodefinition.ranking.RankingVectorizerFactory;
 import com.hotvect.api.algodefinition.state.NonCompositeStateFactory;
+import com.hotvect.api.algodefinition.state.StateFactory;
 import com.hotvect.api.algodefinition.storage.LocalStateStorage;
 import com.hotvect.api.algodefinition.topk.SimpleTopKFactory;
 import com.hotvect.api.algodefinition.topk.TopKFactory;
@@ -330,17 +332,14 @@ class ExecutionContextPropagationTest {
     public record ContextAwareState(ExecutionContext executionContext) implements Algorithm {
     }
 
-    public static final class ContextAwareStateFactory implements NonCompositeStateFactory<ContextAwareState> {
-        @Override
-        public ContextAwareState apply(Map<String, InputStream> parameters, Optional<JsonNode> hyperparameter) {
-            throw new AssertionError("Legacy state factory overload should not be used");
-        }
-
+    public static final class ContextAwareStateFactory implements StateFactory<ContextAwareState> {
         @Override
         public ContextAwareState create(
+                AlgorithmParameterMetadata snapshotMetadata,
                 ExecutionContext executionContext,
+                Optional<LocalStateStorage> storage,
                 Map<String, InputStream> parameters,
-                Optional<JsonNode> hyperparameter
+                Optional<JsonNode> hyperparameters
         ) {
             return new ContextAwareState(executionContext);
         }

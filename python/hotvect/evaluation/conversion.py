@@ -4,22 +4,21 @@ from typing import Any
 
 from hotvect.evaluation.data_models import MetricEstimate, MetricEvaluationResult
 
-_EVALUATION_METRIC_NAMES = (
-    "roc_auc",
-    "pr_auc",
-    "mean_score",
-    "map_at_10",
-    "map_at_50",
-    "map_at_100",
-    "map_at_all",
-    "ndcg_at_10",
-    "ndcg_at_50",
-    "ndcg_at_100",
-    "ndcg_at_all",
-    "diversity@5",
-    "diversity@10",
-    "diversity@30",
-)
+EVALUATION_METADATA_KEYS = {
+    "online",
+    "evaluation_policy",
+    "missing_reward",
+    "skipped",
+    "python_projects",
+}
+
+
+def evaluation_metric_values(evaluation: dict[str, Any]) -> dict[str, MetricEstimate]:
+    return {
+        key: value
+        for key in evaluation
+        if key not in EVALUATION_METADATA_KEYS and (value := extract_metric_value(evaluation, key)) is not None
+    }
 
 
 def _split_algorithm_id(algorithm_id: str, *, context: str) -> tuple[str, str]:
@@ -79,19 +78,12 @@ def extract_evaluation(result_dict: dict[str, Any]) -> dict[str, Any] | None:
         key: _get_nested_value(response_time_metrics, key + ".mean") for key in ["p50", "p75", "p95", "p99", "p999"]
     }
 
-    evaluation_metrics = {}
-    for key in _EVALUATION_METRIC_NAMES:
-        value = extract_metric_value(evaluation, key)
-        if value is not None:
-            evaluation_metrics[key] = value
-
-    online_evaluation_metrics = {}
-    online_evaluation = evaluation.get("online", {})
-    for dimension in online_evaluation.keys():
-        for key in _EVALUATION_METRIC_NAMES:
-            value = extract_metric_value(online_evaluation[dimension], key)
-            if value is not None:
-                online_evaluation_metrics[f"{dimension}.{key}"] = value
+    evaluation_metrics = evaluation_metric_values(evaluation)
+    online_evaluation_metrics = {
+        f"{dimension}.{key}": value
+        for dimension, metrics in evaluation.get("online", {}).items()
+        for key, value in evaluation_metric_values(metrics).items()
+    }
 
     if not any([response_time_metrics, evaluation_metrics, online_evaluation_metrics]):
         return None
@@ -147,7 +139,7 @@ def extract_metric_value(d: dict[str, Any], key: str) -> MetricEstimate | None:
     - Legacy mean wrapper: {"roc_auc": {"mean": 0.8}} → {"value": 0.8}
     """
 
-    value = _get_nested_value(d, key)
+    value = d[key] if key in d else _get_nested_value(d, key)
     if isinstance(value, (int, float)):
         return MetricEstimate(value=float(value))
 

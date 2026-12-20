@@ -90,7 +90,7 @@ def test_hv_qa_evaluate_returns_nonzero_for_rejected_evidence(monkeypatch: pytes
             "--criteria",
             "noninferiority",
             "--last-test-date",
-            "2000-05-25",
+            "2000-02-28",
             "--days",
             "2",
             "--proof-dir",
@@ -119,13 +119,13 @@ def test_hv_qa_start_rejects_control_and_prod_default_slot_together() -> None:
     result = _run_hv_qa(
         "start",
         "--control",
-        "v86.3.4",
+        "v1.2.3",
         "--prod-default-of-slot-as-control",
-        "example-slot",
+        "example-control",
         "--treatment",
-        "feature/example-cleanup-v86",
+        "feature/v1.2.4-cleanup",
         "--last-test-date",
-        "2000-05-25",
+        "2000-02-28",
         "--days",
         "7",
     )
@@ -136,18 +136,18 @@ def test_hv_qa_start_rejects_control_and_prod_default_slot_together() -> None:
 
 def test_validation_plan_can_identify_prod_default_from_canonical_slot_payload() -> None:
     facts = prod_default_facts_from_slot_active_info(
-        slot_name="example-slot",
+        slot_name="ranking-slot",
         active_info=SlotActiveInfo.model_validate(
             {
-                "slot_salt": "example-salt",
+                "slot_salt": "salt",
                 "total_number_of_shards": 100,
                 "default_variant": {
                     "variant_id": 2115,
-                    "created_at": "2000-05-18T08:16:16Z",
+                    "created_at": "2000-02-21T08:16:16Z",
                     "algorithm": {
-                        "algorithm_name": "example-ranking-algorithm",
-                        "algorithm_version": "18.5.11",
-                        "absolute_s3_algorithm_jar_path": "s3://example-bucket/ranking-algorithm.jar",
+                        "algorithm_name": "ranking-algorithm",
+                        "algorithm_version": "2.1.1",
+                        "absolute_s3_algorithm_jar_path": "s3://example/ranking-algorithm.jar",
                     },
                 },
                 "experiments": [],
@@ -157,18 +157,18 @@ def test_validation_plan_can_identify_prod_default_from_canonical_slot_payload()
     )
 
     assert facts == {
-        "algorithm": "example-ranking-algorithm",
-        "version": "18.5.11",
+        "algorithm": "ranking-algorithm",
+        "version": "2.1.1",
         "variant": "2115",
-        "created_at": "2000-05-18T08:16:16Z",
-        "slot_name": "example-slot",
+        "created_at": "2000-02-21T08:16:16Z",
+        "slot_name": "ranking-slot",
     }
 
 
 def test_validation_plan_rejects_missing_default_algorithm() -> None:
     with pytest.raises(ValueError, match="default_variant algorithm must be an object"):
         prod_default_facts_from_slot_active_info(
-            slot_name="example-slot",
+            slot_name="ranking-slot",
             active_info={
                 "default_variant": {
                     "variant_id": 1,
@@ -217,11 +217,11 @@ def test_hv_qa_start_creates_durable_state(tmp_path: Path) -> None:
     result = _run_hv_qa(
         "start",
         "--control",
-        "v86.1.4",
+        "v1.1.4",
         "--treatment",
-        "v86.1.13",
+        "v1.1.13",
         "--last-test-date",
-        "2000-04-14",
+        "2000-01-18",
         "--days",
         "7",
         "--work-dir",
@@ -250,17 +250,17 @@ def test_hv_qa_start_creates_durable_state(tmp_path: Path) -> None:
 
     scenario = json.loads((run_dir / "plan.json").read_text(encoding="utf-8"))
     status = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
-    assert scenario["refs"]["control"]["git_ref"] == "v86.1.4"
+    assert scenario["refs"]["control"]["git_ref"] == "v1.1.4"
     assert "version_hint" not in scenario["refs"]["control"]
-    assert [item["git_ref"] for item in scenario["refs"]["treatments"]] == ["v86.1.13"]
+    assert [item["git_ref"] for item in scenario["refs"]["treatments"]] == ["v1.1.13"]
     assert "version_hint" not in scenario["refs"]["treatments"][0]
     assert scenario["criteria"]["id"] == "noninferiority"
     assert scenario["offline_context"] == {
-        "last_test_date": "2000-04-14",
+        "last_test_date": "2000-01-18",
         "backtest_days": 7,
         "backtest_date_window": {
-            "start_date": "2000-04-08",
-            "end_date": "2000-04-14",
+            "start_date": "2000-01-12",
+            "end_date": "2000-01-18",
         },
     }
     assert scenario["parameter_source"] is None
@@ -279,11 +279,11 @@ def test_hv_qa_does_not_expose_backtest_stage_options(tmp_path: Path) -> None:
     result = _run_hv_qa(
         "start",
         "--control",
-        "v86.1.4",
+        "v1.1.4",
         "--treatment",
-        "v86.1.13",
+        "v1.1.13",
         "--last-test-date",
-        "2000-04-14",
+        "2000-01-18",
         "--days",
         "7",
         "--algorithm-override",
@@ -299,11 +299,11 @@ def test_hv_qa_does_not_expose_backtest_quality_metric_prefix(tmp_path: Path) ->
     result = _run_hv_qa(
         "start",
         "--control",
-        "v86.1.4",
+        "v1.1.4",
         "--treatment",
-        "v86.1.13",
+        "v1.1.13",
         "--last-test-date",
-        "2000-04-14",
+        "2000-01-18",
         "--days",
         "7",
         "--backtest-quality-metric-prefix",
@@ -322,11 +322,11 @@ def test_hv_qa_start_only_allows_fresh_single_stage_execution(tmp_path: Path) ->
     result = _run_hv_qa(
         "start",
         "--control",
-        "v86.1.4",
+        "v1.1.4",
         "--treatment",
-        "v86.1.13",
+        "v1.1.13",
         "--last-test-date",
-        "2000-04-14",
+        "2000-01-18",
         "--days",
         "7",
         "--stage",
@@ -352,11 +352,11 @@ def test_hv_qa_status_and_resume(tmp_path: Path) -> None:
     created = _run_hv_qa(
         "start",
         "--control",
-        "v86.1.4",
+        "v1.1.4",
         "--treatment",
         "feature/runtime-swap",
         "--last-test-date",
-        "2000-04-14",
+        "2000-01-18",
         "--days",
         "7",
         "--criteria",
@@ -376,7 +376,7 @@ def test_hv_qa_status_and_resume(tmp_path: Path) -> None:
     assert status_payload["status"]["state"] == "failed"
     assert status_payload["status"]["target_stage"] == "multi_day_backtest"
     assert status_payload["criteria"]["id"] == "noninferiority"
-    assert status_payload["offline_context"]["last_test_date"] == "2000-04-14"
+    assert status_payload["offline_context"]["last_test_date"] == "2000-01-18"
     assert "report" not in status_payload["files"]
 
     resumed = _run_hv_qa(
@@ -399,11 +399,11 @@ def test_hv_qa_refuses_same_algorithm_version_by_default(tmp_path: Path) -> None
     result = _run_hv_qa(
         "start",
         "--control",
-        "v86.1.4",
+        "v1.1.4",
         "--treatment",
-        "86.1.4",
+        "1.1.4",
         "--last-test-date",
-        "2000-04-14",
+        "2000-01-18",
         "--days",
         "7",
         "--work-dir",
@@ -418,11 +418,11 @@ def test_hv_qa_allows_branch_name_that_only_happens_to_contain_control_version(t
     result = _run_hv_qa(
         "start",
         "--control",
-        "v86.3.4",
+        "v1.2.3",
         "--treatment",
-        "feature/example-cache-v86.3.4",
+        "feature/v1.2.3-cache-example",
         "--last-test-date",
-        "2000-04-14",
+        "2000-01-18",
         "--days",
         "7",
         "--work-dir",
@@ -441,32 +441,24 @@ def test_hv_qa_compares_same_built_version_from_isolated_backtest_outputs(tmp_pa
     control_output = tmp_path / "control-output"
     treatment_output = tmp_path / "treatment-output"
     control_result = (
-        control_output / "meta" / "example-ranking-algorithm@18.6.0" / "last_test_date_2000-04-02" / "result.json"
+        control_output / "meta" / "example-control-algorithm@2.2.0" / "last_test_date_2000-01-06" / "result.json"
     )
     treatment_result = (
-        treatment_output / "meta" / "example-ranking-algorithm@18.6.0" / "last_test_date_2000-04-02" / "result.json"
+        treatment_output / "meta" / "example-control-algorithm@2.2.0" / "last_test_date_2000-01-06" / "result.json"
     )
     control_child_result = (
-        control_output
-        / "meta"
-        / "example-ranking-model@18.6.0"
-        / "last_test_date_2000-04-02"
-        / "result.json"
+        control_output / "meta" / "example-control-model@2.2.0" / "last_test_date_2000-01-06" / "result.json"
     )
     treatment_child_result = (
-        treatment_output
-        / "meta"
-        / "example-treatment-model@18.6.0"
-        / "last_test_date_2000-04-02"
-        / "result.json"
+        treatment_output / "meta" / "example-treatment-model@2.2.0" / "last_test_date_2000-01-06" / "result.json"
     )
     control_result.parent.mkdir(parents=True)
     treatment_result.parent.mkdir(parents=True)
     control_child_result.parent.mkdir(parents=True)
     treatment_child_result.parent.mkdir(parents=True)
     base_payload = {
-        "algorithm_id": "example-ranking-algorithm@18.6.0",
-        "test_data_time": "2000-04-02",
+        "algorithm_id": "example-control-algorithm@2.2.0",
+        "test_data_time": "2000-01-06",
         "evaluate": {
             "ndcg_at_50": 0.50,
             "map_at_50": 0.40,
@@ -492,17 +484,17 @@ def test_hv_qa_compares_same_built_version_from_isolated_backtest_outputs(tmp_pa
     treatment_payload["performance_test"]["response_time_metrics"]["p99"]["mean"] = 11.0
     treatment_result.write_text(json.dumps(treatment_payload), encoding="utf-8")
     control_child_payload = json.loads(json.dumps(base_payload))
-    control_child_payload["algorithm_id"] = "example-ranking-model@18.6.0"
+    control_child_payload["algorithm_id"] = "example-control-model@2.2.0"
     control_child_result.write_text(json.dumps(control_child_payload), encoding="utf-8")
     treatment_child_payload = json.loads(json.dumps(base_payload))
-    treatment_child_payload["algorithm_id"] = "example-treatment-model@18.6.0"
+    treatment_child_payload["algorithm_id"] = "example-treatment-model@2.2.0"
     treatment_child_result.write_text(json.dumps(treatment_child_payload), encoding="utf-8")
 
     artifact = _BuiltRefArtifact(
         git_ref="control",
         resolved_git_ref="control",
-        artifact_name="example-ranking-algorithm",
-        artifact_version="18.6.0",
+        artifact_name="example-control-algorithm",
+        artifact_version="2.2.0",
         git_commit="0" * 40,
         jar_path=tmp_path / "missing.jar",
         build_dir=tmp_path,
@@ -515,15 +507,15 @@ def test_hv_qa_compares_same_built_version_from_isolated_backtest_outputs(tmp_pa
         treatment_artifact=artifact,
         offline_context={
             "backtest_date_window": {
-                "start_date": "2000-04-02",
-                "end_date": "2000-04-02",
+                "start_date": "2000-01-06",
+                "end_date": "2000-01-06",
             }
         },
     )
 
-    assert comparison["control_id"] == "example-ranking-algorithm@18.6.0"
-    assert comparison["treatment_id"] == "example-ranking-algorithm@18.6.0"
-    assert comparison["dates_used"] == ["2000-04-02"]
+    assert comparison["control_id"] == "example-control-algorithm@2.2.0"
+    assert comparison["treatment_id"] == "example-control-algorithm@2.2.0"
+    assert comparison["dates_used"] == ["2000-01-06"]
     assert comparison["quality_metrics"]["ndcg_at_50"]["absolute_change"] == 0.010000000000000009
     assert comparison["quality_metrics"]["ndcg_at_50"]["date_count"] == 1
     assert comparison["quality_metrics"]["ndcg_at_50"]["paired_percent_changes"] == [2.0000000000000018]
@@ -536,14 +528,14 @@ def test_hv_qa_compares_date_aligned_control_aliases_as_one_logical_algorithm(tm
     control_output = tmp_path / "control-output"
     treatment_output = tmp_path / "treatment-output"
     control_ids = [
-        "example-ranking-algorithm@9.3.4-example-control-date-aligned-2000-05-21",
-        "example-ranking-algorithm@9.3.4-example-control-date-aligned-2000-05-22",
+        "example-control-algorithm@9.3.4-example-9.3.4-date-aligned-2000-02-24",
+        "example-control-algorithm@9.3.4-example-9.3.4-date-aligned-2000-02-25",
     ]
-    treatment_id = "example-treatment-algorithm@1.0.0"
+    treatment_id = "example-treatment-ranker@1.0.0"
 
     for day, control_id, control_ndcg, treatment_ndcg in [
-        ("2000-05-21", control_ids[0], 0.50, 0.51),
-        ("2000-05-22", control_ids[1], 0.60, 0.63),
+        ("2000-02-24", control_ids[0], 0.50, 0.51),
+        ("2000-02-25", control_ids[1], 0.60, 0.63),
     ]:
         control_result = control_output / "meta" / control_id / f"last_test_date_{day}" / "result.json"
         treatment_result = treatment_output / "meta" / treatment_id / f"last_test_date_{day}" / "result.json"
@@ -579,7 +571,7 @@ def test_hv_qa_compares_date_aligned_control_aliases_as_one_logical_algorithm(tm
     control_artifact = _BuiltRefArtifact(
         git_ref="9.3.4",
         resolved_git_ref="9.3.4",
-        artifact_name="example-ranking-algorithm",
+        artifact_name="example-control-algorithm",
         artifact_version="9.3.4",
         git_commit="0" * 40,
         jar_path=tmp_path / "control.jar",
@@ -588,7 +580,7 @@ def test_hv_qa_compares_date_aligned_control_aliases_as_one_logical_algorithm(tm
     treatment_artifact = _BuiltRefArtifact(
         git_ref="treatment",
         resolved_git_ref="treatment",
-        artifact_name="example-treatment-algorithm",
+        artifact_name="example-treatment-ranker",
         artifact_version="1.0.0",
         git_commit="1" * 40,
         jar_path=tmp_path / "treatment.jar",
@@ -598,28 +590,28 @@ def test_hv_qa_compares_date_aligned_control_aliases_as_one_logical_algorithm(tm
     comparison = _compare_backtest_outputs(
         control_output_base_dir=control_output,
         treatment_output_base_dir=treatment_output,
-        algorithm_name="example-ranking-algorithm",
+        algorithm_name="example-control-algorithm",
         control_artifact=control_artifact,
         treatment_artifact=treatment_artifact,
         offline_context={
             "backtest_date_window": {
-                "start_date": "2000-05-21",
-                "end_date": "2000-05-22",
+                "start_date": "2000-02-24",
+                "end_date": "2000-02-25",
             }
         },
     )
 
-    assert comparison["control_id"] == "example-ranking-algorithm@9.3.4"
+    assert comparison["control_id"] == "example-control-algorithm@9.3.4"
     assert comparison["control_algorithm_ids"] == control_ids
     assert comparison["treatment_id"] == treatment_id
     assert comparison["treatment_algorithm_ids"] == [treatment_id]
-    assert comparison["dates_used"] == ["2000-05-21", "2000-05-22"]
+    assert comparison["dates_used"] == ["2000-02-24", "2000-02-25"]
     assert comparison["quality_metrics"]["ndcg_at_50"]["date_count"] == 2
 
 
 def test_hv_qa_rejects_partial_metric_coverage() -> None:
-    first_day = date(2000, 5, 21)
-    second_day = date(2000, 5, 22)
+    first_day = date(2000, 2, 24)
+    second_day = date(2000, 2, 25)
     control = {
         first_day: {"ndcg_at_50": 0.5, "roc_auc": 0.7},
         second_day: {"ndcg_at_50": 0.6, "roc_auc": 0.8},
@@ -639,10 +631,10 @@ def test_hv_qa_rejects_partial_metric_coverage() -> None:
 
 
 def test_hv_qa_rejects_missing_requested_date() -> None:
-    first_day = date(2000, 5, 21)
-    second_day = date(2000, 5, 22)
+    first_day = date(2000, 2, 24)
+    second_day = date(2000, 2, 25)
 
-    with pytest.raises(ValueError, match=r"missing treatment dates=\['2000-05-22'\]"):
+    with pytest.raises(ValueError, match=r"missing treatment dates=\['2000-02-25'\]"):
         _compare_complete_qa_metrics(
             control_by_date={first_day: {"ndcg_at_50": 0.5}, second_day: {"ndcg_at_50": 0.6}},
             treatment_by_date={first_day: {"ndcg_at_50": 0.51}},
@@ -651,11 +643,12 @@ def test_hv_qa_rejects_missing_requested_date() -> None:
         )
 
 
-def test_hv_qa_evaluate_judges_existing_proof_directory(tmp_path: Path) -> None:
+@pytest.mark.parametrize("intraday", [False, True])
+def test_hv_qa_evaluate_judges_existing_proof_directory(tmp_path: Path, intraday: bool) -> None:
     proof_dir = tmp_path / "proof"
     for day, control_ndcg, treatment_ndcg in [
-        ("2000-05-24", 0.50, 0.51),
-        ("2000-05-25", 0.60, 0.612),
+        ("2000-02-27", 0.50, 0.51),
+        ("2000-02-28", 0.60, 0.612),
     ]:
         control_result = proof_dir / day / "control" / "result.json"
         treatment_result = proof_dir / day / "treatment" / "result.json"
@@ -664,8 +657,8 @@ def test_hv_qa_evaluate_judges_existing_proof_directory(tmp_path: Path) -> None:
         control_result.write_text(
             json.dumps(
                 {
-                    "algorithm_id": "example-control-algorithm@86.3.4",
-                    "test_data_time": day,
+                    "algorithm_id": "example-article-ranker@1.2.3",
+                    "test_data_time": day + "T12:00:00Z" if intraday else day,
                     "evaluate": {
                         "ndcg_at_50": control_ndcg,
                         "map_at_50": 0.40,
@@ -683,8 +676,8 @@ def test_hv_qa_evaluate_judges_existing_proof_directory(tmp_path: Path) -> None:
         treatment_result.write_text(
             json.dumps(
                 {
-                    "algorithm_id": "example-control-algorithm@86.3.5",
-                    "test_data_time": day,
+                    "algorithm_id": "example-article-ranker@1.2.4",
+                    "test_data_time": day + "T12:00:00Z" if intraday else day,
                     "evaluate": {
                         "ndcg_at_50": treatment_ndcg,
                         "map_at_50": 0.42,
@@ -705,8 +698,8 @@ def test_hv_qa_evaluate_judges_existing_proof_directory(tmp_path: Path) -> None:
         "evaluate",
         "--criteria",
         "noninferiority",
-        "--last-test-date",
-        "2000-05-25",
+        "--training-cutoff-time" if intraday else "--last-test-date",
+        "2000-02-28T12:00:00Z" if intraday else "2000-02-28",
         "--days",
         "2",
         "--proof-dir",
@@ -724,9 +717,9 @@ def test_hv_qa_evaluate_judges_existing_proof_directory(tmp_path: Path) -> None:
     assert payload["criteria"] == "noninferiority"
     assert payload["judgment"] == "pass"
     assert payload["stage"] == "multi_day_backtest"
-    assert payload["dates_used"] == ["2000-05-24", "2000-05-25"]
-    assert payload["control_id"] == "example-control-algorithm@86.3.4"
-    assert payload["treatment_id"] == "example-control-algorithm@86.3.5"
+    assert payload["dates_used"] == ["2000-02-27", "2000-02-28"]
+    assert payload["control_id"] == "example-article-ranker@1.2.3"
+    assert payload["treatment_id"] == "example-article-ranker@1.2.4"
     assert payload["criteria_judgment"]["arm_decisions"][0]["performance_spec_compatible"] is True
     assert output_path.exists()
     assert json.loads(output_path.read_text(encoding="utf-8")) == payload
@@ -738,7 +731,7 @@ def test_hv_qa_evaluate_rejects_single_day_quality_judgment(tmp_path: Path) -> N
         "--criteria",
         "noninferiority",
         "--last-test-date",
-        "2000-05-25",
+        "2000-02-28",
         "--days",
         "1",
         "--proof-dir",
@@ -753,8 +746,8 @@ def test_hv_qa_evaluate_rejects_single_day_quality_judgment(tmp_path: Path) -> N
 def test_hv_qa_evaluate_uses_central_values_from_metric_estimates(tmp_path: Path) -> None:
     proof_dir = tmp_path / "proof"
     for day, control_ndcg, treatment_ndcg in [
-        ("2000-05-24", 0.50, 0.51),
-        ("2000-05-25", 0.60, 0.612),
+        ("2000-02-27", 0.50, 0.51),
+        ("2000-02-28", 0.60, 0.612),
     ]:
         control_result = proof_dir / day / "control" / "result.json"
         treatment_result = proof_dir / day / "treatment" / "result.json"
@@ -763,7 +756,7 @@ def test_hv_qa_evaluate_uses_central_values_from_metric_estimates(tmp_path: Path
         control_result.write_text(
             json.dumps(
                 {
-                    "algorithm_id": "example-control-algorithm@86.3.4",
+                    "algorithm_id": "example-article-ranker@1.2.3",
                     "test_data_time": day,
                     "evaluate": {
                         "ndcg_at_50": {
@@ -786,7 +779,7 @@ def test_hv_qa_evaluate_uses_central_values_from_metric_estimates(tmp_path: Path
         treatment_result.write_text(
             json.dumps(
                 {
-                    "algorithm_id": "example-control-algorithm@86.3.5",
+                    "algorithm_id": "example-article-ranker@1.2.4",
                     "test_data_time": day,
                     "evaluate": {
                         "ndcg_at_50": {
@@ -812,7 +805,7 @@ def test_hv_qa_evaluate_uses_central_values_from_metric_estimates(tmp_path: Path
         "--criteria",
         "noninferiority",
         "--last-test-date",
-        "2000-05-25",
+        "2000-02-28",
         "--days",
         "2",
         "--proof-dir",
@@ -835,11 +828,11 @@ def test_hv_qa_parameter_stage_request_enables_fixed_parameter_stages(tmp_path: 
     result = _run_hv_qa(
         "start",
         "--control",
-        "v86.3.4",
+        "v1.2.3",
         "--treatment",
-        "feature/example-cache-v86.3.5",
+        "feature/v1.2.4-cache-example",
         "--last-test-date",
-        "2000-04-14",
+        "2000-01-18",
         "--days",
         "7",
         "--until",
@@ -870,11 +863,11 @@ def test_hv_qa_exact_forces_parity_before_quality(tmp_path: Path) -> None:
     result = _run_hv_qa(
         "start",
         "--control",
-        "v86.3.4",
+        "v1.2.3",
         "--treatment",
-        "feature/runtime-upgrade-v86",
+        "feature/v1.2.4-runtime-upgrade",
         "--last-test-date",
-        "2000-04-14",
+        "2000-01-18",
         "--days",
         "7",
         "--criteria",
@@ -906,39 +899,41 @@ def test_hv_qa_exact_forces_parity_before_quality(tmp_path: Path) -> None:
     ]
 
 
-def test_hv_qa_exact_criteria_refuses_manual_parameter_source(tmp_path: Path) -> None:
+def test_hv_qa_exact_criteria_requires_shared_parameters(tmp_path: Path) -> None:
     result = _run_hv_qa(
         "start",
         "--control",
-        "v86.3.4",
+        "v1.2.3",
         "--treatment",
-        "feature/runtime-upgrade-v86",
+        "feature/v1.2.4-runtime-upgrade",
         "--last-test-date",
-        "2000-04-14",
+        "2000-01-18",
         "--days",
         "7",
         "--criteria",
         "exact",
-        "--parameter-source",
-        "s3://example-bucket/path/params.zip",
+        "--control-parameter-source",
+        "s3://example-bucket/path/control.zip",
+        "--treatment-parameter-source",
+        "s3://example-bucket/path/treatment.zip",
         "--work-dir",
         str(tmp_path / "meta"),
     )
 
     assert result.returncode == 2
     assert result.stdout == ""
-    assert "does not accept manual parameter source flags" in result.stderr
+    assert "requires a shared parameter source" in result.stderr
 
 
 def test_hv_qa_parameter_backed_stage_requires_derivable_context(tmp_path: Path) -> None:
     result = _run_hv_qa(
         "start",
         "--control",
-        "v86.3.4",
+        "v1.2.3",
         "--treatment",
-        "feature/example-cache-v86.3.5",
+        "feature/v1.2.4-cache-example",
         "--last-test-date",
-        "2000-04-14",
+        "2000-01-18",
         "--days",
         "7",
         "--until",
@@ -962,17 +957,17 @@ def test_hv_qa_rejects_configured_last_test_date(tmp_path: Path) -> None:
     config_path = home_dir / ".hotvect" / "config.json"
     config_path.parent.mkdir(parents=True, exist_ok=True)
     config_path.write_text(
-        json.dumps({"qa": {"run": {"defaults": {"last_test_date": "2000-04-14"}}}}),
+        json.dumps({"qa": {"run": {"defaults": {"last_test_date": "2000-01-18"}}}}),
         encoding="utf-8",
     )
     result = _run_hv_qa(
         "start",
         "--control",
-        "v86.3.4",
+        "v1.2.3",
         "--treatment",
-        "feature/example-cache-v86.3.5",
+        "feature/v1.2.4-cache-example",
         "--last-test-date",
-        "2000-04-14",
+        "2000-01-18",
         "--work-dir",
         str(tmp_path / "meta"),
         env_overrides={"HOME": str(home_dir)},
@@ -1005,11 +1000,11 @@ def test_hv_qa_can_read_namespaced_defaults_from_config(tmp_path: Path) -> None:
     result = _run_hv_qa(
         "start",
         "--control",
-        "v86.1.4",
+        "v1.1.4",
         "--treatment",
-        "v86.1.13",
+        "v1.1.13",
         "--last-test-date",
-        "2000-04-14",
+        "2000-01-18",
         "--work-dir",
         str(tmp_path / "meta"),
         env_overrides={"HOME": str(home_dir)},
@@ -1020,10 +1015,10 @@ def test_hv_qa_can_read_namespaced_defaults_from_config(tmp_path: Path) -> None:
     assert payload["ok"] is False
     assert payload["criteria"]["id"] == "noninferiority"
     assert payload["offline_context"] == {
-        "last_test_date": "2000-04-14",
+        "last_test_date": "2000-01-18",
         "backtest_days": 3,
         "backtest_date_window": {
-            "start_date": "2000-04-12",
-            "end_date": "2000-04-14",
+            "start_date": "2000-01-16",
+            "end_date": "2000-01-18",
         },
     }

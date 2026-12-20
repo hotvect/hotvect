@@ -6,6 +6,7 @@ import com.hotvect.api.execution.ExecutionContext;
 import com.hotvect.api.execution.InputSemantic;
 import com.hotvect.onlineutils.experimentmanagement.algodownload.AlgorithmDownloadClient;
 import com.hotvect.onlineutils.experimentmanagement.algodownload.AlgorithmDownloader;
+import com.hotvect.onlineutils.experimentmanagement.algodownload.ParameterArtifactMirror;
 import com.hotvect.onlineutils.util.Closeables;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.nio.file.Files;
@@ -137,6 +138,7 @@ final class OfflineCompositionLoader {
                             Optional.of(selected.localStateRoot())));
             repository = new AlgorithmRepository(
                     downloader,
+                    new ParameterArtifactMirror(selected.localStateRoot().resolve("published-parameters")),
                     selected.meterRegistry,
                     AlgorithmDependencies.empty());
             return preparation.prepare(repository, downloadClient, selected::resolveExecutionContext);

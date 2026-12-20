@@ -3,7 +3,8 @@ from pathlib import Path
 import pytest
 from botocore.exceptions import ClientError
 
-from hotvect.parallel_oneshot import (
+from hotvect.sagemaker.contracts import ParallelExecutionConfig, parallel_text_output_uri
+from hotvect.sagemaker.parallel_oneshot import (
     build_parallel_shard_groups,
     build_parallel_shard_plans,
     build_parallel_submission_state,
@@ -18,7 +19,6 @@ from hotvect.parallel_oneshot import (
     validate_parallel_dest_path_is_empty,
     verify_parallel_manifest,
 )
-from hotvect.sagemaker_contracts import ParallelExecutionConfig, parallel_text_output_uri
 
 
 class _FakeBody:
@@ -85,7 +85,7 @@ class _FakeSageMakerClient:
 
 
 def test_build_parallel_shard_groups_is_deterministic():
-    from hotvect.parallel_oneshot import S3ObjectRef
+    from hotvect.sagemaker.parallel_oneshot import S3ObjectRef
 
     objects = [
         S3ObjectRef(key="prefix/file-a.json.gz", size=10),
@@ -102,7 +102,7 @@ def test_build_parallel_shard_groups_is_deterministic():
 
 
 def test_build_parallel_shard_groups_rejects_keys_outside_source_prefix():
-    from hotvect.parallel_oneshot import S3ObjectRef
+    from hotvect.sagemaker.parallel_oneshot import S3ObjectRef
 
     with pytest.raises(ValueError, match="does not live under source prefix"):
         build_parallel_shard_groups(
@@ -113,7 +113,7 @@ def test_build_parallel_shard_groups_rejects_keys_outside_source_prefix():
 
 
 def test_build_parallel_shard_plans_use_source_relative_paths_and_skip_empty_shards():
-    from hotvect.parallel_oneshot import S3ObjectRef
+    from hotvect.sagemaker.parallel_oneshot import S3ObjectRef
 
     source_objects = [
         S3ObjectRef(key="prefix/file-a.json.gz", size=10),

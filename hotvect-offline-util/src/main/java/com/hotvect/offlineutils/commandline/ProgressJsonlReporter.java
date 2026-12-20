@@ -153,8 +153,13 @@ final class ProgressJsonlReporter implements AutoCloseable {
 
     private void append(Map<String, Object> event) {
         String serialized;
+        String consoleSerialized;
         try {
             serialized = objectMapper.writeValueAsString(event);
+            Map<String, Object> consoleEvent = new LinkedHashMap<>(event);
+            consoleEvent.keySet().removeAll(Set.of(
+                    "source_files", "source_dest_mappings", "input_dates", "metrics", "final_metadata_keys"));
+            consoleSerialized = objectMapper.writeValueAsString(consoleEvent);
         } catch (IOException e) {
             throw new RuntimeException("Failed to serialize progress event", e);
         }
@@ -169,7 +174,7 @@ final class ProgressJsonlReporter implements AutoCloseable {
         } catch (IOException e) {
             throw new RuntimeException("Failed to write progress JSONL: " + progressFile, e);
         }
-        System.out.println(STATUS_LOG_PREFIX + serialized);
+        System.out.println(STATUS_LOG_PREFIX + consoleSerialized);
         System.out.flush();
     }
 
@@ -373,10 +378,13 @@ final class ProgressJsonlReporter implements AutoCloseable {
 
         Map<String, List<File>> inputSources = inputSources(opts);
         context.put("source_files", sourceFiles(inputSources));
+        context.put("source_paths_total", inputSources.values().stream().mapToInt(List::size).sum());
         context.put("input_files_total", inputFileCount(inputSources));
 
         Set<String> dates = sourceDates(inputSources);
         context.put("input_dates", dates);
+        context.put("first_input_date", dates.stream().min(String::compareTo).orElse(null));
+        context.put("last_input_date", dates.stream().max(String::compareTo).orElse(null));
         context.put("current_dt", dates.size() == 1 ? dates.iterator().next() : null);
         if (!opts.sourceDestMappings.isEmpty()) {
             context.put("source_dest_mappings", sourceDestMappings(opts.sourceDestMappings));
